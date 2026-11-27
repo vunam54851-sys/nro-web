@@ -60,6 +60,32 @@
     "title": "Mua Nhiều",
     "groups": [
       {
+        "title": "Tự đến map bằng Capsule VIP 194",
+        "fields": [
+          {
+            "key": "destination.map_id",
+            "label": "ID map đích",
+            "type": "number",
+            "min": 0,
+            "max": 255
+          },
+          {
+            "key": "destination.map_name",
+            "label": "Tên map trong Capsule",
+            "type": "string",
+            "help": "Tên chọn đích; ID xác nhận đã tới. Giữ khu server đưa đến. Mặc định Đảo Kamê (5)."
+          },
+          {
+            "key": "target_npc_id",
+            "label": "ID NPC shop (trống = tự xác định)",
+            "type": "nullable_number",
+            "min": 0,
+            "max": 32767,
+            "help": "Chọn vật phẩm từ shop sẽ điền NPC và map. Cấu hình cũ hỗ trợ 1581 → NPC 56, 1337 → NPC 92."
+          }
+        ]
+      },
+      {
         "title": "Mua theo đợt",
         "fields": [
           {
@@ -630,6 +656,24 @@
     "key": "npc_menu_helper",
     "title": "NPC Menu & Spy",
     "groups": [
+      {
+        "title": "Tự đến map bằng Capsule VIP 194",
+        "fields": [
+          {
+            "key": "destination.map_id",
+            "label": "ID map đích",
+            "type": "number",
+            "min": 0,
+            "max": 255
+          },
+          {
+            "key": "destination.map_name",
+            "label": "Tên map trong Capsule",
+            "type": "string",
+            "help": "Tên chọn đích; ID xác nhận đã tới. Giữ khu server đưa đến. Mặc định Đảo Kamê (5)."
+          }
+        ]
+      },
       {
         "title": "NPC Điểm / Zeno",
         "fields": [

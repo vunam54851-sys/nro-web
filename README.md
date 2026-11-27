@@ -28,7 +28,16 @@ Script kiểm thử trước khi build, sau đó tạo các gói trong `artifact
 
 NPC/menu/form có kiểm tra phiên bản tương tác để ngăn bấm lựa chọn cũ hoặc gửi trùng. Mua/Gộp/NPC giữ cấu hình của lượt đang chạy; dừng và bắt đầu lượt mới để dùng cấu hình mới. Dùng Nhanh và cài đặt reconnect nhận thay đổi ngay.
 
-Chưa có tự di chuyển liên bản đồ: sau khi về nhà, Auto cần NPC sẽ giữ tiến độ và chờ bạn đưa nhân vật tới map phù hợp. Các Auto chưa triển khai ở desktop không được giả lập trên web.
+Gộp/Mua Nhiều/NPC Menu đã có tự trở về map đích bằng **Capsule VIP 194**, đồng bộ với desktop. Chưa có tìm đường đi bộ qua các map. Các Auto chưa triển khai ở desktop không được giả lập trên web.
+
+### Capsule VIP
+
+- **Gộp:** tự đến Đảo Kamê (ID 5). **Mua Nhiều / NPC Menu:** cài ID và tên map trong phần đầu nhóm Cài đặt; mặc định cũng là Đảo Kamê. Nút **Lấy map hiện tại** điền map của acc Online đang xem. Cài đặt này lưu theo acc, áp hàng loạt hoặc preset như các trường khác.
+- **Chọn cho Mua Nhiều** trong shop điền cả vật phẩm, NPC và map. Có thể nhập ID NPC thủ công; để trống sẽ dùng NPC đã biết hoặc cặp 1581→56 / 1337→92. Vật phẩm khác cần chọn shop hoặc cấu hình NPC đúng.
+- Khi sai map, Auto tạm dừng giao dịch, dùng VIP 194, chọn theo tên trong danh sách server và chờ ID map đích xác nhận. Không chọn theo chỉ số cố định, không tự mua Capsule hoặc dùng Capsule thường 193. Giữ khu server đưa tới, chờ ổn định 1,5 giây rồi tiếp tục lượt Auto cũ.
+- Mỗi lần chờ tối đa 10 giây, tổng 3 lần. Thiếu VIP, tên không khớp duy nhất hoặc hết lượt sẽ giữ Paused và tiến độ. Sau khi xử lý, vào **Tổng quan → Thử lại Capsule**; nút chỉ bật khi Online và đang chờ xử lý lỗi di chuyển. **Bắt đầu** tạo lượt mới, còn **Thử lại Capsule** giữ tab/vòng/hạn mức cũ.
+- Reconnect giữ số lần đã thử; phản hồi Capsule/menu/ô nhập từ phiên hoặc map cũ không được dùng để giao dịch. Khi chết, ưu tiên cứu chết hiện có; sau xác nhận sống và map mới, Auto quay lại map đích bằng Capsule nếu cần. Dừng/Ngắt/xóa acc hủy ý định di chuyển. Dùng Nhanh không yêu cầu map đích.
+- Cấu hình web cũ tự nhận mặc định cho các trường mới. Cấu hình của lượt Auto đang chạy được giữ nguyên; dừng rồi bắt đầu lượt mới để đổi map đích. Nâng cấp backend không tự chỉnh dữ liệu acc đã lưu.
 
 ## Deploy chung trên VPS bằng Docker
 
@@ -116,7 +125,7 @@ Container chạy user không phải root. Docker build cũng chạy frontend/Rus
 
 ## Kết quả xác minh bản bàn giao
 
-- 99 kiểm thử Rust và 5 kiểm thử frontend đạt, không có cảnh báo biên dịch.
+- 118 kiểm thử Rust và 9 kiểm thử frontend đạt, không có cảnh báo biên dịch. Bao gồm Capsule VIP: giới hạn thử/timeout, phản hồi cũ, retry giữ tiến độ, TCP localhost và API → worker → gói chọn đích thực.
 - Launcher Windows đặt UTF-8 và dùng bước nhập mật khẩu có dấu `*`. Đã kiểm thử nhánh mật khẩu ngắn/không khớp/hủy/lỗi CLI, cùng luồng gọi executable thật qua stdin với dữ liệu Unicode giả.
 - Bản release Windows đã chạy thử qua HTTP với dữ liệu giả: setup, chống ghi đè, healthcheck cổng tùy chỉnh, cookie login, bearer login từ origin FE riêng, CORS/CSRF, lưu cài đặt qua restart và xóa tài khoản.
 - WebSocket thật, vé một lần, đóng phiên sau logout và giữ worker sau logout đã được kiểm thử tự động.

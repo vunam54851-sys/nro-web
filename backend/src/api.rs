@@ -526,12 +526,19 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
         };
         for fields in section["groups"].as_array().unwrap() {
             for field in fields["fields"].as_array().unwrap() {
-                let value = &group[field["key"].as_str().unwrap()];
+                let value = field["key"]
+                    .as_str()
+                    .unwrap()
+                    .split('.')
+                    .fold(group, |value, key| &value[key]);
                 let invalid = match field["type"].as_str().unwrap() {
-                    "number" => value.as_i64().is_none_or(|n| {
-                        field["min"].as_i64().is_some_and(|m| n < m)
-                            || field["max"].as_i64().is_some_and(|m| n > m)
-                    }),
+                    "number" | "nullable_number" => {
+                        !(field["type"] == "nullable_number" && value.is_null())
+                            && value.as_i64().is_none_or(|n| {
+                                field["min"].as_i64().is_some_and(|m| n < m)
+                                    || field["max"].as_i64().is_some_and(|m| n > m)
+                            })
+                    }
                     "string" => value.as_str().is_none_or(|s| s.len() > 1000),
                     "array" => value.as_array().is_none_or(|a| {
                         a.len() > 256
@@ -871,6 +878,7 @@ enum Action {
         kind: AutoKind,
     },
     Stop,
+    RetryTravel,
     Revive,
     ReturnHome,
     ChangeZone {
@@ -918,6 +926,7 @@ async fn command(
             AccountCommand::StartAuto(kind)
         }
         Action::Stop => AccountCommand::StopAuto("Dừng từ dashboard web".into()),
+        Action::RetryTravel => AccountCommand::RetryTravel,
         Action::Revive => AccountCommand::ReviveOnSpot,
         Action::ReturnHome => AccountCommand::ReturnTown,
         Action::ChangeZone { zone } if zone >= 0 => AccountCommand::ChangeZone(zone),
@@ -943,6 +952,18 @@ async fn command(
     };
     let world = state.world.lock().await;
     ids_exist(&world.stored, &input.ids)?;
+    if matches!(cmd, AccountCommand::RetryTravel)
+        && input.ids.iter().any(|id| {
+            world
+                .manager
+                .snapshot(id)
+                .is_none_or(|snap| !snap.connection.is_online() || !snap.travel_retry_available)
+        })
+    {
+        return Err(bad(
+            "Capsule chỉ thử lại khi tài khoản Online và Auto đang chờ bạn xử lý lỗi di chuyển",
+        ));
+    }
     if input.ids.len() != 1
         && matches!(
             cmd,

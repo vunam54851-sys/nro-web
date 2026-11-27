@@ -2,6 +2,38 @@
 use crate::{ClientInputPacket, ItemOption, Message, NpcMenuPacket, ProtocolError};
 use serde::{Deserialize, Serialize};
 
+/// Controller.cs -91: each destination has a map name and a planet label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapsuleDestination {
+    pub map_name: String,
+    pub planet_name: String,
+}
+
+pub fn parse_capsule_destinations(msg: &Message) -> Result<Vec<CapsuleDestination>, ProtocolError> {
+    let mut r = msg.reader();
+    let count = r.read_i8()?;
+    if count < 0 {
+        return Err(ProtocolError::InvalidPacket("Số map Capsule âm".into()));
+    }
+    let mut maps = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        maps.push(CapsuleDestination {
+            map_name: r.read_utf()?,
+            planet_name: r.read_utf()?,
+        });
+    }
+    // Khớp `Controller.cs:583-592`: chỉ đọc đúng `count` cặp `(mapName, planetName)`
+    // và bỏ qua các byte metadata phụ ở cuối gói `-91` do server gửi kèm.
+    Ok(maps)
+}
+
+/// Service.requestMapSelect: the payload is a list index, never a map ID.
+pub fn build_capsule_select(index: u8) -> Message {
+    let mut w = crate::MsgWriter::new();
+    w.write_u8(index);
+    Message::from_writer(-91, w)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShopItem {
     pub template_id: i16,

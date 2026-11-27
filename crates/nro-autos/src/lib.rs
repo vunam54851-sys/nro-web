@@ -6,6 +6,10 @@ pub mod config;
 pub mod dung_nhanh;
 pub mod gop;
 pub mod npc_exchange;
+mod travel;
+
+#[cfg(test)]
+mod travel_tests;
 
 pub use automation::{AutoContext, AutoEvent, AutoRunner};
 pub use config::*;

@@ -186,10 +186,29 @@ impl Default for AutoGopConfig {
     }
 }
 
+/// ID confirms arrival; name selects the destination from the Capsule list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapDestination {
+    pub map_id: u8,
+    pub map_name: String,
+}
+
+impl Default for MapDestination {
+    fn default() -> Self {
+        Self {
+            map_id: 5,
+            map_name: "Đảo Kamê".into(),
+        }
+    }
+}
+
 /// Auto Mua Nhiều — đối chiếu `DecompiledSource/Game1.Mod/AutoMuaNhieu.cs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoMuaNhieuConfig {
+    pub destination: MapDestination,
+    pub target_npc_id: Option<i16>,
     pub target_item_id: i32,
     pub target_item_name: String,
     pub target_buy_type: i8, // 0: Vàng, 1: Ngọc, 3: Đặc biệt
@@ -203,6 +222,8 @@ pub struct AutoMuaNhieuConfig {
 impl Default for AutoMuaNhieuConfig {
     fn default() -> Self {
         Self {
+            destination: MapDestination::default(),
+            target_npc_id: None,
             target_item_id: -1,
             target_item_name: String::new(),
             target_buy_type: 3,
@@ -501,6 +522,7 @@ impl Default for AutoDoanhTraiConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NpcMenuHelperConfig {
+    pub destination: MapDestination,
     pub selected_tab: i32, // 0: Đổi Điểm (NPC 66), 1: Đổi Zeno (NPC 18)
     pub hide_ui: bool,
     pub is_spy_enabled: bool,
@@ -518,6 +540,7 @@ pub struct NpcMenuHelperConfig {
 impl Default for NpcMenuHelperConfig {
     fn default() -> Self {
         Self {
+            destination: MapDestination::default(),
             selected_tab: 0,
             hide_ui: true,
             is_spy_enabled: false,

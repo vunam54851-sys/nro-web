@@ -34,6 +34,7 @@ impl BuyManyRunner {
     pub fn new(mut cfg: AutoMuaNhieuConfig) -> Self {
         cfg.batch_quantity = cfg.batch_quantity.clamp(1, 1000);
         cfg.delay_ms = cfg.delay_ms.clamp(20, 60_000);
+        let shop_npc = cfg.target_npc_id;
         Self {
             cfg,
             phase: Phase::Start,
@@ -42,7 +43,7 @@ impl BuyManyRunner {
             batches: 0,
             total: 0,
             enable_attempts: 0,
-            shop_npc: None,
+            shop_npc,
             reopen_shop: false,
         }
     }
@@ -67,6 +68,16 @@ impl BuyManyRunner {
     pub fn prepare_reconnect(&mut self, ctx: &AutoContext<'_>) {
         if self.shop_npc.is_none() {
             self.shop_npc = ctx.focused_npc;
+        }
+        // Legacy presets do not store the shop NPC. These two item/NPC pairs
+        // are verified by the existing Gop shop routes; other items require
+        // selecting their shop in the UI or configuring the NPC explicitly.
+        if self.shop_npc.is_none() {
+            self.shop_npc = match self.cfg.target_item_id {
+                1581 => Some(56),
+                1337 => Some(92),
+                _ => None,
+            };
         }
         self.reopen_shop = true;
         if self.phase != Phase::Done {

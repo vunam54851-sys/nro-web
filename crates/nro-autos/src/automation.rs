@@ -29,7 +29,7 @@ impl AutoContext<'_> {
                 slot.as_ref()
                     .is_some_and(|i| i32::from(i.template_id) == id && i.quantity > 0)
             })
-            .filter(|&slot| slot <= u8::MAX as usize)
+            .filter(|&slot| slot < u8::MAX as usize)
             .map(|slot| build_use_item(0, 1, slot as u8 as i8, -1))
     }
     pub fn open_npc(&self, id: i16) -> Result<Vec<Message>, String> {
@@ -55,6 +55,7 @@ impl AutoContext<'_> {
 }
 
 pub enum AutoEvent<'a> {
+    CapsuleMaps(&'a [CapsuleDestination]),
     Menu(&'a NpcMenuPacket),
     Shop(&'a ShopPacket),
     Input(&'a ClientInputPacket),
@@ -125,12 +126,19 @@ pub struct AutoRunner {
     reconnecting: bool,
     ready_since: Option<u64>,
     wait_for_recovery_npc: bool,
+    travel: Option<crate::travel::Travel>,
 }
 
 const AUTO_RESUME_DELAY_MS: u64 = 1500;
 
 impl AutoRunner {
     pub fn new(kind: AutoKind, settings: &ToolSettings) -> Option<Self> {
+        let destination = match kind {
+            AutoKind::AutoGop => Some(crate::MapDestination::default()),
+            AutoKind::AutoMuaNhieu => Some(settings.auto_mua_nhieu.destination.clone()),
+            AutoKind::NpcMenuHelper => Some(settings.npc_menu_helper.destination.clone()),
+            _ => None,
+        };
         let engine = match kind {
             AutoKind::AutoDungNhanh => {
                 AutoEngine::DungNhanh(AutoDungNhanhRunner::new(&settings.auto_dung_nhanh))
@@ -152,6 +160,7 @@ impl AutoRunner {
             reconnecting: false,
             ready_since: None,
             wait_for_recovery_npc: false,
+            travel: destination.map(crate::travel::Travel::new),
         })
     }
 
@@ -164,6 +173,9 @@ impl AutoRunner {
     }
 
     pub fn prepare_reconnect(&mut self, ctx: &AutoContext<'_>) {
+        if let Some(travel) = &mut self.travel {
+            travel.disconnected();
+        }
         if !self.reconnecting {
             match &mut self.engine {
                 AutoEngine::MuaNhieu(r) => r.prepare_reconnect(ctx),
@@ -179,6 +191,40 @@ impl AutoRunner {
     pub fn prepare_death_recovery(&mut self, ctx: &AutoContext<'_>) {
         self.prepare_reconnect(ctx);
         self.wait_for_recovery_npc = true;
+    }
+
+    pub fn prepare_map_change(&mut self, ctx: &AutoContext<'_>) {
+        if !self.reconnecting {
+            self.prepare_reconnect(ctx);
+        }
+    }
+
+    pub fn travel_retry_available(&self) -> bool {
+        self.travel
+            .as_ref()
+            .is_some_and(|travel| travel.retry_available())
+    }
+
+    /// Explicit retry keeps the existing runner, tab, counters and run config.
+    pub fn retry_travel(&mut self) -> bool {
+        self.travel.as_mut().is_some_and(|travel| travel.retry())
+    }
+
+    fn travel_gate(&mut self, now: u64, ctx: &AutoContext<'_>) -> Option<AutoTickOutput> {
+        let travel = self.travel.as_ref()?;
+        if ctx.map_id != travel.destination.map_id {
+            if !self.reconnecting {
+                self.prepare_reconnect(ctx);
+            }
+            self.ready_since = None;
+            let kind = self.kind();
+            return Some(self.travel.as_mut().unwrap().tick(now, kind, ctx));
+        }
+        if travel.active() {
+            self.ready_since = None;
+        }
+        self.travel.as_mut().unwrap().arrived();
+        None
     }
 
     fn waiting_to_resume(&self) -> AutoTickOutput {
@@ -209,6 +255,9 @@ impl AutoRunner {
                 ..Default::default()
             };
         }
+        if let Some(out) = self.travel_gate(now, ctx) {
+            return out;
+        }
         if self.reconnecting {
             let required_npc = match &self.engine {
                 AutoEngine::MuaNhieu(r) => r.resume_npc(),
@@ -223,7 +272,7 @@ impl AutoRunner {
                         status: AutoRunStatus::Paused {
                             kind: self.kind(),
                             reason: format!(
-                                "Giữ tiến độ; chờ bạn đưa acc tới map có NPC {id} để tiếp tục Auto"
+                                "Giữ tiến độ; chờ map đích có NPC {id} để tiếp tục Auto"
                             ),
                         },
                         ..Default::default()
@@ -264,11 +313,31 @@ impl AutoRunner {
         event: AutoEvent<'_>,
         settings: &ToolSettings,
     ) -> AutoTickOutput {
-        if self.reconnecting {
-            return self.waiting_to_resume();
-        }
         if ctx.is_dead {
             return self.tick(now, ctx, settings);
+        }
+        if self
+            .travel
+            .as_ref()
+            .is_some_and(|t| ctx.map_id != t.destination.map_id || t.active())
+        {
+            if let AutoEvent::CapsuleMaps(maps) = event {
+                if self.reconnecting
+                    && self
+                        .travel
+                        .as_ref()
+                        .is_some_and(|t| ctx.map_id != t.destination.map_id && t.active())
+                {
+                    let kind = self.kind();
+                    return self.travel.as_mut().unwrap().on_list(now, kind, maps);
+                }
+            }
+            // Discard NPC/input/info from the previous map, including the
+            // event that first reveals that the character has been moved.
+            return self.tick(now, ctx, settings);
+        }
+        if self.reconnecting {
+            return self.waiting_to_resume();
         }
         match &mut self.engine {
             AutoEngine::DungNhanh(r) => {

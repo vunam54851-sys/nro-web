@@ -1,4 +1,4 @@
-import {AUTO_NAMES,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays} from './model.mjs';
+import {AUTO_NAMES,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
@@ -8,7 +8,7 @@ function E(tag,attrs={},...children){
   const el=document.createElement(tag);
   for(const [key,value] of Object.entries(attrs)){
     if(key.startsWith('on') && typeof value==='function') el.addEventListener(key.slice(2).toLowerCase(),value);
-    else if(['value','checked','disabled','hidden','selected','readOnly'].includes(key)) el[key]=value;
+    else if(['value','checked','disabled','hidden','selected','readOnly','required'].includes(key)) el[key]=value;
     else if(value!==null && value!==undefined) el.setAttribute(key,value);
   }
   for(const child of children.flat(Infinity)) if(child!==null && child!==undefined) el.append(child instanceof Node?child:document.createTextNode(String(child)));
@@ -80,7 +80,8 @@ function renderDetail(force=false){
   $('detail-title').textContent=detail.account_id;$('detail-server').textContent=`${detail.server} · ${detail.char_name||detail.username}`;
   const row=S.accounts.find(a=>a.id===detail.account_id);$('detail-status').replaceChildren(row?badge(row):'',E('p',{class:'subtle-note'},autoLabel(detail.auto_status)));
   document.querySelectorAll('[data-tab]').forEach(button=>button.classList.toggle('active',button.dataset.tab===S.tab));
-  if(!force && $('detail-content').contains(document.activeElement))return;
+  if($('capture-map'))$('capture-map').disabled=!canCaptureMap(detail);
+  if(!force && $('detail-content').contains(document.activeElement) && document.activeElement.matches('input,textarea,select'))return;
   if(S.tab==='settings' && !force && $('settings-form'))return;
   if(S.tab==='npc'){
     const key=`${detail.account_id}:${detail.interaction_revision}:${manualAllowed(detail)}:${detail.npcs.length}`;
@@ -97,7 +98,8 @@ function renderOverview(detail){
   wrap.append(E('div',{class:'info-grid'},cell('Nhân vật',detail.char_name||'Chưa vào game'),cell('Bản đồ',detail.map_name?`${detail.map_name} · Khu ${detail.zone_id}`:'—'),cell('HP / KI',`${fmt(detail.hp)} HP · ${fmt(detail.mp)} KI`),cell('Túi đồ',`${detail.bag.slots.filter(Boolean).length}/${detail.bag.slots.length} ô`),cell('Vàng / Ngọc',`${fmt(detail.xu)} / ${fmt(detail.luong)}`),cell('Ngọc khóa',fmt(detail.luong_khoa))));
   wrap.append(E('div',{class:'action-row'},actionButton('Kết nối','connect',{},'accent-text'),actionButton('Ngắt kết nối','disconnect'),actionButton('Hồi sinh','revive'),actionButton('Về nhà','return_home')));
   const auto=E('select',{'aria-label':'Loại Auto'});for(const [value,label]of Object.entries(AUTO_NAMES))auto.append(E('option',{value},label));
-  wrap.append(E('div',{class:'section-line'}),E('h3',{},'Điều khiển Auto'),E('div',{class:'action-row'},auto,E('button',{class:'primary',onClick:()=>perform(()=>send('start',undefined,{kind:auto.value}))},'Bắt đầu'),actionButton('Dừng Auto','stop')));
+  wrap.append(E('div',{class:'section-line'}),E('h3',{},'Điều khiển Auto'),E('div',{class:'action-row'},auto,E('button',{class:'primary',onClick:()=>perform(()=>send('start',undefined,{kind:auto.value}))},'Bắt đầu'),E('button',{disabled:!canRetryTravel(detail),onClick:()=>perform(()=>send('retry_travel'))},'Thử lại Capsule'),actionButton('Dừng Auto','stop')));
+  wrap.append(E('p',{class:'subtle-note'},'Capsule VIP 194 tự đưa Gộp về Đảo Kamê (5), Mua Nhiều/NPC về map đã cấu hình. Tối đa 3 lần, 10 giây/lần; Thử lại Capsule giữ tiến độ, Bắt đầu tạo lượt Auto mới.'));
   wrap.append(E('p',{class:'subtle-note'},'Đóng tab hoặc đăng xuất không dừng Auto. Dừng/Ngắt thủ công hủy tự tiếp tục; Auto đang chạy giữ tiến độ qua reconnect.'));
   const zone=E('input',{type:'number',min:'0',max:'127',value:detail.zone_id<0?0:detail.zone_id,'aria-label':'Khu muốn chuyển'});
   wrap.append(E('div',{class:'action-row'},zone,E('button',{onClick:()=>perform(()=>send('change_zone',undefined,{zone:parseField(zone.value,'number')}))},'Chuyển khu')));
@@ -110,7 +112,7 @@ function renderBag(detail){
   wrap.append(E('h3',{},`${entries.length} vật phẩm trong hành trang`));
   const table=E('table',{class:'bag-table'},E('thead',{},E('tr',{},...['Ô / ID','Số lượng','Thao tác'].map(v=>E('th',{},v))))),body=E('tbody');
   for(const {item,index}of entries)body.append(E('tr',{},E('td',{},`Ô ${index} · #${item.template_id}`,E('p',{class:'subtle-note'},item.info||item.content||'')),E('td',{},fmt(item.quantity)),E('td',{},E('button',{disabled:!manualAllowed(detail),onClick:()=>perform(()=>send('use_slot',undefined,{slot:index}))},'Dùng'))));
-  table.append(body);wrap.append(table);const box=detail.bag.box_slots.map((item,index)=>({item,index})).filter(v=>v.item);if(box.length){wrap.append(E('h3',{},'R??ng ??'));for(const {item,index}of box)wrap.append(E('div',{class:'list-item'},`? ${index} ? #${item.template_id}`,E('strong',{},fmt(item.quantity))));}if(!entries.length)wrap.append(E('p',{class:'subtle-note'},'Chưa có dữ liệu túi; hãy kết nối acc.'));return wrap;
+  table.append(body);wrap.append(table);const box=detail.bag.box_slots.map((item,index)=>({item,index})).filter(v=>v.item);if(box.length){wrap.append(E('h3',{},'Rương đồ'));for(const {item,index}of box)wrap.append(E('div',{class:'list-item'},`Ô ${index} · #${item.template_id}`,E('strong',{},fmt(item.quantity))));}if(!entries.length)wrap.append(E('p',{class:'subtle-note'},'Chưa có dữ liệu túi; hãy kết nối acc.'));return wrap;
 }
 function renderLog(detail){
   const check=E('input',{type:'checkbox',checked:S.logFollow,onChange:event=>{S.logFollow=event.target.checked;}});
@@ -123,6 +125,8 @@ function renderSettings(){
   for(const section of S.schema)select.append(E('option',{value:section.key,selected:section.key===S.section},section.title));
   wrap.append(select,E('p',{class:'subtle-note'},'Cấu hình đang xem là bản nháp. Áp dụng cho acc, các acc đã tick, hoặc toàn bộ tài khoản để lưu.'),E('p',{id:'dirty-note',class:'dirty-note'},S.dirty?'Có thay đổi chưa áp dụng':'Đã đồng bộ cấu hình'));
   const section=S.schema.find(v=>v.key===S.section)||S.schema[0];
+  if(['auto_mua_nhieu','npc_menu_helper'].includes(section.key))wrap.append(E('div',{class:'action-row'},E('button',{id:'capture-map',disabled:!canCaptureMap(S.detail),onClick:()=>{captureDestination(S.draft,section.key,S.detail);markDirty();renderDetail(true);}},'Lấy map hiện tại')));
+  if(section.key==='auto_gop')wrap.append(E('p',{class:'subtle-note'},'Gộp tự dùng Capsule VIP 194 về Đảo Kamê (ID 5). Đến đúng map, chờ ổn định 1,5 giây rồi tiếp tục tab/vòng đang chạy.'));
   for(const [index,group]of section.groups.entries()){
     const fields=E('details',{class:'settings-group',...(index===0?{open:''}:{})},E('summary',{},group.title));
     for(const field of group.fields){
@@ -130,9 +134,9 @@ function renderSettings(){
       let input;
       if(field.options){input=E('select',{'aria-label':field.label});for(const [v,label]of field.options)input.append(E('option',{value:String(v),selected:Number(value)===v},label));}
       else if(field.type==='boolean')input=E('input',{type:'checkbox',checked:value,'aria-label':field.label});
-      else input=E('input',{type:field.type==='number'?'number':'text',value:Array.isArray(value)?value.join(', '):value??'',...(field.type==='number'?{min:field.min,max:field.max,step:1,required:true}:{}),'aria-label':field.label});
-      const change=()=>{input.setCustomValidity('');try{if(field.type==='number'&&!input.checkValidity())return;setPath(S.draft,path,parseField(field.type==='boolean'?input.checked:input.value,field.type));markDirty();}catch(error){input.setCustomValidity(error.message);}};
-      input.addEventListener('change',change);if(field.type==='number'||field.type==='string')input.addEventListener('input',change);
+      else input=E('input',{type:isNumericField(field)?'number':'text',value:Array.isArray(value)?value.join(', '):value??'',...(isNumericField(field)?{min:field.min,max:field.max,step:1,required:field.type==='number'}:{}),'aria-label':field.label});
+      const change=()=>{input.setCustomValidity('');try{if(isNumericField(field)&&!input.checkValidity())return;setPath(S.draft,path,parseField(field.type==='boolean'?input.checked:input.value,field.type));markDirty();}catch(error){input.setCustomValidity(error.message);}};
+      input.addEventListener('change',change);if(isNumericField(field)||field.type==='string')input.addEventListener('input',change);
       fields.append(E('label',{class:`field${field.type==='boolean'?' checkbox':''}`},...(field.type==='boolean'?[input,E('span',{},field.label)]:[E('span',{},field.label),input]),field.help?E('small',{},field.help):null));
     }wrap.append(fields);
   }
@@ -164,7 +168,7 @@ function renderNpc(detail){
     for(const tab of detail.shop.tabs){wrap.append(E('p',{class:'subtle-note'},tab.name));const grid=E('div',{class:'shop-grid'});
       for(const item of tab.items.filter(Boolean)){
         const price=item.special_currency!=null?`${fmt(item.special_price)} × vật phẩm ${item.special_currency}`:item.gold?`${fmt(item.gold)} ngọc`:`${fmt(item.coin)} vàng`;
-        grid.append(E('article',{class:'shop-item'},E('strong',{},`Vật phẩm #${item.template_id}`),E('p',{},`Giá: ${price}`,item.reason?` · ${item.reason}`:''),E('p',{},item.options.map(v=>`Option ${v.id??v.option_template_id??'?'}: ${v.param??v.value??''}`).join(' · ')),E('button',{disabled:!enabled||![0,1,3].includes(item.buy_type),onClick:()=>{S.draft=clone(S.draft||detail.settings);Object.assign(S.draft.auto_mua_nhieu,{target_item_id:item.template_id,target_item_name:`Vật phẩm ${item.template_id}`,target_buy_type:item.buy_type});S.dirty=true;S.section='auto_mua_nhieu';changeTab('settings');toast('Đã chọn vật phẩm. Kiểm tra số lượng và áp dụng cài đặt trước khi chạy Mua Nhiều.');}},'Chọn cho Mua Nhiều')));
+        grid.append(E('article',{class:'shop-item'},E('strong',{},`Vật phẩm #${item.template_id}`),E('p',{},`Giá: ${price}`,item.reason?` · ${item.reason}`:''),E('p',{},item.options.map(v=>`Option ${v.id??v.option_template_id??'?'}: ${v.param??v.value??''}`).join(' · ')),E('button',{disabled:!enabled||![0,1,3].includes(item.buy_type),onClick:()=>perform(()=>{S.draft=chooseShopItem(clone(S.draft||detail.settings),detail,item);S.dirty=true;S.section='auto_mua_nhieu';changeTab('settings');toast('Đã chọn vật phẩm, NPC và map đích. Kiểm tra số lượng rồi áp dụng cài đặt trước khi chạy.');})},'Chọn cho Mua Nhiều')));
       }wrap.append(grid);
     }
   }return wrap;
@@ -195,8 +199,11 @@ function presetSaveDialog(){
 function presetEditor(name){
   const existing=S.presets[name],draft=clone(existing?.settings||S.defaults),key=E('input',{required:true,value:name||'',readOnly:Boolean(name),pattern:'[A-Za-z0-9_.-]{1,64}',maxlength:'64'}),label=E('input',{required:true,value:existing?.label||'',maxlength:'200'}),form=E('form',{class:'dialog-form'},labeled('Mã preset',key),labeled('Tên hiển thị',label));
   for(const section of S.schema){const block=E('details',{class:'settings-group'},E('summary',{},section.title));
+    if(['auto_mua_nhieu','npc_menu_helper'].includes(section.key))block.append(E('button',{type:'button',disabled:!canCaptureMap(S.detail),onClick:()=>{captureDestination(draft,section.key,S.detail);for(const input of block.querySelectorAll('[data-setting]')){const value=getPath(draft,input.dataset.setting);input.value=value??'';input.setCustomValidity('');}}},'Lấy map acc đang xem'));
+    if(section.key==='auto_gop')block.append(E('p',{class:'subtle-note'},'Gộp dùng Capsule VIP 194 về Đảo Kamê (5).'));
     for(const group of section.groups){block.append(E('h3',{},group.title));for(const field of group.fields){const path=section.key==='general'?field.key:`${section.key}.${field.key}`,value=getPath(draft,path);let input;
-      if(field.options)input=selectOptions(field.options.map(([v,label])=>[String(v),label]),String(value));else if(field.type==='boolean')input=E('input',{type:'checkbox',checked:value});else input=E('input',{type:field.type==='number'?'number':'text',value:Array.isArray(value)?value.join(', '):value??'',...(field.type==='number'?{min:field.min,max:field.max,required:true}: {})});
+      if(field.options)input=selectOptions(field.options.map(([v,label])=>[String(v),label]),String(value));else if(field.type==='boolean')input=E('input',{type:'checkbox',checked:value});else input=E('input',{type:isNumericField(field)?'number':'text',value:Array.isArray(value)?value.join(', '):value??'',...(isNumericField(field)?{min:field.min,max:field.max,required:field.type==='number'}: {})});
+      if(field.key.startsWith('destination.'))input.dataset.setting=path;
       input.addEventListener('change',()=>{input.setCustomValidity('');try{setPath(draft,path,parseField(field.type==='boolean'?input.checked:input.value,field.type));}catch(error){input.setCustomValidity(error.message);}});block.append(E('label',{class:field.type==='boolean'?'check':''},...(field.type==='boolean'?[input,field.label]:[field.label,input])));
     }}form.append(block);
   }
@@ -213,7 +220,7 @@ function serversDialog(){
 function serverEditor(name){const current=S.servers[name],key=E('input',{required:true,value:name||'',readOnly:Boolean(name),pattern:'[A-Za-z0-9_.-]{1,64}'}),host=E('input',{required:true,value:current?.host||'',placeholder:'Địa chỉ IP hoặc tên miền'}),port=E('input',{required:true,type:'number',min:1,max:65535,value:current?.port||14445});
   const form=E('form',{class:'dialog-form'},labeled('Tên server',key),labeled('Địa chỉ',host),labeled('Cổng',port),E('p',{class:'subtle-note'},'Thay đổi địa chỉ có hiệu lực ở lần kết nối tiếp theo của các acc dùng server này.'),E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu server')));form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await api(`servers/${encodeURIComponent(key.value)}`,{method:'PUT',body:{host:host.value.trim(),port:Number(port.value)}});$('dialog').close();await refreshMeta();toast('Đã lưu server');});});openDialog(name?'Sửa server':'Thêm server',form);
 }
-function guideDialog(){openDialog('Bắt đầu với NRO Control',E('div',{class:'guide-content'},E('p',{},'1. Thêm tài khoản game, chọn server và kết nối. Xem Log nếu server từ chối đăng nhập.'),E('p',{},'2. Chọn acc, vào Cài đặt để chỉnh Auto. Áp dụng cho acc, các acc đã tick hoặc TẤT CẢ; lưu preset để dùng lại.'),E('p',{},'3. Mua Nhiều: mở NPC / Shop, mở cửa hàng, chọn vật phẩm cho Mua Nhiều, kiểm tra số lượng rồi áp dụng và Bắt đầu.'),E('p',{},'4. Gộp và NPC Menu cần đứng ở map có NPC tương ứng. Chưa có tự di chuyển liên bản đồ. Sau khôi phục chết, thiếu NPC thì Auto giữ tạm dừng để bạn đưa acc tới đúng map.'),E('p',{},'5. Khi chết: thử hồi sinh, sau 2 giây thử về nhà, đến 5 giây chưa thành công thì reconnect. Auto giữ tiến độ và chờ dữ liệu sống/map mới trước khi tiếp tục.'),E('p',{},'Đóng trình duyệt hoặc đăng xuất không dừng các worker. Ngắt kết nối hủy tự tiếp tục. Nếu backend khởi động lại, cấu hình còn lưu nhưng bạn cần Bắt đầu Auto lại; hạn mức trong RAM của lần chạy không được khôi phục.'),E('p',{},'Các Auto Pha Lê, Giao Dịch, chiến đấu và Doanh Trại chưa triển khai trong lõi hiện tại; bản web chỉ bật bốn Auto đã hoạt động.')));}
+function guideDialog(){openDialog('Bắt đầu với NRO Control',E('div',{class:'guide-content'},E('p',{},'1. Thêm tài khoản game, chọn server và kết nối. Xem Log nếu server từ chối đăng nhập.'),E('p',{},'2. Chọn acc, vào Cài đặt để chỉnh Auto. Áp dụng cho acc, các acc đã tick hoặc TẤT CẢ; lưu preset để dùng lại.'),E('p',{},'3. Mua Nhiều: mở NPC / Shop, chọn vật phẩm để lấy cả NPC và map đích; kiểm tra số lượng rồi áp dụng và Bắt đầu. Có thể nhập ID/tên map hoặc dùng Lấy map hiện tại.'),E('p',{},'4. Gộp tự về Đảo Kamê (5); Mua Nhiều/NPC tự về map cấu hình bằng Capsule VIP 194. Cần có VIP trong túi; không tự mua hoặc dùng Capsule thường 193. Chưa có tìm đường đi bộ qua map.'),E('p',{},'5. Capsule thử tối đa 3 lần, 10 giây/lần. Thiếu VIP hoặc lỗi đích sẽ tạm dừng, giữ tiến độ. Xử lý xong bấm Thử lại Capsule trong Tổng quan; nút Bắt đầu tạo lượt mới. Đến đúng map chờ ổn định 1,5 giây và NPC trước khi tiếp tục.'),E('p',{},'6. Khi chết: hồi sinh, sau 2 giây thử về nhà, đến 5 giây chưa thành công thì reconnect. Sau khi sống/map mới xác nhận, Auto sẽ dùng Capsule quay lại map đích nếu cần.'),E('p',{},'Đóng trình duyệt hoặc đăng xuất không dừng các worker. Ngắt kết nối hủy tự tiếp tục. Nếu backend khởi động lại, cấu hình còn lưu nhưng bạn cần Bắt đầu Auto lại; hạn mức trong RAM của lần chạy không được khôi phục.'),E('p',{},'Các Auto Pha Lê, Giao Dịch, chiến đấu và Doanh Trại chưa triển khai trong lõi hiện tại; bản web chỉ bật bốn Auto đã hoạt động.')));}
 
 $('login-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.submitter||$('login-form').querySelector('button[type=submit]');button.disabled=true;$('login-error').textContent='';try{const value=await api('login',{method:'POST',body:{username:$('login-user').value,password:$('login-password').value,bearer:split}});S.csrf=value.csrf;S.token=value.token||'';if(S.token)sessionStorage.setItem('nro_session_token',S.token);$('owner-name').textContent=value.username;$('login-password').value='';await enter();}catch(error){$('login-error').textContent=error.message;}finally{button.disabled=false;}});
 $('logout').addEventListener('click',()=>perform(async()=>{await api('logout',{method:'POST'});showLogin();toast('Đã đăng xuất dashboard. Auto trên backend vẫn tiếp tục.');}));

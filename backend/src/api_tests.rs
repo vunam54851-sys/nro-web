@@ -7,6 +7,9 @@ use tower::ServiceExt;
 
 const PASSWORD: &str = "synthetic-test-only-password";
 
+#[path = "capsule_api_tests.rs"]
+mod capsule;
+
 async fn setup() -> (AppState, PathBuf) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../target")
@@ -586,12 +589,27 @@ fn settings_schema_covers_every_field_of_the_four_implemented_autos() {
             .flat_map(|g| g["fields"].as_array().unwrap())
             .map(|f| f["key"].as_str().unwrap())
             .collect();
-        let expected: std::collections::BTreeSet<_> = defaults[key]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
+        fn leaves(value: &Value, prefix: &str, result: &mut std::collections::BTreeSet<String>) {
+            if let Some(object) = value.as_object() {
+                for (key, value) in object {
+                    leaves(
+                        value,
+                        &if prefix.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{prefix}.{key}")
+                        },
+                        result,
+                    );
+                }
+            } else {
+                result.insert(prefix.to_string());
+            }
+        }
+        let mut expected = std::collections::BTreeSet::new();
+        leaves(&defaults[key], "", &mut expected);
+        let fields: std::collections::BTreeSet<_> =
+            fields.into_iter().map(str::to_string).collect();
         assert_eq!(fields, expected, "Missing web setting in {key}");
     }
 }

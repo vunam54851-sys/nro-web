@@ -1,6 +1,36 @@
 use crate::*;
 
 #[test]
+fn capsule_list_pairs_names_planets_and_selects_index_not_map_id() {
+    let mut w = MsgWriter::new();
+    w.write_i8(2)
+        .write_utf("Nhà")
+        .write_utf("Trái Đất")
+        .write_utf("Đảo Kamê")
+        .write_utf("Trái Đất");
+    let msg = Message::from_writer(-91, w);
+    let maps = parse_capsule_destinations(&msg).unwrap();
+    assert_eq!(maps.len(), 2);
+    assert_eq!(maps[1].map_name, "Đảo Kamê");
+    assert_eq!(maps[1].planet_name, "Trái Đất");
+    assert_eq!(build_capsule_select(1), Message::new(-91, vec![1]));
+    for len in 0..msg.data.len() {
+        assert!(parse_capsule_destinations(&Message::new(-91, msg.data[..len].to_vec())).is_err());
+    }
+    assert!(parse_capsule_destinations(&Message::new(-91, vec![255])).is_err());
+    // Server thực tế gửi thêm metadata cuối gói -91; phải bỏ qua phần dư giống Controller.cs.
+    let mut extended = msg.clone();
+    extended.data.extend([1, 0, 5, 21]);
+    assert_eq!(parse_capsule_destinations(&extended).unwrap(), maps);
+    assert!(parse_capsule_destinations(&Message::new(-91, vec![0, 1]))
+        .unwrap()
+        .is_empty());
+    assert!(parse_capsule_destinations(&Message::new(-91, vec![0]))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn npc_menu_optional_avatar_and_truncation() {
     let mut w = MsgWriter::new();
     w.write_i16(66)

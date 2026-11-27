@@ -3,6 +3,9 @@ use nro_protocol::{is_big_command, MsgWriter};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
+#[path = "capsule_worker_tests.rs"]
+mod capsule_tests;
+
 pub(super) fn test_account() -> AccountConfig {
     AccountConfig {
         id: "test".into(),

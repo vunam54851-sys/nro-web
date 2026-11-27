@@ -665,6 +665,7 @@ fn handle_offline_command(
             snap.preset_name = config.preset.clone();
         }
         AccountCommand::StartAuto(kind) => {
+            snap.travel_retry_available = false;
             *active_auto = kind;
             *auto_runner = AutoRunner::new(kind, &snap.settings);
             snap.auto_status = AutoRunStatus::Paused {
@@ -680,7 +681,17 @@ fn handle_offline_command(
                 );
             }
         }
+        AccountCommand::RetryTravel => {
+            if auto_runner
+                .as_mut()
+                .is_some_and(|runner| runner.retry_travel())
+            {
+                snap.travel_retry_available = false;
+                snap.push_log(LogLevel::Info, "Thử lại Capsule, giữ nguyên tiến độ Auto.");
+            }
+        }
         AccountCommand::StopAuto(reason) => {
+            snap.travel_retry_available = false;
             let prev = *active_auto;
             *active_auto = AutoKind::None;
             *auto_runner = None;
@@ -733,6 +744,7 @@ fn handle_online_command(
         }
         AccountCommand::StartAuto(kind) => {
             *active_auto = kind;
+            snap.travel_retry_available = false;
             *auto_runner = AutoRunner::new(kind, &snap.settings);
             if kind == AutoKind::None {
                 snap.auto_status = AutoRunStatus::Idle;
@@ -766,6 +778,7 @@ fn handle_online_command(
         }
         AccountCommand::StopAuto(reason) => {
             let prev = *active_auto;
+            snap.travel_retry_available = false;
             *active_auto = AutoKind::None;
             *auto_runner = None;
             snap.auto_status = AutoRunStatus::Stopped {
@@ -890,6 +903,15 @@ fn handle_online_command(
             }
         }
         AccountCommand::Connect | AccountCommand::Disconnect | AccountCommand::Shutdown => {}
+        AccountCommand::RetryTravel => {
+            if auto_runner
+                .as_mut()
+                .is_some_and(|runner| runner.retry_travel())
+            {
+                snap.travel_retry_available = false;
+                snap.push_log(LogLevel::Info, "Thử lại Capsule, giữ nguyên tiến độ Auto.");
+            }
+        }
     }
     out
 }
@@ -905,6 +927,22 @@ fn handle_server_message(
 ) -> Vec<Message> {
     let mut out = Vec::new();
     match msg.cmd {
+        -91 => match nro_protocol::parse_capsule_destinations(msg) {
+            Ok(maps) => {
+                if session_ready(snap) && !snap.death_recovery.is_blocking() {
+                    if let Some(runner) = auto_runner.as_mut() {
+                        let result = runner.on_event(
+                            now_millis(),
+                            &auto_context(snap),
+                            AutoEvent::CapsuleMaps(&maps),
+                            &snap.settings,
+                        );
+                        out.extend(apply_auto_output(result, snap, active_auto, auto_runner));
+                    }
+                }
+            }
+            Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi danh sách Capsule: {e}")),
+        },
         32 => match nro_protocol::parse_npc_menu(msg) {
             Ok(menu) => {
                 record_menu_spy(snap, &menu);
@@ -1046,6 +1084,15 @@ fn handle_server_message(
         // Cập nhật bản đồ (-24) -> gửi finishLoadMap (-39)
         -24 => match parse_map_info(msg) {
             Ok(map) => {
+                if snap.map_id != map.map_id {
+                    if let Some(runner) = auto_runner.as_mut() {
+                        runner.prepare_map_change(&auto_context(snap));
+                    }
+                }
+                snap.npc_menu = None;
+                snap.client_input = None;
+                snap.shop = None;
+                snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
                 snap.map_id = map.map_id;
                 snap.map_name = map.map_name;
                 snap.zone_id = map.zone_id;
@@ -1251,6 +1298,7 @@ fn cancel_auto(
     let kind = *active;
     *active = AutoKind::None;
     *runner = None;
+    snap.travel_retry_available = false;
     snap.auto_status = AutoRunStatus::Stopped {
         kind,
         reason: reason.into(),
@@ -1377,6 +1425,7 @@ fn apply_auto_output(
         *active_auto = AutoKind::None;
         *runner = None;
     }
+    snap.travel_retry_available = runner.as_ref().is_some_and(|r| r.travel_retry_available());
     for packet in &out.packets {
         match packet.cmd {
             33 => {

@@ -25,6 +25,7 @@ fn setup(
     snap.connection = ConnectionStatus::Online;
     snap.char_id = 1;
     snap.map_name = "Map".into();
+    snap.map_id = 5;
     snap.settings.auto_mua_nhieu.target_item_id = 1581;
     snap.settings.auto_mua_nhieu.target_batches = 2;
     snap.focused_npc = Some(56);
@@ -163,6 +164,7 @@ fn return_and_reconnect_block_auto_events_until_fresh_life_and_map_then_preserve
         .1
     );
     snap.death_recovery.note_map(22);
+    snap.map_id = 22;
     death_recovery_tick(
         started + Duration::from_secs(3),
         &mut snap,
@@ -170,11 +172,12 @@ fn return_and_reconnect_block_auto_events_until_fresh_life_and_map_then_preserve
         &mut runner,
     );
     assert!(!snap.death_recovery.is_blocking());
-    // No shop NPC at home: keep the run, even after arbitrarily long waits.
+    // No VIP at home: keep the run and expose an explicit retry, without spam.
     assert!(run_auto_tick(500_000, &mut snap, &mut active, &mut runner).is_empty());
     assert!(
-        matches!(&snap.auto_status, AutoRunStatus::Paused { reason, .. } if reason.contains("NPC 56"))
+        matches!(&snap.auto_status, AutoRunStatus::Paused { reason, .. } if reason.contains("194"))
     );
+    assert!(snap.travel_retry_available);
     assert!(runner.is_some());
     assert_eq!(active, AutoKind::AutoMuaNhieu);
 }

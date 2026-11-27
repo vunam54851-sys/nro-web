@@ -184,6 +184,8 @@ pub struct AccountSnapshot {
 
     pub bag: BagState,
     pub auto_status: AutoRunStatus,
+    #[serde(default)]
+    pub travel_retry_available: bool,
     pub last_server_info: String,
     pub logs: VecDeque<LogEntry>,
     pub settings: ToolSettings,
@@ -229,6 +231,7 @@ impl AccountSnapshot {
             luong_khoa: 0,
             bag: BagState::default(),
             auto_status: AutoRunStatus::Idle,
+            travel_retry_available: false,
             last_server_info: String::new(),
             logs: VecDeque::with_capacity(MAX_LOGS_PER_ACCOUNT),
             settings,

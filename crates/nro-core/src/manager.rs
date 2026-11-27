@@ -23,6 +23,7 @@ pub enum AccountCommand {
         new_endpoint: ServerEndpoint,
     },
     StartAuto(AutoKind),
+    RetryTravel,
     StopAuto(String),
     ReviveOnSpot,
     ReturnTown,

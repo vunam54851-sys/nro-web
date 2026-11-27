@@ -217,6 +217,38 @@ impl AppConfigStore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn capsule_destination_defaults_and_preset_account_override_roundtrip() {
+        let legacy: ToolSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.auto_mua_nhieu.destination.map_id, 5);
+        assert_eq!(legacy.npc_menu_helper.destination.map_name, "Đảo Kamê");
+        let mut store = scratch_store();
+        let mut settings = legacy;
+        settings.auto_mua_nhieu.destination.map_id = 24;
+        settings.auto_mua_nhieu.destination.map_name = "Làng Aru".into();
+        settings.auto_mua_nhieu.target_npc_id = Some(56);
+        settings.npc_menu_helper.destination.map_id = 7;
+        settings.npc_menu_helper.destination.map_name = "Làng Mori".into();
+        store.presets_file.presets.insert(
+            "travel".into(),
+            PresetConfig {
+                label: "Travel".into(),
+                settings: settings.clone(),
+            },
+        );
+        store.accounts_file.accounts[0].overrides = Some(settings.clone());
+        store.save().unwrap();
+        let loaded = AppConfigStore::load_from_dir(&store.config_dir);
+        assert_eq!(loaded.presets_file.presets["travel"].settings, settings);
+        assert_eq!(
+            loaded.effective_settings(&loaded.accounts_file.accounts[0]),
+            settings
+        );
+        fs::remove_file(store.config_dir.join("presets.json")).unwrap();
+        fs::remove_file(store.config_dir.join("accounts.local.json")).unwrap();
+        fs::remove_dir(store.config_dir).unwrap();
+    }
+
     fn fake_account(id: &str) -> AccountConfig {
         AccountConfig {
             id: id.into(),

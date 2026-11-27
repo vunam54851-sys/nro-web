@@ -25,16 +25,32 @@ export function setPath(object, path, value) {
   for(const key of keys) target=target[key]; target[leaf]=value;
 }
 export function parseField(raw, kind) {
+  if(kind==='nullable_number' && String(raw).trim()==='') return null;
   if(kind==='boolean') return Boolean(raw);
   if(kind==='array') {
     const list=String(raw).split(/[,\s]+/).filter(Boolean).map(Number);
     if(list.some(v=>!Number.isSafeInteger(v)||v<0||v>32767)) throw new Error('Danh sách ID cần là các số từ 0 đến 32767');
     return [...new Set(list)];
   }
-  if(kind==='number') { const v=Number(raw); if(String(raw).trim()===''||!Number.isSafeInteger(v)) throw new Error('Giá trị cần là số nguyên'); return v; }
+  if(kind==='number'||kind==='nullable_number') { const v=Number(raw); if(String(raw).trim()===''||!Number.isSafeInteger(v)) throw new Error('Giá trị cần là số nguyên'); return v; }
   return String(raw);
 }
 export function manualAllowed(detail) { return detail && detail.connection==='Online' && !['Running','Paused'].includes(autoTag(detail.auto_status)); }
+export const isNumericField = field => ['number','nullable_number'].includes(field.type);
+export const canRetryTravel = detail => Boolean(detail?.connection==='Online' && detail.travel_retry_available);
+export const canCaptureMap = detail => Boolean(detail?.connection==='Online' && Number.isInteger(detail.map_id) && detail.map_id>=0 && detail.map_id<=255 && String(detail.map_name||'').trim());
+export function captureDestination(draft, section, detail) {
+  if(!['auto_mua_nhieu','npc_menu_helper'].includes(section)) throw new Error('Auto này không có map đích tùy chỉnh');
+  if(!canCaptureMap(detail)) throw new Error('Cần acc Online và dữ liệu map hợp lệ để lấy map hiện tại');
+  draft[section].destination={map_id:detail.map_id,map_name:detail.map_name};
+  return draft;
+}
+export function chooseShopItem(draft, detail, item) {
+  if(!manualAllowed(detail)||!Number.isInteger(item.template_id)||item.template_id<0||item.template_id>32767||![0,1,3].includes(item.buy_type)) throw new Error('Vật phẩm shop hoặc trạng thái tài khoản không hợp lệ');
+  captureDestination(draft,'auto_mua_nhieu',detail);
+  Object.assign(draft.auto_mua_nhieu,{target_item_id:item.template_id,target_item_name:`Vật phẩm ${item.template_id}`,target_buy_type:item.buy_type,target_npc_id:Number.isInteger(detail.focused_npc)&&detail.focused_npc>=0?detail.focused_npc:null});
+  return draft;
+}
 export function applyFastDelays(draft, fast) {
   for (const [group,fields] of Object.entries({auto_mua_nhieu:['delay_ms'],auto_dung_nhanh:['delay_ms'],auto_gop:['delay_buy_banh_ms','delay_buy_hn_ms','delay_use_banh_ms','delay_diem_ms','delay_zeno_ms','delay_between_tabs_ms','route_delay_hn_ms','route_delay_zeno_ms']})) {
     for(const field of fields) draft[group][field]=Math.min(draft[group][field],fast[group][field]);

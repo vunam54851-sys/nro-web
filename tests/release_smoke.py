@@ -82,8 +82,17 @@ def main(binary):
             assert boot['accounts'][0]['id']=='release_fixture'
             assert 'synthetic-game-password' not in json.dumps(boot)
             cfg = boot['defaults']; cfg['reconnect_wait_minutes']=8
+            assert cfg['auto_mua_nhieu']['destination']=={'map_id':5,'map_name':'Đảo Kamê'}
+            cfg['auto_mua_nhieu']['destination']={'map_id':24,'map_name':'Làng Aru'}
+            cfg['auto_mua_nhieu']['target_npc_id']=56
+            cfg['npc_menu_helper']['destination']={'map_id':7,'map_name':'Làng Mori'}
             assert api('settings','PUT',{'ids':['release_fixture'],'settings':cfg})[0]==200
             assert api('world?account=release_fixture')[2]['detail']['settings']['reconnect_wait_minutes']==8
+            assert api('commands','POST',{'ids':['release_fixture'],'action':'retry_travel'})[0]==400
+            schema=request('/schema.json')[2]
+            mua=next(section for section in schema if section['key']=='auto_mua_nhieu')
+            assert any(field['key']=='destination.map_id' for group in mua['groups'] for field in group['fields'])
+            assert 'Thử lại Capsule' in request('/app.mjs')[2]
             assert request('/api/settings','PUT',{'ids':['release_fixture'],'settings':cfg},token,'invalid',frontend)[0]==403
             assert request('/api/bootstrap',token=token,source='https://untrusted.example')[0]==403
             stop(process); process = start()
@@ -91,6 +100,11 @@ def main(binary):
             login = request('/api/login','POST',{'username':'admin','password':PASSWORD,'bearer':True},source=frontend)[2]
             token, csrf = login['token'], login['csrf']
             assert api('world?account=release_fixture')[2]['detail']['settings']['reconnect_wait_minutes']==8
+            restored=api('world?account=release_fixture')[2]['detail']
+            assert restored['settings']['auto_mua_nhieu']['destination']=={'map_id':24,'map_name':'Làng Aru'}
+            assert restored['settings']['auto_mua_nhieu']['target_npc_id']==56
+            assert restored['settings']['npc_menu_helper']['destination']=={'map_id':7,'map_name':'Làng Mori'}
+            assert restored['travel_retry_available'] is False
             assert api('accounts/delete','POST',{'ids':['release_fixture']})[0]==200
             assert api('bootstrap')[2]['accounts']==[]
             print('Release smoke PASS: CLI setup/overwrite guard, custom-port healthcheck, embedded assets, cookie/split-origin login, CORS/CSRF, settings persistence/restart, account deletion.')

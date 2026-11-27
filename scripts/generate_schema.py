@@ -5,13 +5,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 def f(key, label, kind="number", minimum=0, maximum=1_000_000, options=None, help=None):
     result = dict(key=key, label=label, type=kind)
-    if kind == "number": result.update(min=minimum, max=maximum)
+    if kind in ("number", "nullable_number"): result.update(min=minimum, max=maximum)
     if options is not None: result["options"] = options
     if help: result["help"] = help
     return result
 def b(key, label): return f(key,label,"boolean")
 def delay(key,label,minimum=50): return f(key,label,minimum=minimum,maximum=60_000)
 def group(title, fields): return dict(title=title,fields=fields)
+def destination(): return group("Tự đến map bằng Capsule VIP 194",[
+f("destination.map_id","ID map đích",minimum=0,maximum=255),
+f("destination.map_name","Tên map trong Capsule","string",help="Tên chọn đích; ID xác nhận đã tới. Giữ khu server đưa đến. Mặc định Đảo Kamê (5).")])
 routes=[[0,"Tiếp tab kế / hoàn tất"],[1,"Bánh"],[2,"Hồng Ngọc"],[3,"Điểm"],[4,"Zeno"]]
 points=[[0,"10.000.000 điểm"],[1,"5.000 điểm"],[2,"3.000 điểm"],[3,"200 điểm"],[4,"50 điểm"]]
 stop=[[1,"Đủ số đợt đã đặt"],[2,"Theo tài nguyên / điều kiện"]]
@@ -30,5 +33,10 @@ group("Điểm · NPC 66",[f("point_index","Mốc đổi điểm",options=points
 group("Zeno · NPC 18",[f("batch_qty_zeno","Số lượng mỗi đợt",minimum=1,maximum=2_147_483_647),f("target_batches_zeno","Số đợt (0 = liên tục)"),delay("delay_zeno_ms","Delay đổi Zeno (ms)"),f("route_target_when_done_zeno","Chuyển đến khi đủ đợt",options=routes),f("route_target_when_lack_zeno","Chuyển đến khi thiếu vé",options=routes),delay("route_delay_zeno_ms","Nghỉ trước khi chuyển nhánh (ms)",0)])]),
 dict(key="npc_menu_helper",title="NPC Menu & Spy",groups=[group("NPC Điểm / Zeno",[
 f("selected_tab","Chức năng",options=[[0,"Đổi Điểm · NPC 66"],[1,"Đổi Zeno · NPC 18"]]),b("hide_ui","Ẩn hộp thoại client của Auto"),b("is_spy_enabled","Theo dõi menu NPC trong log"),b("is_log_to_file","Ghi menu vào file log trên backend"),f("point_index","Mốc đổi Điểm",options=points),f("target_batches_banh","Số lượt đổi Điểm (0 = liên tục)"),delay("delay_banh_ms","Delay đổi Điểm (ms)"),f("input_quantity","Số lượng Zeno nhập mỗi đợt",minimum=1,maximum=2_147_483_647),f("target_batches_zeno","Số đợt Zeno (0 = liên tục)"),delay("delay_zeno_ms","Delay đổi Zeno (ms)")])])]
+for section in schema:
+    if section["key"] in ("auto_mua_nhieu","npc_menu_helper"):
+        section["groups"].insert(0,destination())
+    if section["key"] == "auto_mua_nhieu":
+        section["groups"][0]["fields"].append(f("target_npc_id","ID NPC shop (trống = tự xác định)","nullable_number",minimum=0,maximum=32767,help="Chọn vật phẩm từ shop sẽ điền NPC và map. Cấu hình cũ hỗ trợ 1581 → NPC 56, 1337 → NPC 92."))
 (ROOT/"frontend"/"schema.json").write_text(json.dumps(schema,ensure_ascii=False,indent=2),encoding="utf-8")
 print("Generated web settings schema")
