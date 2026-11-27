@@ -93,6 +93,11 @@ def main(binary):
             assert status == 200 and 'no-store' in headers['Cache-Control']
             assert bundle['accounts'][0]['password'] == 'synthetic-game-password'
             bundle['presets']['default_farm']['settings']['reconnect_wait_minutes'] = 9
+            config = bundle['presets']['default_farm']['settings']
+            config['auto_discard']['enabled'] = True
+            config['auto_discard']['item_ids'] = [1436, 100]
+            config['auto_gop']['coupon_refill_enabled'] = True
+            config['auto_gop']['coupon_target'] = 123000
             serialized = json.dumps(bundle)
             # Bulk backups can exceed the default 1 MiB API body limit.
             padded = ' ' * (1024 * 1024) + serialized
@@ -120,6 +125,11 @@ def main(binary):
                 boot=request('/api/bootstrap',token=identity['token'])[2]
                 assert boot['accounts'][0]['id']=='bootstrap_fixture'
                 assert boot['presets']['presets']['default_farm']['settings']['reconnect_wait_minutes'] == 11
+                config = boot['presets']['presets']['default_farm']['settings']
+                assert config['auto_discard']['item_ids'] == [1436, 100]
+                assert config['auto_discard']['enabled'] is True
+                assert config['auto_gop']['coupon_refill_enabled'] is True
+                assert config['auto_gop']['coupon_target'] == 123000
                 assert fingerprint(key)==key_before and fingerprint(vault)==vault_before
             finally: logs=stopped(process)
             assert 'bootstrap: key loaded' in logs

@@ -642,3 +642,6 @@ async fn invalid_settings_are_rejected_before_persistence_or_worker_updates() {
 
 #[path = "transfer_api_tests.rs"]
 mod transfer;
+
+#[path = "maintenance_api_tests.rs"]
+mod maintenance;

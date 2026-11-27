@@ -33,6 +33,19 @@ group("Điểm · NPC 66",[f("point_index","Mốc đổi điểm",options=points
 group("Zeno · NPC 18",[f("batch_qty_zeno","Số lượng mỗi đợt",minimum=1,maximum=2_147_483_647),f("target_batches_zeno","Số đợt (0 = liên tục)"),delay("delay_zeno_ms","Delay đổi Zeno (ms)"),f("route_target_when_done_zeno","Chuyển đến khi đủ đợt",options=routes),f("route_target_when_lack_zeno","Chuyển đến khi thiếu vé",options=routes),delay("route_delay_zeno_ms","Nghỉ trước khi chuyển nhánh (ms)",0)])]),
 dict(key="npc_menu_helper",title="NPC Menu & Spy",groups=[group("NPC Điểm / Zeno",[
 f("selected_tab","Chức năng",options=[[0,"Đổi Điểm · NPC 66"],[1,"Đổi Zeno · NPC 18"]]),b("hide_ui","Ẩn hộp thoại client của Auto"),b("is_spy_enabled","Theo dõi menu NPC trong log"),b("is_log_to_file","Ghi menu vào file log trên backend"),f("point_index","Mốc đổi Điểm",options=points),f("target_batches_banh","Số lượt đổi Điểm (0 = liên tục)"),delay("delay_banh_ms","Delay đổi Điểm (ms)"),f("input_quantity","Số lượng Zeno nhập mỗi đợt",minimum=1,maximum=2_147_483_647),f("target_batches_zeno","Số đợt Zeno (0 = liên tục)"),delay("delay_zeno_ms","Delay đổi Zeno (ms)")])])]
+schema[0]["groups"].append(group("Tự vứt đồ khi đang chạy Auto",[
+b("auto_discard.enabled","Bật tự vứt đồ trong túi"),
+f("auto_discard.item_ids","Danh sách ID vứt","array",help="Mặc định 1436: Hộp thánh tôn. Vứt toàn bộ chồng vật phẩm; không động đồ đang mặc."),
+delay("auto_discard.delay_ms","Nghỉ giữa các lần vứt (ms)",100)]))
+for section in schema:
+    if section["key"] == "auto_gop":
+        section["groups"].insert(0,group("Tự mua phiếu giảm giá 459 khi hết",[
+            b("coupon_refill_enabled","Tự mua phiếu tại Santa 39 khi Gộp còn 0 phiếu"),
+            f("coupon_target","Mục tiêu phiếu trong túi",minimum=1),
+            f("coupon_batch","Số phiếu mỗi đợt",minimum=1,maximum=1000),
+            delay("coupon_delay_ms","Nghỉ giữa các đợt mua (ms)"),
+            f("coupon_retry_seconds","Nghỉ trước lần bổ sung tiếp theo (giây)",minimum=10,maximum=3600,
+              help="Thiếu Santa/tài nguyên hoặc lỗi shop: bỏ qua mua, chạy lượt Gộp mới. Chỉ tính số phiếu server đã cập nhật vào túi.")]))
 for section in schema:
     if section["key"] in ("auto_mua_nhieu","npc_menu_helper"):
         section["groups"].insert(0,destination())

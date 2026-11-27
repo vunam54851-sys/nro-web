@@ -16,6 +16,7 @@ pub struct ToolSettings {
     pub auto_revive_on_dead: bool,
     pub auto_return_town_on_dead: bool,
     pub watched_item_ids: Vec<i16>,
+    pub auto_discard: AutoDiscardConfig,
 
     // --- Từng module Auto (đủ 11 tool) ---
     pub auto_gop: AutoGopConfig,
@@ -42,6 +43,7 @@ impl Default for ToolSettings {
             auto_revive_on_dead: false,
             auto_return_town_on_dead: false,
             watched_item_ids: vec![ITEM_ID_RUONG_HONG_NGOC, ITEM_ID_PHIEU_GIAM_GIA],
+            auto_discard: AutoDiscardConfig::default(),
             auto_gop: AutoGopConfig::default(),
             auto_mua_nhieu: AutoMuaNhieuConfig::default(),
             auto_dung_nhanh: AutoDungNhanhConfig::default(),
@@ -75,11 +77,33 @@ impl ToolSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoDiscardConfig {
+    pub enabled: bool,
+    pub item_ids: Vec<i16>,
+    pub delay_ms: i32,
+}
+impl Default for AutoDiscardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            item_ids: vec![1436],
+            delay_ms: 600,
+        }
+    }
+}
+
 /// Auto Gộp — đủ 5 Tab con (Tab 0: Chung, Tab 1: Bánh, Tab 2: HN, Tab 3: Điểm, Tab 4: Zeno)
 /// Đối chiếu `DecompiledSource/Game1.Mod/AutoGop.cs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoGopConfig {
+    pub coupon_refill_enabled: bool,
+    pub coupon_target: i32,
+    pub coupon_batch: i32,
+    pub coupon_delay_ms: i32,
+    pub coupon_retry_seconds: i32,
     pub run_tab: i32, // 0: workflow; 1..4: standalone tab
     // Tab 0: Chung
     pub hide_ui: bool,
@@ -136,6 +160,11 @@ pub struct AutoGopConfig {
 impl Default for AutoGopConfig {
     fn default() -> Self {
         Self {
+            coupon_refill_enabled: false,
+            coupon_target: 100000,
+            coupon_batch: 1000,
+            coupon_delay_ms: 600,
+            coupon_retry_seconds: 60,
             run_tab: 0,
             hide_ui: true,
             auto_chat_mua_nhieu: true,

@@ -55,6 +55,7 @@ impl AutoContext<'_> {
 }
 
 pub enum AutoEvent<'a> {
+    ItemAction(&'a ItemActionRequest),
     CapsuleMaps(&'a [CapsuleDestination]),
     Menu(&'a NpcMenuPacket),
     Shop(&'a ShopPacket),
@@ -127,6 +128,8 @@ pub struct AutoRunner {
     ready_since: Option<u64>,
     wait_for_recovery_npc: bool,
     travel: Option<crate::travel::Travel>,
+    discard: crate::discard::Discard,
+    coupons: crate::coupon_refill::CouponRefill,
 }
 
 const AUTO_RESUME_DELAY_MS: u64 = 1500;
@@ -157,11 +160,21 @@ impl AutoRunner {
         };
         Some(Self {
             engine,
+            discard: Default::default(),
+            coupons: Default::default(),
             reconnecting: false,
             ready_since: None,
             wait_for_recovery_npc: false,
             travel: destination.map(crate::travel::Travel::new),
         })
+    }
+
+    /// Preserve refill backoff when the worker's stop watchdog creates a new run.
+    pub fn coupon_retry_after(&self) -> u64 {
+        self.coupons.retry_after()
+    }
+    pub fn defer_coupon_until(&mut self, at: u64) {
+        self.coupons.defer_until(at);
     }
 
     pub fn sync_config(&mut self, settings: &ToolSettings) {
@@ -173,6 +186,8 @@ impl AutoRunner {
     }
 
     pub fn prepare_reconnect(&mut self, ctx: &AutoContext<'_>) {
+        self.discard.reset();
+        self.coupons.disconnected();
         if let Some(travel) = &mut self.travel {
             travel.disconnected();
         }
@@ -239,6 +254,57 @@ impl AutoRunner {
         }
     }
 
+    fn prepare_reconnect_engine(&mut self, ctx: &AutoContext<'_>) {
+        match &mut self.engine {
+            AutoEngine::MuaNhieu(r) => r.prepare_reconnect(ctx),
+            AutoEngine::Gop(r) => r.prepare_reconnect(),
+            AutoEngine::Npc(r) => r.prepare_reconnect(),
+            AutoEngine::DungNhanh(_) => {}
+        }
+    }
+
+    fn discard_gate(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        settings: &ToolSettings,
+    ) -> Option<AutoTickOutput> {
+        if !self.coupons.can_yield() && !self.discard.active() {
+            return None;
+        }
+        let was_active = self.discard.active();
+        let kind = self.kind();
+        let out = self.discard.tick(now, ctx, &settings.auto_discard, kind)?;
+        if !was_active && self.discard.active() {
+            self.prepare_reconnect_engine(ctx);
+            self.coupons.disconnected();
+        }
+        Some(out)
+    }
+
+    fn coupon_output(&mut self, out: AutoTickOutput, settings: &ToolSettings) -> AutoTickOutput {
+        if self.coupons.take_finished() {
+            self.engine = AutoEngine::Gop(GopRunner::new(
+                settings.auto_gop.clone(),
+                settings.auto_dung_nhanh.follow_banh,
+            ));
+        }
+        out
+    }
+
+    fn coupon_gate(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        settings: &ToolSettings,
+    ) -> Option<AutoTickOutput> {
+        if self.kind() != AutoKind::AutoGop {
+            return None;
+        }
+        let out = self.coupons.tick(now, ctx, &settings.auto_gop)?;
+        Some(self.coupon_output(out, settings))
+    }
+
     pub fn tick(
         &mut self,
         now: u64,
@@ -246,6 +312,8 @@ impl AutoRunner {
         settings: &ToolSettings,
     ) -> AutoTickOutput {
         if ctx.is_dead {
+            self.discard.reset();
+            self.coupons.disconnected();
             self.ready_since = None;
             return AutoTickOutput {
                 status: AutoRunStatus::Paused {
@@ -259,11 +327,15 @@ impl AutoRunner {
             return out;
         }
         if self.reconnecting {
-            let required_npc = match &self.engine {
-                AutoEngine::MuaNhieu(r) => r.resume_npc(),
-                AutoEngine::Gop(r) => r.resume_npc(),
-                AutoEngine::Npc(r) => Some(r.resume_npc()),
-                AutoEngine::DungNhanh(_) => None,
+            let required_npc = if self.coupons.active() {
+                None
+            } else {
+                match &self.engine {
+                    AutoEngine::MuaNhieu(r) => r.resume_npc(),
+                    AutoEngine::Gop(r) => r.resume_npc(),
+                    AutoEngine::Npc(r) => Some(r.resume_npc()),
+                    AutoEngine::DungNhanh(_) => None,
+                }
             };
             if let Some(id) = required_npc.filter(|_| self.wait_for_recovery_npc) {
                 if !ctx.npcs.iter().any(|npc| i16::from(npc.template_id) == id) {
@@ -286,6 +358,12 @@ impl AutoRunner {
             self.reconnecting = false;
             self.ready_since = None;
             self.wait_for_recovery_npc = false;
+            if let Some(out) = self.discard_gate(now, ctx, settings) {
+                return out;
+            }
+            if let Some(out) = self.coupon_gate(now, ctx, settings) {
+                return out;
+            }
             let mut out = match &mut self.engine {
                 AutoEngine::DungNhanh(r) => r.tick(now, false, ctx.bag, &settings.auto_dung_nhanh),
                 AutoEngine::MuaNhieu(r) => r.resume(now, ctx),
@@ -296,6 +374,12 @@ impl AutoRunner {
                 out.log =
                     Some("Đã tự tiếp tục Auto sau khôi phục, giữ tiến độ lần chạy trước.".into());
             }
+            return out;
+        }
+        if let Some(out) = self.discard_gate(now, ctx, settings) {
+            return out;
+        }
+        if let Some(out) = self.coupon_gate(now, ctx, settings) {
             return out;
         }
         match &mut self.engine {
@@ -338,6 +422,22 @@ impl AutoRunner {
         }
         if self.reconnecting {
             return self.waiting_to_resume();
+        }
+        if let AutoEvent::ItemAction(request) = event {
+            let kind = self.kind();
+            return self
+                .discard
+                .confirm(now, ctx, &settings.auto_discard, request, kind);
+        }
+        if self.discard.active() {
+            return running(self.kind(), "Chờ vứt đồ xong rồi tiếp tục Auto", "", vec![]);
+        }
+        if self.coupons.active() {
+            let out = self.coupons.on_event(now, ctx, event);
+            return self.coupon_output(out, settings);
+        }
+        if let Some(out) = self.coupon_gate(now, ctx, settings) {
+            return out;
         }
         match &mut self.engine {
             AutoEngine::DungNhanh(r) => {

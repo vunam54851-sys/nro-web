@@ -153,7 +153,7 @@ function renderSettings(){
 function renderNpc(detail){
   const wrap=E('div'),enabled=manualAllowed(detail);
   wrap.append(E('p',{class:'subtle-note'},enabled?'Chọn NPC trong map hiện tại để mở menu hoặc cửa hàng.':'Kết nối và Dừng Auto trước khi thao tác NPC thủ công. Các lựa chọn cũ tự hết hiệu lực khi menu thay đổi.'));
-  for(const npc of detail.npcs){const id=npc.template_id,label=({18:'Karin · Zeno',56:'Shop Hồng Ngọc',66:'Nồi bánh · Điểm',92:'Shop Bánh'})[id]||`NPC ${id}`;
+  for(const npc of detail.npcs){const id=npc.template_id,label=({39:'Santa',18:'Karin · Zeno',56:'Shop Hồng Ngọc',66:'Nồi bánh · Điểm',92:'Shop Bánh'})[id]||`NPC ${id}`;
     wrap.append(E('div',{class:'list-item'},E('div',{},E('p',{},label),E('small',{},`ID ${id} · ${npc.x}, ${npc.y}`)),E('button',{disabled:!enabled,onClick:()=>perform(()=>send('open_npc',undefined,{npc:id}))},'Mở menu')));
   }
   if(!detail.npcs.length)wrap.append(E('p',{class:'subtle-note'},'Chưa có NPC trong dữ liệu bản đồ.'));

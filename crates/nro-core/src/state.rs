@@ -194,6 +194,8 @@ pub struct AccountSnapshot {
     pub logs: VecDeque<LogEntry>,
     pub settings: ToolSettings,
     #[serde(skip)]
+    pub(crate) coupon_refill_retry_at: u64,
+    #[serde(skip)]
     pub(crate) auto_recovery: crate::auto_recovery::AutoRecovery,
     #[serde(skip)]
     pub(crate) death_recovery: crate::death_recovery::DeathRecovery,
@@ -245,6 +247,7 @@ impl AccountSnapshot {
             settings,
             death_recovery: Default::default(),
             auto_recovery: Default::default(),
+            coupon_refill_retry_at: 0,
         }
     }
 

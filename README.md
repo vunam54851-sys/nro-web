@@ -149,6 +149,16 @@ Sau khi bạn bật một Auto, mọi lần Auto **tự dừng** đều được
 - Trong **Cài đặt**, chọn preset đích và bấm **Lưu đè preset đang chọn**. Cấu hình bản nháp được ghi ngay vào vault; acc có cấu hình riêng giữ ghi đè riêng cho tới khi bạn áp lại preset.
 - Update backend/frontend không ghi đè preset. Railway phải giữ volume `/app/data` và khóa `/app/data/vault.key`; không thay volume hoặc xóa vault khi cập nhật. JSON export là bản sao lưu có thể chuyển sang deployment khác.
 
+### Tự vứt đồ và bổ sung phiếu giảm giá
+
+Hai chức năng mới mặc định **tắt** để cấu hình cũ không tự phát sinh giao dịch. Bật rồi **Áp dụng** cho từng acc hoặc lưu/áp preset cho các acc cần dùng.
+
+- **Chung & khôi phục → Tự vứt đồ:** danh sách ID mặc định `[1436]` (Hộp thánh tôn), delay 600 ms, danh sách chỉnh được. Chỉ chạy cùng một Auto đang bật, khi nhân vật sống và map đã sẵn sàng. Vứt cả chồng vật phẩm trong túi; không đụng đồ đang mặc. Tool gửi yêu cầu, kiểm tra lại ID/ô túi/số lượng khi server hỏi xác nhận, rồi chờ túi cập nhật; không tự trừ đồ trong bộ nhớ. Dừng/Ngắt hủy yêu cầu đang chờ. Sau ba lần hết thời gian chờ, nghỉ 30 giây rồi mới thử lọc tiếp; Auto chính vẫn được tiếp tục.
+- **Gộp → Tự mua phiếu giảm giá 459:** khi tổng phiếu trong túi bằng 0, tạm dừng Gộp, nhảy tới Santa 39 ở map đích, chọn **Tiệm hồng ngọc tại vị trí thứ hai (index 1)** rồi tìm 459 trong tab **Quy đổi**. Chỉ mua sau khi xác minh đúng menu/shop; bật cơ chế `muanhieu`, mỗi đợt mặc định 1.000 phiếu, mục tiêu trong túi mặc định 100.000, delay 600 ms. Có thể chỉnh mục tiêu, số lượng mỗi đợt và delay; đợt cuối chỉ mua phần còn thiếu.
+- Chờ số phiếu thực tế trong túi tăng sau mỗi đợt, không đếm số lệnh gửi là số phiếu đã nhận. Mua đủ sẽ **bắt đầu lượt Gộp mới**, đặt lại tiến độ tab/vòng theo cấu hình đang lưu.
+- Thiếu Santa, thiếu tài nguyên, đầy túi, menu sai hoặc quá thời gian chờ: ghi log, **bỏ qua bước mua phiếu và bắt đầu lượt Gộp mới**, không kẹt ở bước bổ sung. Nếu đã gửi số lượng mà túi chưa cập nhật thì không phát lại lệnh mua đó. Mặc định nghỉ bổ sung 60 giây trước khi thử lại nếu phiếu vẫn bằng 0; thời gian này chỉnh được và giữ qua các lần watchdog tự bật lại Auto trong cùng tiến trình. Bấm Dừng rồi Bắt đầu chủ động cho phép thử lại ngay.
+- Reconnect bỏ menu/ô nhập/xác nhận vứt đồ của phiên cũ. Bước mua phiếu kiểm tra lại túi và mở lại Santa trước khi gửi số lượng mới. Các cài đặt này lưu trong preset, cấu hình acc và file JSON import/export như các trường khác.
+
 Hiện là mô hình một chủ dashboard, nhiều phiên đăng nhập của chủ đó. Có lớp xác thực, API, lưu trữ và worker tách riêng để mở rộng; đa người dùng vẫn cần thêm owner_id, phân quyền từng acc, kho khóa riêng, quota và kiểm thử cách ly. Không mở đăng ký công khai trên bản này.
 
 ## Kiểm thử và mã nguồn
@@ -169,7 +179,7 @@ Container chạy user không phải root. Docker build cũng chạy frontend/Rus
 
 ## Kết quả xác minh bản bàn giao
 
-- 136 kiểm thử Rust và 9 kiểm thử frontend đạt, không có cảnh báo biên dịch. Bao gồm bootstrap volume trống/khóa có sẵn, bỏ qua env khi restart, bảo toàn vault/khóa, Capsule VIP, reconnect và API.
+- 152 kiểm thử Rust và 9 kiểm thử frontend đạt, không có cảnh báo biên dịch. Bao gồm bootstrap volume trống/khóa có sẵn, bỏ qua env khi restart, bảo toàn vault/khóa, Capsule VIP, reconnect và API.
 - Launcher Windows đặt UTF-8 và dùng bước nhập mật khẩu có dấu `*`. Đã kiểm thử nhánh mật khẩu ngắn/không khớp/hủy/lỗi CLI, cùng luồng gọi executable thật qua stdin với dữ liệu Unicode giả.
 - Bản release Windows đã chạy thử qua HTTP với dữ liệu giả: setup, chống ghi đè, healthcheck cổng tùy chỉnh, cookie login, bearer login từ origin FE riêng, CORS/CSRF, lưu cài đặt qua restart và xóa tài khoản.
 - Bản sửa Railway đã chạy acceptance cục bộ với executable thật và stdin đóng: volume trống, tạo admin từ env, login, PORT, log không lộ mật khẩu, restart giữ nguyên byte khóa/vault và tài khoản, thiếu/sai env sau setup không reset admin. Đăng nhập thật trên Railway cần người vận hành đặt Variables và redeploy commit mới.

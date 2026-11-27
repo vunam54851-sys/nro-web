@@ -1,5 +1,56 @@
 use super::*;
 
+#[test]
+fn coupon_failure_backoff_survives_automatic_restart_but_manual_stop_clears_it() {
+    let (mut snap, mut config, mut endpoint) = fixture();
+    snap.map_id = 5;
+    snap.settings.auto_gop.coupon_refill_enabled = true;
+    let mut active = AutoKind::None;
+    let mut runner = None;
+    handle_online_command(
+        AccountCommand::StartAuto(AutoKind::AutoGop),
+        &mut snap,
+        &mut config,
+        &mut endpoint,
+        &mut active,
+        &mut runner,
+    );
+    run_auto_tick(0, &mut snap, &mut active, &mut runner);
+    assert_eq!(runner.as_ref().unwrap().coupon_retry_after(), 60000);
+    apply_auto_output(
+        nro_autos::AutoTickOutput {
+            stopped: true,
+            status: AutoRunStatus::Stopped {
+                kind: active,
+                reason: "fixture stop".into(),
+            },
+            ..Default::default()
+        },
+        &mut snap,
+        &mut active,
+        &mut runner,
+    );
+    assert_eq!(snap.coupon_refill_retry_at, 60000);
+    let now = Instant::now();
+    auto_recovery_tick(now, &mut snap, &mut active, &mut runner);
+    auto_recovery_tick(
+        now + Duration::from_secs(20),
+        &mut snap,
+        &mut active,
+        &mut runner,
+    );
+    assert_eq!(runner.as_ref().unwrap().coupon_retry_after(), 60000);
+    handle_online_command(
+        AccountCommand::StopAuto("manual".into()),
+        &mut snap,
+        &mut config,
+        &mut endpoint,
+        &mut active,
+        &mut runner,
+    );
+    assert_eq!(snap.coupon_refill_retry_at, 0);
+}
+
 fn fixture() -> (AccountSnapshot, AccountConfig, ServerEndpoint) {
     let config = AccountConfig {
         id: "test".into(),

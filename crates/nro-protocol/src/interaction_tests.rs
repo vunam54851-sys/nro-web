@@ -1,6 +1,29 @@
 use crate::*;
 
 #[test]
+fn item_discard_confirmation_fields_and_truncation_match_client_protocol() {
+    let mut w = MsgWriter::new();
+    w.write_i8(1)
+        .write_i8(1)
+        .write_i8(-2)
+        .write_utf("Vứt toàn bộ vật phẩm?");
+    let msg = Message::from_writer(-43, w);
+    let parsed = parse_item_action(&msg).unwrap();
+    assert_eq!((parsed.action, parsed.where_loc, parsed.slot), (1, 1, -2));
+    assert_eq!(
+        build_use_item(1, 1, -2, -1),
+        Message::new(-43, vec![1, 1, 254])
+    );
+    assert_eq!(
+        build_use_item(2, 1, -2, -1),
+        Message::new(-43, vec![2, 1, 254])
+    );
+    for length in 0..msg.data.len() {
+        assert!(parse_item_action(&Message::new(-43, msg.data[..length].to_vec())).is_err());
+    }
+}
+
+#[test]
 fn capsule_list_pairs_names_planets_and_selects_index_not_map_id() {
     let mut w = MsgWriter::new();
     w.write_i8(2)

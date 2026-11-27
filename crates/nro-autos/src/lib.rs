@@ -123,3 +123,9 @@ impl AutoRunStatus {
         }
     }
 }
+
+mod coupon_refill;
+mod discard;
+
+#[cfg(test)]
+mod maintenance_tests;

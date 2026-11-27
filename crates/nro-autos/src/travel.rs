@@ -165,7 +165,7 @@ impl Travel {
 }
 
 // Exact accent-insensitive names; never a substring or a fixed menu index.
-fn map_key(text: &str) -> String {
+pub(crate) fn map_key(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .filter_map(|c| {

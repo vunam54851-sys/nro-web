@@ -2,6 +2,25 @@
 use crate::{ClientInputPacket, ItemOption, Message, NpcMenuPacket, ProtocolError};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemActionRequest {
+    pub action: i8,
+    pub where_loc: i8,
+    pub slot: i8,
+    pub info: String,
+}
+
+/// Controller -43 / Panel.itemRequest. Action 0 is not a discard confirmation.
+pub fn parse_item_action(msg: &Message) -> Result<ItemActionRequest, ProtocolError> {
+    let mut r = msg.reader();
+    Ok(ItemActionRequest {
+        action: r.read_i8()?,
+        where_loc: r.read_i8()?,
+        slot: r.read_i8()?,
+        info: r.read_utf()?,
+    })
+}
+
 /// Controller.cs -91: each destination has a map name and a planet label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapsuleDestination {

@@ -942,6 +942,21 @@ fn handle_server_message(
 ) -> Vec<Message> {
     let mut out = Vec::new();
     match msg.cmd {
+        -43 => {
+            if session_ready(snap) && !snap.death_recovery.is_blocking() {
+                if let (Some(runner), Ok(request)) =
+                    (auto_runner.as_mut(), nro_protocol::parse_item_action(msg))
+                {
+                    let result = runner.on_event(
+                        now_millis(),
+                        &auto_context(snap),
+                        AutoEvent::ItemAction(&request),
+                        &snap.settings,
+                    );
+                    out.extend(apply_auto_output(result, snap, active_auto, auto_runner));
+                }
+            }
+        }
         -91 => match nro_protocol::parse_capsule_destinations(msg) {
             Ok(maps) => {
                 if session_ready(snap) && !snap.death_recovery.is_blocking() {
@@ -1409,6 +1424,7 @@ fn death_recovery_tick(
 }
 
 fn clear_auto_recovery(snap: &mut AccountSnapshot) {
+    snap.coupon_refill_retry_at = 0;
     snap.auto_recovery = Default::default();
     snap.auto_restart_remaining_secs = None;
     snap.auto_restart_attempts = 0;
@@ -1430,6 +1446,9 @@ fn auto_recovery_tick(
     };
     *active = kind;
     *runner = AutoRunner::new(kind, &snap.settings);
+    if let Some(auto) = runner.as_mut() {
+        auto.defer_coupon_until(snap.coupon_refill_retry_at);
+    }
     snap.travel_retry_available = false;
     snap.npc_menu = None;
     snap.client_input = None;
@@ -1490,6 +1509,10 @@ fn apply_auto_output(
         snap.push_log(LogLevel::Info, log);
     }
     if out.stopped {
+        if let Some(auto) = runner.as_ref() {
+            snap.coupon_refill_retry_at =
+                snap.coupon_refill_retry_at.max(auto.coupon_retry_after());
+        }
         *active_auto = AutoKind::None;
         *runner = None;
     }

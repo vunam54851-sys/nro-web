@@ -52,6 +52,29 @@
             "help": "Ngăn cách các ID bằng dấu phẩy. Túi luôn theo dõi 1581 và 459."
           }
         ]
+      },
+      {
+        "title": "Tự vứt đồ khi đang chạy Auto",
+        "fields": [
+          {
+            "key": "auto_discard.enabled",
+            "label": "Bật tự vứt đồ trong túi",
+            "type": "boolean"
+          },
+          {
+            "key": "auto_discard.item_ids",
+            "label": "Danh sách ID vứt",
+            "type": "array",
+            "help": "Mặc định 1436: Hộp thánh tôn. Vứt toàn bộ chồng vật phẩm; không động đồ đang mặc."
+          },
+          {
+            "key": "auto_discard.delay_ms",
+            "label": "Nghỉ giữa các lần vứt (ms)",
+            "type": "number",
+            "min": 100,
+            "max": 60000
+          }
+        ]
       }
     ]
   },
@@ -203,6 +226,45 @@
     "key": "auto_gop",
     "title": "Gộp · Chung / Bánh / HN / Điểm / Zeno",
     "groups": [
+      {
+        "title": "Tự mua phiếu giảm giá 459 khi hết",
+        "fields": [
+          {
+            "key": "coupon_refill_enabled",
+            "label": "Tự mua phiếu tại Santa 39 khi Gộp còn 0 phiếu",
+            "type": "boolean"
+          },
+          {
+            "key": "coupon_target",
+            "label": "Mục tiêu phiếu trong túi",
+            "type": "number",
+            "min": 1,
+            "max": 1000000
+          },
+          {
+            "key": "coupon_batch",
+            "label": "Số phiếu mỗi đợt",
+            "type": "number",
+            "min": 1,
+            "max": 1000
+          },
+          {
+            "key": "coupon_delay_ms",
+            "label": "Nghỉ giữa các đợt mua (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "coupon_retry_seconds",
+            "label": "Nghỉ trước lần bổ sung tiếp theo (giây)",
+            "type": "number",
+            "min": 10,
+            "max": 3600,
+            "help": "Thiếu Santa/tài nguyên hoặc lỗi shop: bỏ qua mua, chạy lượt Gộp mới. Chỉ tính số phiếu server đã cập nhật vào túi."
+          }
+        ]
+      },
       {
         "title": "Quy trình chung",
         "fields": [

@@ -7,6 +7,127 @@ use tokio::net::TcpListener;
 mod capsule_tests;
 
 #[tokio::test]
+async fn tcp_coupon_refill_waits_for_real_bag_then_starts_gop_shop() {
+    use nro_protocol::{build_buy_item, build_client_input, build_confirm_menu, build_open_menu};
+    let mut settings = ToolSettings::default();
+    settings.auto_gop.coupon_refill_enabled = true;
+    settings.auto_gop.coupon_target = 1000;
+    settings.auto_gop.run_tab = 2;
+    let (mut server, cmd, mut state, task, _) = start_worker(settings).await;
+    let mut cipher = mock_login(&mut server).await;
+    let mut santa = map_with_shop_npc();
+    let npc_at = santa.data.len() - 3;
+    santa.data[npc_at] = 39;
+    assert_eq!(parse_map_info(&santa).unwrap().npcs[0].template_id, 39);
+    for message in [character(), santa] {
+        server
+            .write_all(&server_frame(&message, &mut cipher))
+            .await
+            .unwrap();
+        next_client_frame(&mut server, &mut cipher).await;
+    }
+    let mut bag = MsgWriter::new();
+    bag.write_i8(0).write_u8(0);
+    server
+        .write_all(&server_frame(&Message::from_writer(-36, bag), &mut cipher))
+        .await
+        .unwrap();
+    wait_snapshot(&mut state, |s| s.bag.count_item(459) == 0).await;
+    cmd.send(AccountCommand::StartAuto(AutoKind::AutoGop))
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_chat("muanhieu")
+    );
+    let mut ack = MsgWriter::new();
+    ack.write_utf("Bật auto mua số lượng lớn");
+    server
+        .write_all(&server_frame(&Message::from_writer(-25, ack), &mut cipher))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_open_menu(39)
+    );
+    let mut menu = MsgWriter::new();
+    menu.write_i16(39)
+        .write_utf("Santa")
+        .write_u8(2)
+        .write_utf("Khác")
+        .write_utf("Tiệm hồng ngọc");
+    server
+        .write_all(&server_frame(&Message::from_writer(32, menu), &mut cipher))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_confirm_menu(39, 1)
+    );
+    let mut shop = MsgWriter::new();
+    shop.write_i8(3)
+        .write_u8(1)
+        .write_utf("Quy đổi")
+        .write_u8(1)
+        .write_i16(459)
+        .write_i16(1581)
+        .write_i32(1)
+        .write_u8(0)
+        .write_i8(0)
+        .write_i8(0);
+    server
+        .write_all(&server_frame(&Message::from_writer(-44, shop), &mut cipher))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_buy_item(3, 459, 0)
+    );
+    server
+        .write_all(&server_frame(&quantity_form(), &mut cipher))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_client_input(&["1000"])
+    );
+    assert_eq!(state.borrow().bag.count_item(459), 0);
+    server
+        .write_all(&server_frame(&quantity_form(), &mut cipher))
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_millis(150), server.read_u8())
+        .await
+        .is_err());
+    server
+        .write_all(&server_frame(&map_with_shop_npc(), &mut cipher))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_finish_load_map()
+    );
+    let mut bag = MsgWriter::new();
+    bag.write_i8(0)
+        .write_u8(1)
+        .write_i16(459)
+        .write_i32(1000)
+        .write_utf("")
+        .write_utf("")
+        .write_u8(0);
+    server
+        .write_all(&server_frame(&Message::from_writer(-36, bag), &mut cipher))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_open_menu(56)
+    );
+    wait_snapshot(&mut state, |s| s.bag.count_item(459) == 1000).await;
+    cmd.send(AccountCommand::Shutdown).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn tcp_self_stop_retries_twice_then_reconnects_and_resumes_after_fresh_login() {
     let mut settings = ToolSettings::default();
     settings.auto_dung_nhanh.item_ids.clear();
@@ -82,6 +203,72 @@ async fn tcp_self_stop_retries_twice_then_reconnects_and_resumes_after_fresh_log
         .await
         .is_err());
     assert!(timeout(Duration::from_millis(150), listener.accept())
+        .await
+        .is_err());
+    cmd.send(AccountCommand::Shutdown).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_discard_requires_server_request_and_stop_cancels_confirmation() {
+    let mut settings = ToolSettings::default();
+    settings.auto_discard.enabled = true;
+    settings.auto_dung_nhanh.item_ids = vec![1581];
+    let (mut server, cmd, mut state, task, _) = start_worker(settings).await;
+    let mut cipher = mock_login(&mut server).await;
+    for message in [character(), map()] {
+        server
+            .write_all(&server_frame(&message, &mut cipher))
+            .await
+            .unwrap();
+        next_client_frame(&mut server, &mut cipher).await;
+    }
+    let mut bag = MsgWriter::new();
+    bag.write_i8(0)
+        .write_u8(1)
+        .write_i16(1436)
+        .write_i32(99)
+        .write_utf("")
+        .write_utf("")
+        .write_u8(0);
+    server
+        .write_all(&server_frame(&Message::from_writer(-36, bag), &mut cipher))
+        .await
+        .unwrap();
+    wait_snapshot(&mut state, |s| s.bag.count_item(1436) == 99).await;
+    cmd.send(AccountCommand::StartAuto(AutoKind::AutoDungNhanh))
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_use_item(1, 1, 0, -1)
+    );
+    let mut confirmation = MsgWriter::new();
+    confirmation
+        .write_i8(1)
+        .write_i8(1)
+        .write_i8(0)
+        .write_utf("Discard fixture");
+    let request = Message::from_writer(-43, confirmation);
+    server
+        .write_all(&server_frame(&request, &mut cipher))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client_frame(&mut server, &mut cipher).await,
+        build_use_item(2, 1, 0, -1)
+    );
+    assert_eq!(state.borrow().bag.count_item(1436), 99);
+    cmd.send(AccountCommand::StopAuto("manual".into())).unwrap();
+    wait_snapshot(
+        &mut state,
+        |s| matches!(&s.auto_status,AutoRunStatus::Stopped {reason,..} if reason=="manual"),
+    )
+    .await;
+    server
+        .write_all(&server_frame(&request, &mut cipher))
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_millis(200), server.read_u8())
         .await
         .is_err());
     cmd.send(AccountCommand::Shutdown).unwrap();
