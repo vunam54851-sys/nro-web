@@ -89,6 +89,19 @@ def main(binary):
             account=dict(id='bootstrap_fixture',server='PROJ1',username='synthetic-game-user',
                          password='synthetic-game-password',preset='default_farm',auto_connect=False)
             assert request('/api/accounts','POST',account,token,csrf)[0]==200
+            status, headers, bundle = request('/api/accounts/export', 'POST', {'ids': []}, token, csrf)
+            assert status == 200 and 'no-store' in headers['Cache-Control']
+            assert bundle['accounts'][0]['password'] == 'synthetic-game-password'
+            bundle['presets']['default_farm']['settings']['reconnect_wait_minutes'] = 9
+            serialized = json.dumps(bundle)
+            # Bulk backups can exceed the default 1 MiB API body limit.
+            padded = ' ' * (1024 * 1024) + serialized
+            status, _, preview = request('/api/accounts/import', 'POST', {'json': padded, 'preview': True}, token, csrf)
+            assert status == 200 and preview['report']['updated'] == 1
+            assert request('/api/accounts/import', 'POST', {'json': serialized}, token, csrf)[0] == 200
+            preset = bundle['presets']['default_farm']
+            preset['settings']['reconnect_wait_minutes'] = 11
+            assert request('/api/presets/default_farm', 'PUT', preset, token, csrf)[0] == 200
             assert key.is_file() and vault.is_file()
         finally: logs=stopped(process)
         assert 'bootstrap: key created' in logs and 'bootstrap: admin created' in logs
@@ -106,6 +119,7 @@ def main(binary):
                 assert login('synthetic-wrong-password')[0]==401
                 boot=request('/api/bootstrap',token=identity['token'])[2]
                 assert boot['accounts'][0]['id']=='bootstrap_fixture'
+                assert boot['presets']['presets']['default_farm']['settings']['reconnect_wait_minutes'] == 11
                 assert fingerprint(key)==key_before and fingerprint(vault)==vault_before
             finally: logs=stopped(process)
             assert 'bootstrap: key loaded' in logs
@@ -118,7 +132,7 @@ def main(binary):
                               text=True,encoding='utf-8',timeout=15)
         assert result.returncode!=0 and not key.exists() and fingerprint(vault)==vault_before
         assert PASSWORD not in result.stdout+result.stderr
-        print('Bootstrap smoke PASS: empty single volume, env admin login, Railway PORT, healthcheck, secret-free logs, restart preserves key/admin/accounts, invalid/missing env skipped after setup, lost-key vault protected.')
+        print('Bootstrap smoke PASS: empty single volume, env admin login, Railway PORT, healthcheck, secret-free logs, JSON import/export and preset overwrite, restart preserves key/admin/accounts/presets, invalid/missing env skipped after setup, lost-key vault protected.')
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()

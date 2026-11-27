@@ -118,30 +118,42 @@ pub struct AppConfigStore {
 
 impl AppConfigStore {
     pub fn load_from_dir(config_dir: impl AsRef<Path>) -> Self {
+        Self::try_load_from_dir(config_dir)
+            .expect("Cannot load config; existing files were preserved")
+    }
+
+    pub fn try_load_from_dir(config_dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = config_dir.as_ref().to_path_buf();
         let presets_path = dir.join("presets.json");
         let accounts_path = dir.join("accounts.local.json");
 
-        let presets_file = fs::read_to_string(&presets_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<PresetsFile>(&s).ok())
-            .filter(|p| !p.presets.is_empty())
-            .unwrap_or_default();
-
-        let mut accounts_file = fs::read_to_string(&accounts_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<AccountsFile>(&s).ok())
-            .unwrap_or_default();
+        fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+            match fs::read_to_string(path) {
+                Ok(text) => serde_json::from_str(&text).map_err(|_| {
+                    format!(
+                        "Invalid config file {}; restore a backup before continuing",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+                Err(_) => Err("Cannot read config directory; existing files were preserved".into()),
+            }
+        }
+        let presets_file: PresetsFile = load(&presets_path)?;
+        if presets_file.presets.is_empty() {
+            return Err("Preset file is empty; existing files were preserved".into());
+        }
+        let mut accounts_file: AccountsFile = load(&accounts_path)?;
 
         for (k, v) in default_servers() {
             accounts_file.servers.entry(k).or_insert(v);
         }
 
-        Self {
+        Ok(Self {
             config_dir: dir,
             presets_file,
             accounts_file,
-        }
+        })
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -150,8 +162,7 @@ impl AppConfigStore {
 
         let presets_json = serde_json::to_string_pretty(&self.presets_file)
             .map_err(|e| format!("lỗi serialize presets: {e}"))?;
-        fs::write(self.config_dir.join("presets.json"), presets_json)
-            .map_err(|e| format!("không thể ghi presets.json: {e}"))?;
+        self.atomic_write("presets.json", presets_json.as_bytes())?;
 
         self.save_accounts_file(&self.accounts_file)
     }
@@ -171,30 +182,64 @@ impl AppConfigStore {
     fn save_accounts_file(&self, accounts: &AccountsFile) -> Result<(), String> {
         fs::create_dir_all(&self.config_dir)
             .map_err(|e| format!("không thể tạo thư mục config: {e}"))?;
-        let accounts_json = serde_json::to_vec_pretty(accounts)
-            .map_err(|e| format!("lỗi serialize accounts: {e}"))?;
+        let bytes = serde_json::to_vec_pretty(accounts).map_err(|_| "Cannot serialize accounts")?;
+        self.atomic_write("accounts.local.json", &bytes)
+    }
+
+    fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let temp_path = self
+        let temp = self
             .config_dir
-            .join(format!("accounts.local.{}.{stamp}.tmp", std::process::id()));
+            .join(format!("{name}.{}.{stamp}.tmp", std::process::id()));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp_path)
-            .map_err(|e| format!("không thể tạo file tạm accounts: {e}"))?;
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
         let result = (|| {
-            file.write_all(&accounts_json)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp_path, self.config_dir.join("accounts.local.json"))
+            fs::rename(&temp, self.config_dir.join(name))
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&temp_path);
+            let _ = fs::remove_file(&temp);
         }
-        result.map_err(|e| format!("không thể ghi accounts.local.json: {e}"))
+        result.map_err(|e| e.to_string())
+    }
+
+    pub fn save_preset(&mut self, key: String, preset: PresetConfig) -> Result<(), String> {
+        let mut next = self.presets_file.clone();
+        next.presets.insert(key, preset);
+        let bytes = serde_json::to_vec_pretty(&next).map_err(|_| "Cannot serialize presets")?;
+        self.atomic_write("presets.json", &bytes)?;
+        self.presets_file = next;
+        Ok(())
+    }
+
+    pub fn import_json(
+        &mut self,
+        json: &str,
+    ) -> Result<(crate::account_transfer::ImportReport, Vec<String>), String> {
+        let (accounts, presets, report, ids) =
+            crate::account_transfer::prepare_import(json, &self.accounts_file, &self.presets_file)?;
+        // Presets first: an interrupted import cannot leave accounts referring to missing presets.
+        let bytes = serde_json::to_vec_pretty(&presets).map_err(|_| "Cannot serialize presets")?;
+        let old_bytes = serde_json::to_vec_pretty(&self.presets_file)
+            .map_err(|_| "Cannot serialize presets")?;
+        self.atomic_write("presets.json", &bytes)?;
+        if let Err(error) = self.save_accounts_file(&accounts) {
+            self.atomic_write("presets.json", &old_bytes)
+                .map_err(|_| "Import failed; preset rollback failed, inspect config storage")?;
+            return Err(error);
+        }
+        self.presets_file = presets;
+        self.accounts_file = accounts;
+        Ok((report, ids))
     }
 
     pub fn effective_settings(&self, account: &AccountConfig) -> ToolSettings {
@@ -216,6 +261,68 @@ impl AppConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_account_import_rolls_back_preset_file_and_keeps_workers_source_unchanged() {
+        let mut store = scratch_store();
+        store.save().unwrap();
+        let before_accounts = store.accounts_file.clone();
+        let before_presets = store.presets_file.clone();
+        let preset_bytes = fs::read(store.config_dir.join("presets.json")).unwrap();
+        let mut bundle = crate::account_transfer::export(&store.accounts_file, &store.presets_file, &[]).unwrap();
+        bundle.presets.get_mut("default_farm").unwrap().settings.reconnect_wait_minutes = 17;
+        fs::rename(store.config_dir.join("accounts.local.json"), store.config_dir.join("saved-accounts.json")).unwrap();
+        fs::create_dir(store.config_dir.join("accounts.local.json")).unwrap();
+        assert!(store.import_json(&serde_json::to_string(&bundle).unwrap()).is_err());
+        assert_eq!(store.accounts_file, before_accounts);
+        assert_eq!(store.presets_file, before_presets);
+        assert_eq!(fs::read(store.config_dir.join("presets.json")).unwrap(), preset_bytes);
+    }
+
+    #[test]
+    fn malformed_preset_is_never_silently_replaced_by_defaults() {
+        let store = scratch_store();
+        store.save().unwrap();
+        let path = store.config_dir.join("presets.json");
+        fs::write(&path, "invalid synthetic config").unwrap();
+        assert!(AppConfigStore::try_load_from_dir(&store.config_dir).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "invalid synthetic config"
+        );
+    }
+
+    #[test]
+    fn saved_preset_and_import_survive_reloads_and_failed_save_keeps_memory() {
+        let mut store = scratch_store();
+        store.save().unwrap();
+        let mut preset = store.presets_file.presets["default_farm"].clone();
+        preset.settings.reconnect_wait_minutes = 13;
+        store
+            .save_preset("default_farm".into(), preset.clone())
+            .unwrap();
+        let mut restored = AppConfigStore::load_from_dir(&store.config_dir);
+        assert_eq!(restored.presets_file.presets["default_farm"], preset);
+        let bundle =
+            crate::account_transfer::export(&store.accounts_file, &store.presets_file, &[])
+                .unwrap();
+        restored
+            .import_json(&serde_json::to_string(&bundle).unwrap())
+            .unwrap();
+        assert_eq!(
+            AppConfigStore::load_from_dir(&store.config_dir).presets_file,
+            store.presets_file
+        );
+        let before = restored.presets_file.clone();
+        fs::rename(
+            store.config_dir.join("presets.json"),
+            store.config_dir.join("saved-presets.json"),
+        )
+        .unwrap();
+        fs::create_dir(store.config_dir.join("presets.json")).unwrap();
+        assert!(restored.save_preset("new".into(), preset).is_err());
+        assert_eq!(restored.presets_file, before);
+    }
 
     #[test]
     fn capsule_destination_defaults_and_preset_account_override_roundtrip() {

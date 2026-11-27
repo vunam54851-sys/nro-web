@@ -79,6 +79,7 @@ function renderDetail(force=false){
   const detail=S.detail;$('detail-empty').hidden=Boolean(detail);$('detail-active').hidden=!detail;if(!detail)return;
   $('detail-title').textContent=detail.account_id;$('detail-server').textContent=`${detail.server} · ${detail.char_name||detail.username}`;
   const row=S.accounts.find(a=>a.id===detail.account_id);$('detail-status').replaceChildren(row?badge(row):'',E('p',{class:'subtle-note'},autoLabel(detail.auto_status)));
+  if(detail.auto_restart_remaining_secs!=null)$('detail-status').append(E('p',{class:'subtle-note'},`Tự khôi phục sau ${detail.auto_restart_remaining_secs}s; đã thử ${detail.auto_restart_attempts}/2 lần. Bấm Dừng để hủy.`));
   document.querySelectorAll('[data-tab]').forEach(button=>button.classList.toggle('active',button.dataset.tab===S.tab));
   if($('capture-map'))$('capture-map').disabled=!canCaptureMap(detail);
   if(!force && $('detail-content').contains(document.activeElement) && document.activeElement.matches('input,textarea,select'))return;
@@ -141,6 +142,9 @@ function renderSettings(){
     }wrap.append(fields);
   }
   wrap.append(E('p',{class:'subtle-note'},'Mua/Gộp/NPC giữ cấu hình của lần chạy; Dừng rồi Bắt đầu lượt mới để nhận các thay đổi. Dùng Nhanh và cài đặt khôi phục nhận ngay.'),E('div',{class:'action-row'},E('button',{onClick:()=>{applyFastDelays(S.draft,S.fast);markDirty();renderDetail(true);}},'Đặt delay nhanh cho 3 Auto'),E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=clone(S.detail.settings);S.dirty=false;renderDetail(true);})},'Tải lại')));
+  const presetChoice=selectOptions(Object.entries(S.presets).map(([key,v])=>[key,`${v.label} (${key})`]),S.savePreset||S.meta.find(a=>a.id===S.selected)?.preset||Object.keys(S.presets)[0]);
+  presetChoice.addEventListener('change',()=>{S.savePreset=presetChoice.value;});
+  wrap.append(E('div',{class:'action-row'},labeled('Preset đang chọn',presetChoice),E('button',{onClick:()=>perform(async()=>{for(const input of wrap.querySelectorAll('input'))if(!input.reportValidity())return;await overwritePreset(presetChoice.value);})},'Lưu đè preset đang chọn')));
   const apply=async ids=>{for(const control of wrap.querySelectorAll('input'))if(!control.reportValidity())return;if(!ids.length)throw new Error('Chưa chọn tài khoản');await api('settings',{method:'PUT',body:{ids,settings:S.draft}});S.dirty=false;await refreshMeta();await loadWorld();renderDetail(true);toast(`Đã áp dụng và lưu cho ${ids.length} tài khoản`);};
   wrap.append(E('div',{class:'settings-actions'},E('button',{class:'primary',onClick:()=>perform(()=>apply([S.selected]))},'Áp dụng acc này'),E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>apply([...S.checked]))},'Áp acc đã tick'),E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng bản nháp đang xem?','Áp cho tất cả'))await apply(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ'),E('button',{onClick:()=>presetSaveDialog()},'Lưu preset')));
   return wrap;
@@ -196,6 +200,44 @@ function presetSaveDialog(){
   const form=E('form',{class:'dialog-form'},labeled('Mã preset',key),labeled('Tên hiển thị',label),E('p',{class:'subtle-note'},'Lưu toàn bộ cấu hình bản nháp thành preset. Áp preset để dùng chung cho các acc.'),E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu preset')));
   form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{if(S.presets[key.value]&&!await confirmDialog('Ghi đè preset?',`Preset ${key.value} đã tồn tại. Cập nhật cấu hình dùng chung?`,'Cập nhật preset'))return;await api(`presets/${encodeURIComponent(key.value)}`,{method:'PUT',body:{label:label.value,settings:config}});$('dialog').close();await refreshMeta();toast('Đã lưu preset');});});openDialog('Lưu preset mới',form);
 }
+async function overwritePreset(name){
+  if(!S.presets[name])throw new Error('Hãy chọn preset cần lưu đè');
+  const config=clone(S.draft||S.detail?.settings||S.defaults);
+  if(!await confirmDialog('Lưu đè preset đang chọn?',`Lưu bản nháp vào preset ${name}? Các acc dùng preset này và không có cấu hình riêng sẽ nhận thay đổi.`,'Lưu đè preset'))return;
+  await api(`presets/${encodeURIComponent(name)}`,{method:'PUT',body:{label:S.presets[name].label,settings:config}});
+  await refreshMeta();await loadWorld();toast('Đã lưu preset trên backend; giữ lại qua update khi dùng volume dữ liệu');
+}
+function transferDialog(){
+  let source=null,previewRevision=0;
+  const file=E('input',{type:'file',accept:'.json,application/json'}),report=E('p',{class:'subtle-note'});
+  const commit=E('button',{class:'primary',disabled:true,onClick:()=>perform(async()=>{
+    if(source===null)return;
+    const result=await api('accounts/import',{method:'POST',body:{json:source}});
+    source=null;S.draft=null;S.dirty=false;$('dialog').close();await refreshMeta();await loadWorld();renderDetail(true);
+    toast(`Đã nhập: thêm ${result.report.added}, cập nhật ${result.report.updated} acc`);
+  })},'Xác nhận nhập và lưu');
+  file.addEventListener('change',()=>{
+    source=null;commit.disabled=true;report.textContent='';
+    const selected=file.files[0],revision=++previewRevision;if(!selected)return;
+    if(S.pending){report.textContent='Đang xử lý thao tác khác. Hãy chọn lại file sau khi hoàn tất.';return;}
+    perform(async()=>{
+    if(selected.size>16*1024*1024)throw new Error('File JSON tối đa 16 MiB');
+    const text=await selected.text();
+    const result=await api('accounts/import',{method:'POST',body:{json:text,preview:true}});
+    if(revision!==previewRevision||!file.isConnected)return;
+    source=text;report.textContent=`Thêm ${result.report.added}, cập nhật ${result.report.updated} acc trùng ID; nhập ${result.report.presets} preset. Các acc trong file sẽ ngắt Auto/kết nối và ở Offline. Các preset/server cùng mã được cập nhật.`;commit.disabled=false;
+    });
+  });
+  const download=ids=>perform(async()=>{
+    const bundle=await api('accounts/export',{method:'POST',body:{ids}});
+    const url=URL.createObjectURL(new Blob([JSON.stringify(bundle,null,2)],{type:'application/json'}));
+    const link=E('a',{href:url,download:`nro-accounts-${new Date().toISOString().replace(/[:.]/g,'-')}.json`});document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('Đã xuất JSON kèm mật khẩu game và preset');
+  });
+  openDialog('Import / Export tài khoản JSON',E('div',{class:'dialog-form'},
+    E('p',{class:'subtle-note'},'File chứa mật khẩu game, server, preset và cấu hình riêng. Giữ file ở nơi riêng tư. Dùng được giữa desktop và web.'),
+    E('div',{class:'action-row'},E('button',{onClick:()=>download([])},'Xuất toàn bộ'),E('button',{disabled:!S.checked.size,onClick:()=>download([...S.checked])},'Xuất acc đã tick')),
+    labeled('Chọn JSON để kiểm tra trước khi nhập',file),report,E('div',{class:'dialog-actions'},commit)),()=>{source=null;previewRevision++;file.value='';});
+}
 function presetEditor(name){
   const existing=S.presets[name],draft=clone(existing?.settings||S.defaults),key=E('input',{required:true,value:name||'',readOnly:Boolean(name),pattern:'[A-Za-z0-9_.-]{1,64}',maxlength:'64'}),label=E('input',{required:true,value:existing?.label||'',maxlength:'200'}),form=E('form',{class:'dialog-form'},labeled('Mã preset',key),labeled('Tên hiển thị',label));
   for(const section of S.schema){const block=E('details',{class:'settings-group'},E('summary',{},section.title));
@@ -234,3 +276,5 @@ $('detail-tabs').addEventListener('click',event=>{const button=event.target.clos
 document.querySelectorAll('[data-bulk]').forEach(button=>button.addEventListener('click',()=>perform(async()=>{const ids=[...S.checked],action=button.dataset.bulk;if(action==='delete')await removeAccounts(ids);else{await send(action,ids,action==='start'?{kind:$('bulk-auto').value}:{});toast(`Đã gửi lệnh cho ${ids.length} acc`);}})));
 document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>{({presets:presetsDialog,servers:serversDialog,guide:guideDialog,dashboard:()=>{}})[button.dataset.nav]();}));
 try{S.schema=await fetch('./schema.json').then(response=>{if(!response.ok)throw new Error('Không tải được cấu hình giao diện');return response.json();});const user=await api('session',{silent:true});S.csrf=user.csrf;$('owner-name').textContent=user.username;await enter();}catch(error){showLogin();if(!S.schema.length)$('login-error').textContent=error.message;}
+
+document.querySelector('.bulk-toolbar').append(E('button',{onClick:transferDialog},'Import / Export JSON'));

@@ -6,6 +6,88 @@ use tokio::net::TcpListener;
 #[path = "capsule_worker_tests.rs"]
 mod capsule_tests;
 
+#[tokio::test]
+async fn tcp_self_stop_retries_twice_then_reconnects_and_resumes_after_fresh_login() {
+    let mut settings = ToolSettings::default();
+    settings.auto_dung_nhanh.item_ids.clear();
+    settings.auto_reconnect = false;
+    let (mut server, cmd, mut state, task, listener) = start_worker(settings.clone()).await;
+    let mut cipher = mock_login(&mut server).await;
+    for message in [character(), map()] {
+        server
+            .write_all(&server_frame(&message, &mut cipher))
+            .await
+            .unwrap();
+        next_client_frame(&mut server, &mut cipher).await;
+    }
+    wait_snapshot(&mut state, |s| s.connection.is_online()).await;
+    cmd.send(AccountCommand::StartAuto(AutoKind::AutoDungNhanh))
+        .unwrap();
+    wait_snapshot(&mut state, |s| s.auto_restart_remaining_secs.is_some()).await;
+    for expected in 1..=2 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(20100)).await;
+        tokio::time::resume();
+        wait_snapshot(&mut state, |s| {
+            s.auto_restart_attempts == expected && s.auto_restart_remaining_secs.is_some()
+        })
+        .await;
+    }
+    // The reconnect creates a new run using the currently saved settings.
+    settings.auto_dung_nhanh.item_ids = vec![1581];
+    cmd.send(AccountCommand::UpdateSettings {
+        settings,
+        preset_name: None,
+    })
+    .unwrap();
+    wait_snapshot(&mut state, |s| {
+        s.settings.auto_dung_nhanh.item_ids == [1581]
+    })
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(20100)).await;
+    tokio::time::resume();
+    let (mut fresh, _) = timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut header = [0; 3];
+    fresh.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [229, 0, 0]);
+    let mut fresh_cipher = mock_login(&mut fresh).await;
+    assert!(timeout(Duration::from_millis(150), fresh.read_u8())
+        .await
+        .is_err());
+    for message in [character(), map()] {
+        fresh
+            .write_all(&server_frame(&message, &mut fresh_cipher))
+            .await
+            .unwrap();
+        next_client_frame(&mut fresh, &mut fresh_cipher).await;
+    }
+    assert_eq!(
+        next_client_frame(&mut fresh, &mut fresh_cipher).await,
+        build_use_item(0, 1, 0, -1)
+    );
+    cmd.send(AccountCommand::StopAuto("manual".into())).unwrap();
+    wait_snapshot(
+        &mut state,
+        |s| matches!(&s.auto_status, AutoRunStatus::Stopped { reason, .. } if reason == "manual"),
+    )
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(65)).await;
+    tokio::time::resume();
+    assert!(timeout(Duration::from_millis(150), fresh.read_u8())
+        .await
+        .is_err());
+    assert!(timeout(Duration::from_millis(150), listener.accept())
+        .await
+        .is_err());
+    cmd.send(AccountCommand::Shutdown).unwrap();
+    task.await.unwrap();
+}
+
 pub(super) fn test_account() -> AccountConfig {
     AccountConfig {
         id: "test".into(),

@@ -186,9 +186,15 @@ pub struct AccountSnapshot {
     pub auto_status: AutoRunStatus,
     #[serde(default)]
     pub travel_retry_available: bool,
+    #[serde(default)]
+    pub auto_restart_remaining_secs: Option<u64>,
+    #[serde(default)]
+    pub auto_restart_attempts: u8,
     pub last_server_info: String,
     pub logs: VecDeque<LogEntry>,
     pub settings: ToolSettings,
+    #[serde(skip)]
+    pub(crate) auto_recovery: crate::auto_recovery::AutoRecovery,
     #[serde(skip)]
     pub(crate) death_recovery: crate::death_recovery::DeathRecovery,
 }
@@ -232,10 +238,13 @@ impl AccountSnapshot {
             bag: BagState::default(),
             auto_status: AutoRunStatus::Idle,
             travel_retry_available: false,
+            auto_restart_remaining_secs: None,
+            auto_restart_attempts: 0,
             last_server_info: String::new(),
             logs: VecDeque::with_capacity(MAX_LOGS_PER_ACCOUNT),
             settings,
             death_recovery: Default::default(),
+            auto_recovery: Default::default(),
         }
     }
 

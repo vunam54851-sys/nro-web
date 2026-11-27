@@ -7,3 +7,6 @@
 *credentials*
 node_modules/
 .DS_Store
+
+/exports/
+/imports/

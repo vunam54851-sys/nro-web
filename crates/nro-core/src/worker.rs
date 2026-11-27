@@ -324,6 +324,7 @@ pub fn spawn_account_worker(
                                     if retryable_login_dialog(reason) {
                                         snap.connection = ConnectionStatus::LoggingIn;
                                     } else {
+                                        clear_auto_recovery(&mut snap);
                                         if active_auto != AutoKind::None {
                                             cancel_auto(&mut snap, &mut active_auto, &mut auto_runner, "Server từ chối đăng nhập");
                                         }
@@ -345,6 +346,7 @@ pub fn spawn_account_worker(
                         match maybe_cmd {
                             Some(AccountCommand::Disconnect) => {
                                 snap.death_recovery = Default::default();
+                                clear_auto_recovery(&mut snap);
                                 should_stay_connected = false;
                                 active_auto = AutoKind::None;
                                 auto_runner = None;
@@ -423,6 +425,10 @@ pub fn spawn_account_worker(
                                 session_alive = false;
                             }
                         }
+                        if session_alive && auto_recovery_tick(Instant::now(), &mut snap, &mut active_auto, &mut auto_runner) {
+                            force_death_reconnect = true;
+                            session_alive = false;
+                        }
                         if session_ready(&snap) {
                             // Publish snapshots at 10Hz, independently of the
                             // faster action timer, to avoid cloning bag/logs 50Hz.
@@ -489,6 +495,7 @@ async fn schedule_reconnect(
     auto_runner: &mut Option<AutoRunner>,
 ) -> bool {
     if !snap.settings.auto_reconnect {
+        clear_auto_recovery(snap);
         if *active_auto != AutoKind::None {
             cancel_auto(
                 snap,
@@ -541,6 +548,7 @@ async fn schedule_reconnect(
         // Settings can change during the wait. Disabling reconnect cancels it;
         // changing minutes recalculates the deadline from the original start.
         if !snap.settings.auto_reconnect {
+            clear_auto_recovery(snap);
             *should_stay_connected = false;
             if *active_auto != AutoKind::None {
                 cancel_auto(snap, active_auto, auto_runner, "Tự reconnect đã tắt");
@@ -637,6 +645,7 @@ fn handle_offline_command(
         }
         AccountCommand::Disconnect => {
             snap.death_recovery = Default::default();
+            clear_auto_recovery(snap);
             *should_stay_connected = false;
             cancel_auto(snap, active_auto, auto_runner, "Người dùng ngắt kết nối");
             snap.connection = ConnectionStatus::Offline;
@@ -665,6 +674,8 @@ fn handle_offline_command(
             snap.preset_name = config.preset.clone();
         }
         AccountCommand::StartAuto(kind) => {
+            clear_auto_recovery(snap);
+            snap.auto_recovery.start(kind);
             snap.travel_retry_available = false;
             *active_auto = kind;
             *auto_runner = AutoRunner::new(kind, &snap.settings);
@@ -691,6 +702,7 @@ fn handle_offline_command(
             }
         }
         AccountCommand::StopAuto(reason) => {
+            clear_auto_recovery(snap);
             snap.travel_retry_available = false;
             let prev = *active_auto;
             *active_auto = AutoKind::None;
@@ -743,6 +755,8 @@ fn handle_online_command(
             snap.preset_name = config.preset.clone();
         }
         AccountCommand::StartAuto(kind) => {
+            clear_auto_recovery(snap);
+            snap.auto_recovery.start(kind);
             *active_auto = kind;
             snap.travel_retry_available = false;
             *auto_runner = AutoRunner::new(kind, &snap.settings);
@@ -777,6 +791,7 @@ fn handle_online_command(
             }
         }
         AccountCommand::StopAuto(reason) => {
+            clear_auto_recovery(snap);
             let prev = *active_auto;
             snap.travel_retry_available = false;
             *active_auto = AutoKind::None;
@@ -1295,6 +1310,7 @@ fn cancel_auto(
     runner: &mut Option<AutoRunner>,
     reason: &str,
 ) {
+    clear_auto_recovery(snap);
     let kind = *active;
     *active = AutoKind::None;
     *runner = None;
@@ -1392,6 +1408,58 @@ fn death_recovery_tick(
     }
 }
 
+fn clear_auto_recovery(snap: &mut AccountSnapshot) {
+    snap.auto_recovery = Default::default();
+    snap.auto_restart_remaining_secs = None;
+    snap.auto_restart_attempts = 0;
+}
+
+fn auto_recovery_tick(
+    now: Instant,
+    snap: &mut AccountSnapshot,
+    active: &mut AutoKind,
+    runner: &mut Option<AutoRunner>,
+) -> bool {
+    let eligible = session_ready(snap) && !snap.is_dead && !snap.death_recovery.is_blocking();
+    let action = snap.auto_recovery.tick(now, eligible, &snap.auto_status);
+    let pending = snap.auto_recovery.pending(now);
+    snap.auto_restart_remaining_secs = pending.map(|p| p.0);
+    snap.auto_restart_attempts = pending.map_or(0, |p| p.1);
+    let Some((kind, reconnect)) = action else {
+        return false;
+    };
+    *active = kind;
+    *runner = AutoRunner::new(kind, &snap.settings);
+    snap.travel_retry_available = false;
+    snap.npc_menu = None;
+    snap.client_input = None;
+    snap.shop = None;
+    snap.focused_npc = None;
+    snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+    snap.auto_status = AutoRunStatus::Paused {
+        kind,
+        reason: if reconnect {
+            "Đang reconnect sau 2 lần bật lại Auto không thành công".into()
+        } else {
+            "Bắt đầu lượt Auto mới sau 20s tự dừng".into()
+        },
+    };
+    if reconnect {
+        if let Some(auto) = runner.as_mut() {
+            auto.prepare_reconnect(&auto_context(snap));
+        }
+    }
+    snap.push_log(
+        LogLevel::Warn,
+        if reconnect {
+            "Hai lần bật lại Auto chưa thành công; reconnect riêng acc này và bật lại Auto."
+        } else {
+            "Auto tự dừng 20s: bật lại lượt mới, đặt lại bộ đếm đợt/vòng."
+        },
+    );
+    reconnect
+}
+
 fn record_sent_packet(packet: &Message, snap: &mut AccountSnapshot) {
     if snap.settings.auto_recover_stuck_dead {
         match packet.cmd {
@@ -1474,3 +1542,7 @@ mod reconnect_wait_tests;
 #[cfg(test)]
 #[path = "death_recovery_tests.rs"]
 mod death_recovery_tests;
+
+#[cfg(test)]
+#[path = "auto_recovery_worker_tests.rs"]
+mod auto_recovery_tests;

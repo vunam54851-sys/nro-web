@@ -279,6 +279,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/world", get(world))
         .route("/api/accounts", post(add_account))
         .route("/api/accounts/delete", post(delete_accounts))
+        .route("/api/accounts/export", post(transfer_api::export_accounts))
+        .route(
+            "/api/accounts/import",
+            post(transfer_api::import_accounts).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/api/accounts/{id}", put(edit_account))
         .route("/api/commands", post(command))
         .route("/api/settings", put(settings))
@@ -982,3 +987,6 @@ async fn command(
 #[cfg(test)]
 #[path = "api_tests.rs"]
 mod tests;
+
+#[path = "transfer_api.rs"]
+mod transfer_api;

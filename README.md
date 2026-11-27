@@ -135,6 +135,20 @@ Setup từ chối ghi đè vault đã tồn tại. Khi dữ liệu hỏng hoặc
 
 Khởi động lại backend giữ tài khoản, preset và cài đặt; acc bật “Tự kết nối khi backend khởi động” sẽ kết nối lại. **Lượt Auto đang chạy không được phục hồi sau khi tiến trình backend bị dừng**, vì quota/tiến độ chỉ ở RAM. Bạn cần bắt đầu lượt mới sau khi kiểm tra tài nguyên. Reconnect mạng trong cùng tiến trình vẫn giữ tiến độ như desktop.
 
+### Tự khôi phục Auto đã dừng
+
+Sau khi bạn bật một Auto, mọi lần Auto **tự dừng** đều được theo dõi riêng từng acc. Sau 20 giây dừng, tool bắt đầu lượt mới bằng cấu hình đã lưu và đặt lại bộ đếm đợt/vòng, kể cả khi lượt trước đã đủ hạn mức. Thử bật lại tối đa 2 lần, mỗi lần dừng tiếp sẽ chờ 20 giây; nếu vẫn chưa chạy được thì reconnect riêng acc đó và bật lại Auto. Chạy ổn định liên tục 20 giây sẽ làm mới ngân sách thử. Các vòng phục hồi tiếp tục cho tới khi bạn bấm Dừng/Ngắt.
+
+**Dừng, Ngắt, xóa acc** hủy ý định khôi phục. Sai mật khẩu/bị khóa vẫn dừng báo lỗi. Nhân vật chết, đăng nhập lại, chờ NPC hoặc Capsule ở trạng thái tạm dừng dùng luồng chờ riêng; không bị cơ chế này khởi động lại. Phần chi tiết acc hiển thị đếm ngược và số lần đã thử. Đây là phục hồi trong cùng tiến trình, không tự chạy Auto sau khi backend khởi động lại.
+
+### JSON tài khoản và lưu đè preset
+
+- Nút **Import / Export JSON** nằm trên thanh thao tác danh sách tài khoản. Xuất toàn bộ hoặc acc đã tick; file gồm mật khẩu game, server, preset và cấu hình riêng, dùng được giữa desktop và web. File không chứa tài khoản quản trị, khóa vault hoặc phiên đăng nhập dashboard.
+- Chọn file để kiểm tra trước, xem số acc thêm/cập nhật rồi **Xác nhận nhập và lưu**. Trùng ID cập nhật acc; trùng mã preset/server cập nhật cấu hình tương ứng. Acc trong file bị ngắt Auto/kết nối và ở Offline sau khi nhập; không tự kết nối ngay. Chỉ nhập file từ nguồn bạn tin cậy vì file có thể đổi cả server và preset đang dùng.
+- Giới hạn file 16 MiB, tối đa 1000 acc trong dashboard; JSON sai hoặc cấu hình không hợp lệ bị từ chối trước khi ghi vault. Xuất JSON chứa mật khẩu rõ, nên giữ ở nơi riêng tư.
+- Trong **Cài đặt**, chọn preset đích và bấm **Lưu đè preset đang chọn**. Cấu hình bản nháp được ghi ngay vào vault; acc có cấu hình riêng giữ ghi đè riêng cho tới khi bạn áp lại preset.
+- Update backend/frontend không ghi đè preset. Railway phải giữ volume `/app/data` và khóa `/app/data/vault.key`; không thay volume hoặc xóa vault khi cập nhật. JSON export là bản sao lưu có thể chuyển sang deployment khác.
+
 Hiện là mô hình một chủ dashboard, nhiều phiên đăng nhập của chủ đó. Có lớp xác thực, API, lưu trữ và worker tách riêng để mở rộng; đa người dùng vẫn cần thêm owner_id, phân quyền từng acc, kho khóa riêng, quota và kiểm thử cách ly. Không mở đăng ký công khai trên bản này.
 
 ## Kiểm thử và mã nguồn
@@ -155,7 +169,7 @@ Container chạy user không phải root. Docker build cũng chạy frontend/Rus
 
 ## Kết quả xác minh bản bàn giao
 
-- 123 kiểm thử Rust và 9 kiểm thử frontend đạt, không có cảnh báo biên dịch. Bao gồm bootstrap volume trống/khóa có sẵn, bỏ qua env khi restart, bảo toàn vault/khóa, Capsule VIP, reconnect và API.
+- 136 kiểm thử Rust và 9 kiểm thử frontend đạt, không có cảnh báo biên dịch. Bao gồm bootstrap volume trống/khóa có sẵn, bỏ qua env khi restart, bảo toàn vault/khóa, Capsule VIP, reconnect và API.
 - Launcher Windows đặt UTF-8 và dùng bước nhập mật khẩu có dấu `*`. Đã kiểm thử nhánh mật khẩu ngắn/không khớp/hủy/lỗi CLI, cùng luồng gọi executable thật qua stdin với dữ liệu Unicode giả.
 - Bản release Windows đã chạy thử qua HTTP với dữ liệu giả: setup, chống ghi đè, healthcheck cổng tùy chỉnh, cookie login, bearer login từ origin FE riêng, CORS/CSRF, lưu cài đặt qua restart và xóa tài khoản.
 - Bản sửa Railway đã chạy acceptance cục bộ với executable thật và stdin đóng: volume trống, tạo admin từ env, login, PORT, log không lộ mật khẩu, restart giữ nguyên byte khóa/vault và tài khoản, thiếu/sai env sau setup không reset admin. Đăng nhập thật trên Railway cần người vận hành đặt Variables và redeploy commit mới.

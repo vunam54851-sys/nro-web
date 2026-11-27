@@ -639,3 +639,6 @@ async fn invalid_settings_are_rejected_before_persistence_or_worker_updates() {
         .presets
         .contains_key("invalid"));
 }
+
+#[path = "transfer_api_tests.rs"]
+mod transfer;
