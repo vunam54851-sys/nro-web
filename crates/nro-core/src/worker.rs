@@ -1,0 +1,1427 @@
+//! Worker bất đồng bộ (`tokio`) cho từng tài khoản: TCP, XOR `-27`, đăng nhập,
+//! đồng bộ `AccountSnapshot` (sống/chết, hành trang `1581`/`459`), reconnect và chạy Auto.
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant as StdInstant};
+
+use nro_autos::{AutoContext, AutoEvent, AutoKind, AutoRunStatus, AutoRunner, ToolSettings};
+use nro_protocol::{
+    build_chat, build_client_ok, build_finish_load_map, build_finish_update, build_get_key,
+    build_login, build_request_change_zone, build_return_town_from_dead, build_set_client_type,
+    build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
+    parse_char_died, parse_char_stats, parse_item_dropped_slot, parse_key_packet, parse_map_info,
+    parse_sub_command_char_info, parse_utf_message, read_frame_async, BagUpdate, Message,
+    SessionCipher,
+};
+use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{interval, timeout, Instant};
+
+use crate::config_store::{AccountConfig, ServerEndpoint};
+use crate::death_recovery::RecoveryAction;
+use crate::manager::AccountCommand;
+use crate::state::{AccountSnapshot, ConnectionStatus, LogLevel};
+
+fn now_millis() -> u64 {
+    static START: OnceLock<StdInstant> = OnceLock::new();
+    START.get_or_init(StdInstant::now).elapsed().as_millis() as u64
+}
+
+fn record_menu_spy(snap: &mut AccountSnapshot, menu: &nro_protocol::NpcMenuPacket) {
+    if !snap.settings.npc_menu_helper.is_spy_enabled {
+        return;
+    }
+    let text = format!("NPC {}: {} | {:?}", menu.npc_id, menu.say, menu.options);
+    snap.push_log(LogLevel::Server, text.clone());
+    if snap.settings.npc_menu_helper.is_log_to_file {
+        use std::io::Write;
+        let id: String = snap
+            .account_id
+            .chars()
+            .take(100)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let result = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all("logs")?;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::path::Path::new("logs").join(format!("menu-spy-{id}.log")))?;
+            writeln!(log, "{text}")
+        })();
+        if let Err(e) = result {
+            snap.push_log(LogLevel::Warn, format!("Không ghi được menu spy: {e}"));
+        }
+    }
+}
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTO_TICK_PERIOD: Duration = Duration::from_millis(20);
+
+fn auto_tick_timer() -> tokio::time::Interval {
+    let mut timer = interval(AUTO_TICK_PERIOD);
+    // A delayed worker sends one action at most; never replay a backlog of ticks.
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
+}
+
+// Unknown rejections remain terminal. Retry only recognized temporary server
+// failures, and always give account/password/lock messages precedence.
+fn retryable_login_dialog(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if [
+        "mật khẩu",
+        "mat khau",
+        "password",
+        "bị khóa",
+        "bi khoa",
+        "bị khoá",
+        "không chính xác",
+        "khong chinh xac",
+        "banned",
+        "account locked",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
+    {
+        return false;
+    }
+    [
+        "bảo trì",
+        "bao tri",
+        "maintenance",
+        "quá tải",
+        "qua tai",
+        "server busy",
+        "server đầy",
+        "máy chủ đầy",
+        "may chu day",
+        "server full",
+        "mất kết nối",
+        "mat ket noi",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
+}
+
+// This future must run uninterrupted: read_exact and the XOR cursor are not
+// cancellation safe. Only recv() belongs in the worker's select! loop.
+async fn receive_frames<R: AsyncRead + Unpin>(
+    mut reader: R,
+    tx: mpsc::Sender<Result<Message, nro_protocol::ProtocolError>>,
+) {
+    let mut cipher = SessionCipher::new();
+    loop {
+        let frame = async {
+            let msg = read_frame_async(&mut reader, &mut cipher).await?;
+            if msg.cmd == -27 {
+                if cipher.is_key_complete() {
+                    return Err(nro_protocol::ProtocolError::InvalidPacket(
+                        "Nhận khóa XOR lặp trong cùng phiên".into(),
+                    ));
+                }
+                cipher.init_from_raw_key(&parse_key_packet(&msg)?.raw_key);
+            }
+            Ok(msg)
+        }
+        .await;
+        let failed = frame.is_err();
+        if tx.send(frame).await.is_err() || failed {
+            break;
+        }
+    }
+}
+
+pub fn spawn_account_worker(
+    config: AccountConfig,
+    endpoint: ServerEndpoint,
+    initial_settings: ToolSettings,
+    mut cmd_rx: mpsc::UnboundedReceiver<AccountCommand>,
+    state_tx: watch::Sender<AccountSnapshot>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut snap = AccountSnapshot::new(
+            config.id.clone(),
+            config.server.clone(),
+            config.username.clone(),
+            config.preset.clone(),
+            initial_settings,
+        );
+        let mut endpoint = endpoint;
+        let mut config = config;
+        let mut active_auto = AutoKind::None;
+        let mut auto_runner: Option<AutoRunner> = None;
+        let mut should_stay_connected = config.auto_connect;
+        let mut reconnect_attempts: u32 = 0;
+
+        let _ = state_tx.send(snap.clone());
+
+        loop {
+            if !should_stay_connected {
+                match cmd_rx.recv().await {
+                    Some(AccountCommand::Shutdown) => break,
+                    Some(cmd) => {
+                        handle_offline_command(
+                            cmd,
+                            &mut snap,
+                            &mut config,
+                            &mut endpoint,
+                            &mut active_auto,
+                            &mut auto_runner,
+                            &mut should_stay_connected,
+                            &mut reconnect_attempts,
+                        );
+                        let _ = state_tx.send(snap.clone());
+                    }
+                    None => break,
+                }
+                continue;
+            }
+
+            // Kết nối TCP với timeout 7s (khớp Session_ME.cs)
+            snap.connection = if reconnect_attempts == 0 {
+                ConnectionStatus::Connecting
+            } else {
+                ConnectionStatus::Reconnecting {
+                    attempt: reconnect_attempts,
+                    max: snap.settings.max_reconnect_retries,
+                }
+            };
+            snap.push_log(
+                LogLevel::Info,
+                format!("Đang kết nối tới {}:{}...", endpoint.host, endpoint.port),
+            );
+            let _ = state_tx.send(snap.clone());
+
+            let addr = format!("{}:{}", endpoint.host, endpoint.port);
+            let stream = match timeout(Duration::from_secs(7), TcpStream::connect(&addr)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    snap.push_log(LogLevel::Error, format!("Không thể kết nối: {e}"));
+                    if !schedule_reconnect(
+                        &mut snap,
+                        &mut should_stay_connected,
+                        &mut reconnect_attempts,
+                        &state_tx,
+                        &mut cmd_rx,
+                        &mut config,
+                        &mut endpoint,
+                        &mut active_auto,
+                        &mut auto_runner,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    snap.push_log(LogLevel::Error, "Hết thời gian kết nối (timeout 7s).");
+                    if !schedule_reconnect(
+                        &mut snap,
+                        &mut should_stay_connected,
+                        &mut reconnect_attempts,
+                        &state_tx,
+                        &mut cmd_rx,
+                        &mut config,
+                        &mut endpoint,
+                        &mut active_auto,
+                        &mut auto_runner,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let _ = stream.set_nodelay(true);
+            let (reader, mut writer) = stream.into_split();
+            let mut cipher = SessionCipher::new();
+            let (frame_tx, mut frame_rx) = mpsc::channel(32);
+            // JoinSet aborts the reader on disconnect, retry, removal or shutdown.
+            let mut reader_tasks = tokio::task::JoinSet::new();
+            reader_tasks.spawn(receive_frames(reader, frame_tx));
+
+            // Bước 1: gửi gói bắt tay -27
+            let get_key_bytes = encode_frame(&build_get_key(), &mut cipher);
+            if let Err(e) = writer.write_all(&get_key_bytes).await {
+                snap.push_log(LogLevel::Error, format!("Gửi gói -27 thất bại: {e}"));
+                drop(reader_tasks);
+                drop(writer);
+                if !schedule_reconnect(
+                    &mut snap,
+                    &mut should_stay_connected,
+                    &mut reconnect_attempts,
+                    &state_tx,
+                    &mut cmd_rx,
+                    &mut config,
+                    &mut endpoint,
+                    &mut active_auto,
+                    &mut auto_runner,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+
+            snap.connection = ConnectionStatus::LoggingIn;
+            snap.death_recovery.new_session(snap.is_dead);
+            snap.npc_menu = None;
+            snap.client_input = None;
+            snap.shop = None;
+            snap.npcs.clear();
+            snap.map_name.clear();
+            snap.char_id = 0;
+            snap.bulk_buy_enabled = false;
+            snap.focused_npc = None;
+            snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+            // Keep the existing runner and progress. It rebuilds its interaction
+            // only after the new login has supplied character and map data.
+            let _ = state_tx.send(snap.clone());
+
+            let mut tick_timer = interval(Duration::from_millis(100));
+            tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut auto_timer = auto_tick_timer();
+            let mut session_alive = true;
+            let mut force_death_reconnect = false;
+            let login_deadline = Instant::now() + LOGIN_TIMEOUT;
+
+            while session_alive {
+                tokio::select! {
+                    frame = frame_rx.recv() => {
+                        match frame {
+                            Some(Ok(msg)) => {
+                                let out_packets = handle_server_message(
+                                    &msg,
+                                    &mut cipher,
+                                    &config,
+                                    &mut snap,
+                                    &mut active_auto,
+                                    &mut auto_runner,
+                                    &mut reconnect_attempts,
+                                );
+                                for pkt in out_packets {
+                                    let bytes = encode_frame(&pkt, &mut cipher);
+                                    if let Err(e) = writer.write_all(&bytes).await {
+                                        snap.push_log(LogLevel::Error, format!("Lỗi gửi gói {}: {e}", pkt.cmd));
+                                        session_alive = false;
+                                        break;
+                                    }
+                                    record_sent_packet(&pkt, &mut snap);
+                                }
+                                if let ConnectionStatus::Error(reason) = &snap.connection {
+                                    if retryable_login_dialog(reason) {
+                                        snap.connection = ConnectionStatus::LoggingIn;
+                                    } else {
+                                        if active_auto != AutoKind::None {
+                                            cancel_auto(&mut snap, &mut active_auto, &mut auto_runner, "Server từ chối đăng nhập");
+                                        }
+                                        should_stay_connected = false;
+                                    }
+                                    session_alive = false;
+                                }
+                                let _ = state_tx.send(snap.clone());
+                            }
+                            Some(Err(e)) => {
+                                snap.push_log(LogLevel::Warn, format!("Ngắt kết nối: {e}"));
+                                session_alive = false;
+                            }
+                            None => session_alive = false,
+                        }
+                    }
+
+                    maybe_cmd = cmd_rx.recv() => {
+                        match maybe_cmd {
+                            Some(AccountCommand::Disconnect) => {
+                                snap.death_recovery = Default::default();
+                                should_stay_connected = false;
+                                active_auto = AutoKind::None;
+                                auto_runner = None;
+                                snap.auto_status = AutoRunStatus::Stopped {
+                                    kind: AutoKind::None,
+                                    reason: "Người dùng ngắt kết nối".to_string(),
+                                };
+                                snap.connection = ConnectionStatus::Offline;
+                                snap.push_log(LogLevel::Info, "Đã ngắt kết nối theo yêu cầu.");
+                                session_alive = false;
+                            }
+                            Some(AccountCommand::Shutdown) | None => {
+                                return;
+                            }
+                            Some(cmd) => {
+                                let out = handle_online_command(
+                                    cmd,
+                                    &mut snap,
+                                    &mut config,
+                                    &mut endpoint,
+                                    &mut active_auto,
+                                    &mut auto_runner,
+                                );
+                                for pkt in out {
+                                    let bytes = encode_frame(&pkt, &mut cipher);
+                                    if let Err(e) = writer.write_all(&bytes).await {
+                                        snap.push_log(LogLevel::Error, format!("Lỗi gửi lệnh: {e}"));
+                                        session_alive = false;
+                                        break;
+                                    }
+                                    record_sent_packet(&pkt, &mut snap);
+                                }
+                                let _ = state_tx.send(snap.clone());
+                            }
+                        }
+                    }
+
+                    _ = auto_timer.tick(), if session_ready(&snap) && auto_runner.is_some() && !snap.death_recovery.is_blocking() => {
+                        let out = run_auto_tick(
+                            now_millis(),
+                            &mut snap,
+                            &mut active_auto,
+                            &mut auto_runner,
+                        );
+                        for pkt in out {
+                            let bytes = encode_frame(&pkt, &mut cipher);
+                            if let Err(e) = writer.write_all(&bytes).await {
+                                snap.push_log(LogLevel::Error, format!("Lỗi gửi gói auto: {e}"));
+                                session_alive = false;
+                                break;
+                            }
+                            record_sent_packet(&pkt, &mut snap);
+                        }
+                    }
+
+                    _ = tick_timer.tick() => {
+                        if (!session_ready(&snap) || snap.death_recovery.waiting_login()) && Instant::now() >= login_deadline {
+                            snap.push_log(LogLevel::Error, "Hết thời gian đăng nhập (30s), sẽ xử lý reconnect theo cấu hình.");
+                            session_alive = false;
+                        }
+                        if session_alive {
+                            let (packets, reconnect) = death_recovery_tick(
+                                Instant::now(), &mut snap, &mut active_auto, &mut auto_runner,
+                            );
+                            for pkt in packets {
+                                let bytes = encode_frame(&pkt, &mut cipher);
+                                if let Err(e) = writer.write_all(&bytes).await {
+                                    snap.push_log(LogLevel::Error, format!("Lỗi gửi khôi phục chết: {e}"));
+                                    session_alive = false;
+                                    break;
+                                }
+                                record_sent_packet(&pkt, &mut snap);
+                            }
+                            if reconnect {
+                                force_death_reconnect = true;
+                                session_alive = false;
+                            }
+                        }
+                        if session_ready(&snap) {
+                            // Publish snapshots at 10Hz, independently of the
+                            // faster action timer, to avoid cloning bag/logs 50Hz.
+                            let _ = state_tx.send(snap.clone());
+                        }
+                    }
+                }
+            }
+
+            drop(reader_tasks);
+            drop(writer);
+
+            if !should_stay_connected {
+                if !matches!(snap.connection, ConnectionStatus::Error(_)) {
+                    snap.connection = ConnectionStatus::Offline;
+                }
+                let _ = state_tx.send(snap.clone());
+                continue;
+            }
+
+            if force_death_reconnect {
+                // Recovery explicitly requests one immediate reconnect even if
+                // ordinary network auto-reconnect is off. Later failures use
+                // the existing retry/wait settings. Never use Disconnect here:
+                // that command deliberately cancels the retained Auto runner.
+                reconnect_attempts = 1;
+                snap.connection = ConnectionStatus::Reconnecting {
+                    attempt: 1,
+                    max: snap.settings.max_reconnect_retries.max(1),
+                };
+                let _ = state_tx.send(snap.clone());
+                continue;
+            }
+
+            if !schedule_reconnect(
+                &mut snap,
+                &mut should_stay_connected,
+                &mut reconnect_attempts,
+                &state_tx,
+                &mut cmd_rx,
+                &mut config,
+                &mut endpoint,
+                &mut active_auto,
+                &mut auto_runner,
+            )
+            .await
+            {
+                break;
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn schedule_reconnect(
+    snap: &mut AccountSnapshot,
+    should_stay_connected: &mut bool,
+    reconnect_attempts: &mut u32,
+    state_tx: &watch::Sender<AccountSnapshot>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<AccountCommand>,
+    config: &mut AccountConfig,
+    endpoint: &mut ServerEndpoint,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+) -> bool {
+    if !snap.settings.auto_reconnect {
+        if *active_auto != AutoKind::None {
+            cancel_auto(
+                snap,
+                active_auto,
+                auto_runner,
+                "Mất kết nối; tự reconnect đang tắt",
+            );
+        }
+        *should_stay_connected = false;
+        snap.connection = ConnectionStatus::Offline;
+        let _ = state_tx.send(snap.clone());
+        return true;
+    }
+
+    let max = snap.settings.max_reconnect_retries.max(1);
+    let cooldown = *reconnect_attempts >= max;
+    if !cooldown {
+        *reconnect_attempts += 1;
+    }
+
+    if let Some(runner) = auto_runner.as_mut() {
+        if snap.is_dead || snap.death_recovery.is_blocking() {
+            runner.prepare_death_recovery(&auto_context(snap));
+        } else {
+            runner.prepare_reconnect(&auto_context(snap));
+        }
+        snap.auto_status = AutoRunStatus::Paused {
+            kind: *active_auto,
+            reason: "Mất kết nối; sẽ tự tiếp tục Auto sau khi đăng nhập và tải map xong".into(),
+        };
+    }
+    snap.npc_menu = None;
+    snap.client_input = None;
+    snap.shop = None;
+    snap.focused_npc = None;
+    snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+
+    let started = Instant::now();
+    if cooldown {
+        snap.push_log(
+            LogLevel::Warn,
+            format!(
+                "Đã thử reconnect {max} lần không thành công; đợi {} phút rồi thử lại.",
+                snap.settings.reconnect_wait_minutes.clamp(1, 1440)
+            ),
+        );
+    }
+    let mut countdown = interval(Duration::from_secs(1));
+    loop {
+        // Settings can change during the wait. Disabling reconnect cancels it;
+        // changing minutes recalculates the deadline from the original start.
+        if !snap.settings.auto_reconnect {
+            *should_stay_connected = false;
+            if *active_auto != AutoKind::None {
+                cancel_auto(snap, active_auto, auto_runner, "Tự reconnect đã tắt");
+            }
+            snap.connection = ConnectionStatus::Offline;
+            let _ = state_tx.send(snap.clone());
+            return true;
+        }
+        let delay = if cooldown {
+            Duration::from_secs(u64::from(snap.settings.reconnect_wait_minutes.clamp(1, 1440)) * 60)
+        } else {
+            Duration::from_secs(3)
+        };
+        let deadline = started + delay;
+        if Instant::now() >= deadline {
+            if cooldown {
+                *reconnect_attempts = 1;
+                snap.push_log(
+                    LogLevel::Info,
+                    "Hết thời gian đợi; bắt đầu vòng reconnect mới.",
+                );
+            }
+            snap.connection = ConnectionStatus::Reconnecting {
+                attempt: *reconnect_attempts,
+                max: snap.settings.max_reconnect_retries.max(1),
+            };
+            let _ = state_tx.send(snap.clone());
+            return true;
+        }
+        snap.connection = if cooldown {
+            ConnectionStatus::ReconnectWaiting {
+                remaining_secs: deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    .ceil() as u64,
+            }
+        } else {
+            ConnectionStatus::Reconnecting {
+                attempt: *reconnect_attempts,
+                max,
+            }
+        };
+        let _ = state_tx.send(snap.clone());
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {},
+            _ = countdown.tick(), if cooldown => {},
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(AccountCommand::Shutdown) | None => return false,
+                    Some(cmd @ (AccountCommand::Disconnect | AccountCommand::Connect)) => {
+                        handle_offline_command(cmd, snap, config, endpoint, active_auto,
+                            auto_runner, should_stay_connected, reconnect_attempts);
+                        if *should_stay_connected {
+                            snap.connection = ConnectionStatus::Connecting;
+                            snap.push_log(LogLevel::Info, "Kết nối ngay theo yêu cầu; đặt lại bộ đếm thử.");
+                        }
+                        let _ = state_tx.send(snap.clone());
+                        return true;
+                    }
+                    Some(cmd) => {
+                        handle_offline_command(
+                            cmd,
+                            snap,
+                            config,
+                            endpoint,
+                            active_auto,
+                            auto_runner,
+                            should_stay_connected,
+                            reconnect_attempts,
+                        );
+                        let _ = state_tx.send(snap.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_offline_command(
+    cmd: AccountCommand,
+    snap: &mut AccountSnapshot,
+    config: &mut AccountConfig,
+    endpoint: &mut ServerEndpoint,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+    should_stay_connected: &mut bool,
+    reconnect_attempts: &mut u32,
+) {
+    match cmd {
+        AccountCommand::Connect => {
+            *reconnect_attempts = 0;
+            *should_stay_connected = true;
+        }
+        AccountCommand::Disconnect => {
+            snap.death_recovery = Default::default();
+            *should_stay_connected = false;
+            cancel_auto(snap, active_auto, auto_runner, "Người dùng ngắt kết nối");
+            snap.connection = ConnectionStatus::Offline;
+        }
+        AccountCommand::UpdateSettings {
+            settings,
+            preset_name,
+        } => {
+            snap.settings = settings;
+            if let Some(p) = preset_name {
+                snap.preset_name = p;
+            }
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.sync_config(&snap.settings);
+            }
+            snap.push_log(LogLevel::Info, "Đã cập nhật cấu hình tool.");
+        }
+        AccountCommand::UpdateAccountInfo {
+            new_config,
+            new_endpoint,
+        } => {
+            *config = new_config;
+            *endpoint = new_endpoint;
+            snap.server = config.server.clone();
+            snap.username = config.username.clone();
+            snap.preset_name = config.preset.clone();
+        }
+        AccountCommand::StartAuto(kind) => {
+            *active_auto = kind;
+            *auto_runner = AutoRunner::new(kind, &snap.settings);
+            snap.auto_status = AutoRunStatus::Paused {
+                kind,
+                reason: "Chờ kết nối Online".to_string(),
+            };
+            if snap.death_recovery.is_blocking() {
+                pause_auto_for_death_recovery(
+                    snap,
+                    active_auto,
+                    auto_runner,
+                    "Chờ khôi phục sống/map trước khi chạy Auto",
+                );
+            }
+        }
+        AccountCommand::StopAuto(reason) => {
+            let prev = *active_auto;
+            *active_auto = AutoKind::None;
+            *auto_runner = None;
+            snap.auto_status = AutoRunStatus::Stopped { kind: prev, reason };
+        }
+        _ => {
+            snap.push_log(
+                LogLevel::Warn,
+                "Tài khoản đang Offline — hãy kết nối trước khi gửi lệnh.",
+            );
+        }
+    }
+}
+
+fn handle_online_command(
+    cmd: AccountCommand,
+    snap: &mut AccountSnapshot,
+    config: &mut AccountConfig,
+    endpoint: &mut ServerEndpoint,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+) -> Vec<Message> {
+    let mut out = Vec::new();
+    match cmd {
+        AccountCommand::UpdateSettings {
+            settings,
+            preset_name,
+        } => {
+            snap.settings = settings;
+            if let Some(p) = preset_name {
+                snap.preset_name = p;
+            }
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.sync_config(&snap.settings);
+            }
+            snap.push_log(
+                LogLevel::Info,
+                "Đã cập nhật cấu hình. Auto Mua/Gộp/NPC nhận cấu hình mới ở lần Bắt đầu tiếp theo.",
+            );
+        }
+        AccountCommand::UpdateAccountInfo {
+            new_config,
+            new_endpoint,
+        } => {
+            *config = new_config;
+            *endpoint = new_endpoint;
+            snap.server = config.server.clone();
+            snap.username = config.username.clone();
+            snap.preset_name = config.preset.clone();
+        }
+        AccountCommand::StartAuto(kind) => {
+            *active_auto = kind;
+            *auto_runner = AutoRunner::new(kind, &snap.settings);
+            if kind == AutoKind::None {
+                snap.auto_status = AutoRunStatus::Idle;
+            } else if auto_runner.is_some() {
+                snap.auto_status = AutoRunStatus::Running {
+                    kind,
+                    step: "Khởi động".into(),
+                    progress: String::new(),
+                };
+                snap.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Bắt đầu {}. Cấu hình lần chạy này được giữ tới khi dừng.",
+                        kind.display_name()
+                    ),
+                );
+                if snap.death_recovery.is_blocking() {
+                    pause_auto_for_death_recovery(
+                        snap,
+                        active_auto,
+                        auto_runner,
+                        "Chờ khôi phục sống/map trước khi chạy Auto",
+                    );
+                }
+            } else {
+                snap.auto_status = AutoRunStatus::Paused {
+                    kind,
+                    reason: "Chưa triển khai state machine cho tool này".into(),
+                };
+            }
+        }
+        AccountCommand::StopAuto(reason) => {
+            let prev = *active_auto;
+            *active_auto = AutoKind::None;
+            *auto_runner = None;
+            snap.auto_status = AutoRunStatus::Stopped {
+                kind: prev,
+                reason: reason.clone(),
+            };
+            snap.push_log(LogLevel::Info, format!("Dừng auto: {reason}"));
+        }
+        AccountCommand::ReviveOnSpot => {
+            if snap.is_dead && snap.settings.auto_recover_stuck_dead {
+                pause_auto_for_death_recovery(
+                    snap,
+                    active_auto,
+                    auto_runner,
+                    "Đang thử hồi sinh tại chỗ",
+                );
+            }
+            out.push(build_wake_up_from_dead());
+            snap.push_log(LogLevel::Info, "Gửi lệnh hồi sinh tại chỗ (-16).");
+        }
+        AccountCommand::ReturnTown => {
+            if (snap.is_dead || snap.death_recovery.is_blocking())
+                && snap.settings.auto_recover_stuck_dead
+            {
+                pause_auto_for_death_recovery(
+                    snap,
+                    active_auto,
+                    auto_runner,
+                    "Chờ về nhà thành công",
+                );
+            }
+            out.push(build_return_town_from_dead());
+            snap.push_log(LogLevel::Info, "Gửi lệnh về nhà (-15).");
+        }
+        AccountCommand::ChangeZone(zone_id) => {
+            out.push(build_request_change_zone(zone_id, -1));
+            snap.push_log(LogLevel::Info, format!("Gửi lệnh đổi sang khu {zone_id}."));
+        }
+        AccountCommand::SendChat(text) => {
+            out.push(build_chat(&text));
+            snap.push_log(LogLevel::Info, format!("Chat: {text}"));
+        }
+        AccountCommand::UseItemById(item_id) => {
+            if let Some(slot) = snap.bag.find_first_slot(item_id) {
+                out.push(build_use_item(0, 1, slot as i8, -1));
+                snap.push_log(
+                    LogLevel::Info,
+                    format!("Dùng vật phẩm ID {item_id} tại ô {slot}."),
+                );
+            } else {
+                snap.push_log(
+                    LogLevel::Warn,
+                    format!("Không tìm thấy vật phẩm ID {item_id} trong hành trang."),
+                );
+            }
+        }
+        AccountCommand::UseBagSlot(slot) => {
+            out.push(build_use_item(0, 1, slot as i8, -1));
+            snap.push_log(LogLevel::Info, format!("Dùng vật phẩm tại ô {slot}."));
+        }
+        AccountCommand::OpenNpcMenu(npc_id) => {
+            if *active_auto != AutoKind::None || !snap.connection.is_online() {
+                snap.push_log(
+                    LogLevel::Warn,
+                    "Hãy dừng Auto và kết nối Online trước khi thao tác NPC thủ công.",
+                );
+            } else {
+                match auto_context(snap).open_npc(npc_id) {
+                    Ok(packets) => {
+                        snap.focused_npc = Some(npc_id);
+                        snap.npc_menu = None;
+                        snap.client_input = None;
+                        snap.shop = None;
+                        snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+                        out.extend(packets);
+                    }
+                    Err(e) => snap.push_log(LogLevel::Warn, e),
+                }
+            }
+        }
+        AccountCommand::ConfirmNpcMenu {
+            npc_id,
+            option,
+            revision,
+        } => {
+            let valid = snap.connection.is_online()
+                && *active_auto == AutoKind::None
+                && revision == snap.interaction_revision
+                && snap.npc_menu.as_ref().is_some_and(|m| {
+                    m.npc_id == npc_id && option < m.options.len() && option <= u8::MAX as usize
+                });
+            if valid {
+                out.push(nro_protocol::build_confirm_menu(npc_id, option as u8 as i8));
+                snap.npc_menu = None;
+                snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+            } else {
+                snap.push_log(
+                    LogLevel::Warn,
+                    "Menu đã thay đổi hoặc Auto đang chạy; không gửi lựa chọn cũ.",
+                );
+            }
+        }
+        AccountCommand::SubmitClientInput { values, revision } => {
+            let valid = snap.connection.is_online()
+                && *active_auto == AutoKind::None
+                && revision == snap.interaction_revision
+                && snap.client_input.as_ref().is_some_and(|i| {
+                    i.field_names.len() == values.len() && values.len() <= u8::MAX as usize
+                })
+                && values.iter().all(|v| v.len() <= i16::MAX as usize);
+            if valid {
+                out.push(nro_protocol::build_client_input(
+                    &values.iter().map(String::as_str).collect::<Vec<_>>(),
+                ));
+                snap.client_input = None;
+                snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+            } else {
+                snap.push_log(
+                    LogLevel::Warn,
+                    "Ô nhập đã thay đổi hoặc dữ liệu không hợp lệ; không gửi biểu mẫu cũ.",
+                );
+            }
+        }
+        AccountCommand::Connect | AccountCommand::Disconnect | AccountCommand::Shutdown => {}
+    }
+    out
+}
+
+fn handle_server_message(
+    msg: &Message,
+    cipher: &mut SessionCipher,
+    config: &AccountConfig,
+    snap: &mut AccountSnapshot,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+    reconnect_attempts: &mut u32,
+) -> Vec<Message> {
+    let mut out = Vec::new();
+    match msg.cmd {
+        32 => match nro_protocol::parse_npc_menu(msg) {
+            Ok(menu) => {
+                record_menu_spy(snap, &menu);
+                snap.npc_menu = Some(menu);
+                snap.client_input = None;
+                snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+            }
+            Err(e) => {
+                snap.npc_menu = None;
+                snap.push_log(LogLevel::Warn, format!("Lỗi menu NPC: {e}"));
+            }
+        },
+        33 => {
+            snap.npc_menu = None;
+            if let Some(id) = snap.focused_npc {
+                match nro_protocol::parse_ui_menu(msg, id) {
+                    Ok(menu) => {
+                        record_menu_spy(snap, &menu);
+                        snap.npc_menu = Some(menu);
+                        snap.client_input = None;
+                        snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+                    }
+                    Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi UI menu NPC: {e}")),
+                }
+            }
+        }
+        -44 => match nro_protocol::parse_shop(msg) {
+            Ok(shop) => {
+                snap.shop = Some(shop);
+                snap.npc_menu = None;
+                snap.client_input = None;
+                snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+            }
+            Err(e) => {
+                snap.shop = None;
+                snap.push_log(LogLevel::Warn, format!("Lỗi shop: {e}"));
+            }
+        },
+        -125 => match nro_protocol::parse_client_input(msg) {
+            Ok(input) => {
+                snap.client_input = Some(input);
+                snap.npc_menu = None;
+                snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+            }
+            Err(e) => {
+                snap.client_input = None;
+                snap.push_log(LogLevel::Warn, format!("Lỗi ô nhập: {e}"));
+            }
+        },
+        // Bắt tay nhận khóa XOR (-27) -> gửi setClientType + login
+        -27 => match parse_key_packet(msg) {
+            Ok(k) => {
+                cipher.init_from_raw_key(&k.raw_key);
+                let ver = if snap.settings.client_version.trim().is_empty() {
+                    nro_protocol::DEFAULT_CLIENT_VERSION.to_string()
+                } else {
+                    snap.settings.client_version.trim().to_string()
+                };
+                snap.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Nhận khóa XOR ({} byte), gửi đăng nhập ({}, v{})...",
+                        k.raw_key.len(),
+                        config.username,
+                        ver
+                    ),
+                );
+                out.push(build_set_client_type(&ver));
+                out.push(build_login(&config.username, &config.password, &ver, 0));
+            }
+            Err(e) => snap.push_log(LogLevel::Error, format!("Lỗi gói -27: {e}")),
+        },
+
+        // messageNotMap (-28): sub = 4 là đăng nhập thành công -> gửi clientOk (-28/13) + finishUpdate (-38)
+        -28 => {
+            if let Ok(sub) = msg.reader().read_i8() {
+                if sub == 4 {
+                    snap.push_log(
+                        LogLevel::Info,
+                        "Đăng nhập thành công (-28/4) -> gửi clientOk (-28/13) & finishUpdate (-38)...",
+                    );
+                    out.push(build_client_ok());
+                    out.push(build_finish_update());
+                } else if !snap.connection.is_online() {
+                    snap.push_log(
+                        LogLevel::Info,
+                        format!("[Login] Nhận -28 sub={sub} ({} byte)", msg.data.len()),
+                    );
+                }
+            }
+        }
+
+        // messageSubCommand (-30): sub = 0 nạp thông tin nhân vật + hành trang ban đầu (1581 & 459)
+        -30 => match parse_sub_command_char_info(msg) {
+            Ok(Some(info)) => {
+                snap.char_id = info.char_id;
+                snap.char_name = info.name.clone();
+                snap.xu = info.xu;
+                snap.luong = info.luong;
+                snap.luong_khoa = info.luong_khoa;
+                snap.bag.set_full_bag(info.bag);
+                snap.bag.set_full_box(info.box_items);
+                snap.connection = if snap.map_name.is_empty() {
+                    ConnectionStatus::LoggingIn
+                } else {
+                    ConnectionStatus::Online
+                };
+                out.push(build_update_caption(info.gender));
+                snap.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Vào game: {} | Rương HN(1581): {} | Phiếu GG(459): {}",
+                        snap.char_name,
+                        snap.bag.ruong_hong_ngoc_count(),
+                        snap.bag.phieu_giam_gia_count()
+                    ),
+                );
+            }
+            Ok(None) => match nro_protocol::parse_sub_command_hp(msg) {
+                Ok(Some(hp)) => {
+                    snap.hp = hp;
+                    snap.is_dead = hp <= 0;
+                    snap.death_recovery.note_life(hp > 0);
+                }
+                Ok(None) => {}
+                Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi cập nhật HP -30/5: {e}")),
+            },
+            Err(e) => {
+                snap.push_log(
+                    LogLevel::Error,
+                    format!(
+                        "Lỗi giải mã gói nhân vật -30/0 ({} byte): {e}",
+                        msg.data.len()
+                    ),
+                );
+            }
+        },
+
+        // Cập nhật bản đồ (-24) -> gửi finishLoadMap (-39)
+        -24 => match parse_map_info(msg) {
+            Ok(map) => {
+                snap.map_id = map.map_id;
+                snap.map_name = map.map_name;
+                snap.zone_id = map.zone_id;
+                if let (Some(x), Some(y)) = (map.x, map.y) {
+                    snap.x = x;
+                    snap.y = y;
+                }
+                snap.npcs = map.npcs;
+                snap.death_recovery.note_map(map.map_id);
+                snap.connection = if snap.char_id == 0 {
+                    ConnectionStatus::LoggingIn
+                } else {
+                    ConnectionStatus::Online
+                };
+                out.push(build_finish_load_map());
+                snap.push_log(
+                    LogLevel::Info,
+                    format!("Vào map: {}", snap.map_zone_label()),
+                );
+            }
+            Err(e) => {
+                snap.push_log(
+                    LogLevel::Error,
+                    format!("Lỗi giải mã gói map -24 ({} byte): {e}", msg.data.len()),
+                );
+            }
+        },
+
+        // Cập nhật hành trang (-36): tự động cập nhật số 1581 & 459
+        -36 => match parse_bag_update(msg) {
+            Ok(BagUpdate::Full(slots)) => {
+                snap.bag.set_full_bag(slots);
+            }
+            Ok(BagUpdate::UpdateQuantity { slot, quantity }) => {
+                snap.bag.update_quantity(slot, quantity);
+            }
+            Ok(BagUpdate::Ignored(_)) => {}
+            Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi đọc gói hành trang -36: {e}")),
+        },
+
+        // Rơi đồ khỏi hành trang (-18)
+        -18 => {
+            if let Ok(slot) = parse_item_dropped_slot(msg) {
+                snap.bag.clear_slot(slot);
+            }
+        }
+
+        // Chỉ số nhân vật (-42)
+        -42 => {
+            if let Ok(st) = parse_char_stats(msg) {
+                snap.hp = st.hp;
+                snap.hp_full = st.hp_full;
+                snap.mp = st.mp;
+                snap.mp_full = st.mp_full;
+                snap.is_dead = st.hp <= 0;
+                snap.death_recovery.note_life(st.hp > 0);
+            }
+        }
+
+        // Nhân vật chết (-17)
+        -17 => {
+            if let Ok(died) = parse_char_died(msg) {
+                snap.is_dead = true;
+                snap.hp = 0;
+                snap.death_recovery.note_life(false);
+                snap.x = died.x;
+                snap.y = died.y;
+                snap.push_log(
+                    LogLevel::Error,
+                    format!(
+                        "Nhân vật đã CHẾT tại {} ({}, {})!",
+                        snap.map_zone_label(),
+                        died.x,
+                        died.y
+                    ),
+                );
+                if snap.settings.auto_recover_stuck_dead {
+                    // The timed recovery loop sends exactly one command per
+                    // stage, including when repeated -17 packets arrive.
+                } else if snap.settings.auto_revive_on_dead {
+                    out.push(build_wake_up_from_dead());
+                    snap.push_log(LogLevel::Info, "Tự động gửi hồi sinh tại chỗ.");
+                } else if snap.settings.auto_return_town_on_dead {
+                    out.push(build_return_town_from_dead());
+                    snap.push_log(LogLevel::Info, "Tự động gửi về nhà khi chết.");
+                }
+            }
+        }
+
+        // Hồi sinh (-16)
+        -16 => {
+            snap.is_dead = false;
+            snap.death_recovery.note_life(true);
+            snap.push_log(LogLevel::Info, "Nhân vật đã hồi sinh.");
+        }
+
+        // Thông báo server (-25: InfoMe)
+        -25 => {
+            if let Ok(text) = parse_utf_message(msg) {
+                let lower = text.to_lowercase();
+                if lower.contains("bật auto mua số lượng lớn") {
+                    snap.bulk_buy_enabled = true;
+                }
+                if lower.contains("tắt auto mua") || lower.contains("đã tắt auto mua") {
+                    snap.bulk_buy_enabled = false;
+                }
+                snap.last_server_info = text.clone();
+                snap.push_log(LogLevel::Server, text.clone());
+            }
+        }
+
+        // Hộp thoại cảnh báo từ server (-26: sai mật khẩu, bảo trì, v.v.)
+        -26 => {
+            if let Ok(text) = parse_utf_message(msg) {
+                snap.last_server_info = text.clone();
+                snap.push_log(LogLevel::Warn, format!("[Server Dialog] {text}"));
+                if !snap.connection.is_online() {
+                    snap.connection = ConnectionStatus::Error(text);
+                }
+            }
+        }
+
+        other => {
+            if !snap.connection.is_online() || snap.settings.npc_menu_helper.is_spy_enabled {
+                snap.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "[{}] Gói server cmd={other} ({} byte)",
+                        if snap.connection.is_online() {
+                            "Packet"
+                        } else {
+                            "Login"
+                        },
+                        msg.data.len()
+                    ),
+                );
+            }
+        }
+    }
+    if session_ready(snap) {
+        *reconnect_attempts = 0;
+        let event = match msg.cmd {
+            32 | 33 => snap
+                .npc_menu
+                .clone()
+                .map(|menu| (Some(menu), None, None, None)),
+            -44 => nro_protocol::parse_shop(msg)
+                .ok()
+                .map(|shop| (None, Some(shop), None, None)),
+            -125 => nro_protocol::parse_client_input(msg)
+                .ok()
+                .map(|input| (None, None, Some(input), None)),
+            -25 | -26 => parse_utf_message(msg)
+                .ok()
+                .map(|text| (None, None, None, Some(text))),
+            _ => None,
+        };
+        if let (Some(runner), Some((menu, shop, input, text))) = (
+            auto_runner
+                .as_mut()
+                .filter(|_| !snap.death_recovery.is_blocking()),
+            event,
+        ) {
+            let event = if let Some(ref m) = menu {
+                AutoEvent::Menu(m)
+            } else if let Some(ref s) = shop {
+                AutoEvent::Shop(s)
+            } else if let Some(ref i) = input {
+                AutoEvent::Input(i)
+            } else {
+                AutoEvent::Info(text.as_deref().unwrap_or_default())
+            };
+            let result = runner.on_event(now_millis(), &auto_context(snap), event, &snap.settings);
+            out.extend(apply_auto_output(result, snap, active_auto, auto_runner));
+        }
+    }
+    out
+}
+
+fn auto_context(snap: &AccountSnapshot) -> AutoContext<'_> {
+    AutoContext {
+        bag: &snap.bag.slots,
+        npcs: &snap.npcs,
+        x: snap.x,
+        y: snap.y,
+        map_id: snap.map_id,
+        is_dead: snap.is_dead,
+        bulk_buy_enabled: snap.bulk_buy_enabled,
+        focused_npc: snap.focused_npc,
+    }
+}
+
+fn session_ready(snap: &AccountSnapshot) -> bool {
+    snap.connection.is_online() && snap.char_id != 0 && !snap.map_name.is_empty()
+}
+
+fn cancel_auto(
+    snap: &mut AccountSnapshot,
+    active: &mut AutoKind,
+    runner: &mut Option<AutoRunner>,
+    reason: &str,
+) {
+    let kind = *active;
+    *active = AutoKind::None;
+    *runner = None;
+    snap.auto_status = AutoRunStatus::Stopped {
+        kind,
+        reason: reason.into(),
+    };
+}
+
+fn pause_auto_for_death_recovery(
+    snap: &mut AccountSnapshot,
+    active: &mut AutoKind,
+    runner: &mut Option<AutoRunner>,
+    reason: &str,
+) {
+    if let Some(auto) = runner.as_mut() {
+        auto.prepare_death_recovery(&auto_context(snap));
+        snap.auto_status = AutoRunStatus::Paused {
+            kind: *active,
+            reason: reason.into(),
+        };
+    }
+    snap.npc_menu = None;
+    snap.client_input = None;
+    snap.shop = None;
+    snap.focused_npc = None;
+    snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+}
+
+fn death_recovery_tick(
+    now: Instant,
+    snap: &mut AccountSnapshot,
+    active: &mut AutoKind,
+    runner: &mut Option<AutoRunner>,
+) -> (Vec<Message>, bool) {
+    let action = snap.death_recovery.action(
+        now,
+        snap.is_dead,
+        session_ready(snap),
+        snap.settings.auto_recover_stuck_dead,
+    );
+    match action {
+        RecoveryAction::Revive => {
+            pause_auto_for_death_recovery(
+                snap,
+                active,
+                runner,
+                "Đang thử hồi sinh tại chỗ; chờ xác nhận server",
+            );
+            snap.push_log(
+                LogLevel::Info,
+                "Cứu kẹt chết: gửi hồi sinh. Mốc 2s/5s tính từ khi gửi thành công lệnh đầu.",
+            );
+            (vec![build_wake_up_from_dead()], false)
+        }
+        RecoveryAction::ReturnHome => {
+            pause_auto_for_death_recovery(
+                snap,
+                active,
+                runner,
+                "Đã chờ 2s; tạm dừng Auto để về nhà",
+            );
+            snap.push_log(
+                LogLevel::Warn,
+                "Chưa hồi sinh sau 2s; gửi về nhà, giữ tiến độ Auto và chờ sống/map nhà.",
+            );
+            (vec![build_return_town_from_dead()], false)
+        }
+        RecoveryAction::Reconnect => {
+            pause_auto_for_death_recovery(
+                snap,
+                active,
+                runner,
+                "Kẹt chết/về nhà quá 5s; đang kết nối lại",
+            );
+            snap.death_recovery.reconnecting();
+            snap.push_log(LogLevel::Warn, "Quá 5s từ lệnh khôi phục đầu mà chưa thành công; đóng riêng socket acc này và kết nối lại ngay, giữ Auto.");
+            (vec![], true)
+        }
+        RecoveryAction::Recovered => {
+            snap.death_recovery.finish();
+            snap.push_log(LogLevel::Info, "Server đã xác nhận khôi phục sống/map; Auto sẽ tiếp tục sau ổn định, giữ tiến độ. Nếu thiếu NPC sẽ chờ đúng map.");
+            (vec![], false)
+        }
+        RecoveryAction::Cancel => {
+            snap.death_recovery.finish();
+            snap.push_log(
+                LogLevel::Info,
+                "Đã tắt tự cứu kẹt chết; hủy bộ đếm khôi phục.",
+            );
+            (vec![], false)
+        }
+        RecoveryAction::None => (vec![], false),
+    }
+}
+
+fn record_sent_packet(packet: &Message, snap: &mut AccountSnapshot) {
+    if snap.settings.auto_recover_stuck_dead {
+        match packet.cmd {
+            -16 if snap.is_dead => snap.death_recovery.sent_revive(Instant::now()),
+            -15 if snap.is_dead || snap.death_recovery.is_blocking() => {
+                snap.death_recovery.sent_return(Instant::now())
+            }
+            _ => {}
+        }
+    }
+    if packet.cmd == -7 {
+        let mut r = packet.reader();
+        if let (Ok(_), Ok(x), Ok(y)) = (r.read_i8(), r.read_i16(), r.read_i16()) {
+            snap.x = x;
+            snap.y = y;
+        }
+    }
+}
+
+fn apply_auto_output(
+    out: nro_autos::AutoTickOutput,
+    snap: &mut AccountSnapshot,
+    active_auto: &mut AutoKind,
+    runner: &mut Option<AutoRunner>,
+) -> Vec<Message> {
+    snap.auto_status = out.status;
+    if let Some(log) = out.log {
+        snap.push_log(LogLevel::Info, log);
+    }
+    if out.stopped {
+        *active_auto = AutoKind::None;
+        *runner = None;
+    }
+    for packet in &out.packets {
+        match packet.cmd {
+            33 => {
+                snap.focused_npc = packet.reader().read_i16().ok();
+                snap.npc_menu = None;
+            }
+            32 => snap.npc_menu = None,
+            -125 => snap.client_input = None,
+            44 if nro_protocol::parse_utf_message(packet).ok().as_deref() == Some("muanhieu") => {
+                snap.bulk_buy_enabled = true
+            }
+            _ => {}
+        }
+    }
+    out.packets
+}
+
+fn run_auto_tick(
+    now_ms: u64,
+    snap: &mut AccountSnapshot,
+    active_auto: &mut AutoKind,
+    runner: &mut Option<AutoRunner>,
+) -> Vec<Message> {
+    if !session_ready(snap) || snap.death_recovery.is_blocking() {
+        return vec![];
+    }
+    if let Some(r) = runner.as_mut() {
+        let out = r.tick(now_ms, &auto_context(snap), &snap.settings);
+        return apply_auto_output(out, snap, active_auto, runner);
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "interaction_worker_tests.rs"]
+mod interaction_tests;
+
+#[cfg(test)]
+#[path = "reconnect_wait_tests.rs"]
+mod reconnect_wait_tests;
+
+#[cfg(test)]
+#[path = "death_recovery_tests.rs"]
+mod death_recovery_tests;

@@ -1,0 +1,300 @@
+use crate::{buy_many::BuyManyRunner, gop::GopRunner, npc_exchange::NpcExchangeRunner};
+use crate::{AutoDungNhanhRunner, AutoKind, AutoRunStatus, AutoTickOutput, ToolSettings};
+use nro_protocol::*;
+
+pub struct AutoContext<'a> {
+    pub bag: &'a [Option<BagItem>],
+    pub npcs: &'a [NpcEntry],
+    pub x: i16,
+    pub y: i16,
+    pub map_id: u8,
+    pub is_dead: bool,
+    pub bulk_buy_enabled: bool,
+    pub focused_npc: Option<i16>,
+}
+
+impl AutoContext<'_> {
+    pub fn count(&self, id: i32) -> i64 {
+        self.bag
+            .iter()
+            .flatten()
+            .filter(|i| i32::from(i.template_id) == id)
+            .map(|i| i64::from(i.quantity.max(0)))
+            .sum()
+    }
+    pub fn use_item(&self, id: i32) -> Option<Message> {
+        self.bag
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|i| i32::from(i.template_id) == id && i.quantity > 0)
+            })
+            .filter(|&slot| slot <= u8::MAX as usize)
+            .map(|slot| build_use_item(0, 1, slot as u8 as i8, -1))
+    }
+    pub fn open_npc(&self, id: i16) -> Result<Vec<Message>, String> {
+        let npc = self
+            .npcs
+            .iter()
+            .find(|npc| i16::from(npc.template_id) == id)
+            .ok_or_else(|| {
+                format!(
+                    "Không tìm thấy NPC {id} trong map {}. Hãy đến đúng map trước.",
+                    self.map_id
+                )
+            })?;
+        let mut packets = Vec::new();
+        if (i32::from(npc.x) - i32::from(self.x)).abs() > 40
+            || (i32::from(npc.y) - i32::from(self.y)).abs() > 40
+        {
+            packets.push(build_char_move(npc.x.saturating_add(20), npc.y, false));
+        }
+        packets.push(build_open_menu(id));
+        Ok(packets)
+    }
+}
+
+pub enum AutoEvent<'a> {
+    Menu(&'a NpcMenuPacket),
+    Shop(&'a ShopPacket),
+    Input(&'a ClientInputPacket),
+    Info(&'a str),
+}
+
+pub fn normalized(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn resource_error(text: &str) -> bool {
+    let lower = normalized(text);
+    [
+        "hành trang đã đầy",
+        "hành trang đầy",
+        "chỗ trống",
+        "không đủ",
+        "còn thiếu",
+        "hết điểm",
+        "hết vé",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
+}
+
+pub fn running(
+    kind: AutoKind,
+    step: impl Into<String>,
+    progress: impl Into<String>,
+    packets: Vec<Message>,
+) -> AutoTickOutput {
+    AutoTickOutput {
+        packets,
+        status: AutoRunStatus::Running {
+            kind,
+            step: step.into(),
+            progress: progress.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn stopped(kind: AutoKind, reason: impl Into<String>) -> AutoTickOutput {
+    let reason = reason.into();
+    AutoTickOutput {
+        status: AutoRunStatus::Stopped {
+            kind,
+            reason: reason.clone(),
+        },
+        stopped: true,
+        log: Some(reason),
+        ..Default::default()
+    }
+}
+
+enum AutoEngine {
+    DungNhanh(AutoDungNhanhRunner),
+    MuaNhieu(BuyManyRunner),
+    Npc(NpcExchangeRunner),
+    Gop(GopRunner),
+}
+
+pub struct AutoRunner {
+    engine: AutoEngine,
+    reconnecting: bool,
+    ready_since: Option<u64>,
+    wait_for_recovery_npc: bool,
+}
+
+const AUTO_RESUME_DELAY_MS: u64 = 1500;
+
+impl AutoRunner {
+    pub fn new(kind: AutoKind, settings: &ToolSettings) -> Option<Self> {
+        let engine = match kind {
+            AutoKind::AutoDungNhanh => {
+                AutoEngine::DungNhanh(AutoDungNhanhRunner::new(&settings.auto_dung_nhanh))
+            }
+            AutoKind::AutoMuaNhieu => {
+                AutoEngine::MuaNhieu(BuyManyRunner::new(settings.auto_mua_nhieu.clone()))
+            }
+            AutoKind::NpcMenuHelper => {
+                AutoEngine::Npc(NpcExchangeRunner::new(settings.npc_menu_helper.clone()))
+            }
+            AutoKind::AutoGop => AutoEngine::Gop(GopRunner::new(
+                settings.auto_gop.clone(),
+                settings.auto_dung_nhanh.follow_banh,
+            )),
+            _ => return None,
+        };
+        Some(Self {
+            engine,
+            reconnecting: false,
+            ready_since: None,
+            wait_for_recovery_npc: false,
+        })
+    }
+
+    pub fn sync_config(&mut self, settings: &ToolSettings) {
+        // Event-driven runs retain their validated settings until the next start,
+        // so an edit cannot redirect an already pending purchase/input.
+        if let AutoEngine::DungNhanh(runner) = &mut self.engine {
+            runner.sync_config(&settings.auto_dung_nhanh);
+        }
+    }
+
+    pub fn prepare_reconnect(&mut self, ctx: &AutoContext<'_>) {
+        if !self.reconnecting {
+            match &mut self.engine {
+                AutoEngine::MuaNhieu(r) => r.prepare_reconnect(ctx),
+                AutoEngine::Npc(r) => r.prepare_reconnect(),
+                AutoEngine::Gop(r) => r.prepare_reconnect(),
+                AutoEngine::DungNhanh(_) => {}
+            }
+        }
+        self.reconnecting = true;
+        self.ready_since = None;
+    }
+
+    pub fn prepare_death_recovery(&mut self, ctx: &AutoContext<'_>) {
+        self.prepare_reconnect(ctx);
+        self.wait_for_recovery_npc = true;
+    }
+
+    fn waiting_to_resume(&self) -> AutoTickOutput {
+        AutoTickOutput {
+            status: AutoRunStatus::Paused {
+                kind: self.kind(),
+                reason:
+                    "Chờ đăng nhập, dữ liệu nhân vật/bản đồ và ổn định trước khi tự tiếp tục Auto"
+                        .into(),
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn tick(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        settings: &ToolSettings,
+    ) -> AutoTickOutput {
+        if ctx.is_dead {
+            self.ready_since = None;
+            return AutoTickOutput {
+                status: AutoRunStatus::Paused {
+                    kind: self.kind(),
+                    reason: "Nhân vật đang chết".into(),
+                },
+                ..Default::default()
+            };
+        }
+        if self.reconnecting {
+            let required_npc = match &self.engine {
+                AutoEngine::MuaNhieu(r) => r.resume_npc(),
+                AutoEngine::Gop(r) => r.resume_npc(),
+                AutoEngine::Npc(r) => Some(r.resume_npc()),
+                AutoEngine::DungNhanh(_) => None,
+            };
+            if let Some(id) = required_npc.filter(|_| self.wait_for_recovery_npc) {
+                if !ctx.npcs.iter().any(|npc| i16::from(npc.template_id) == id) {
+                    self.ready_since = None;
+                    return AutoTickOutput {
+                        status: AutoRunStatus::Paused {
+                            kind: self.kind(),
+                            reason: format!(
+                                "Giữ tiến độ; chờ bạn đưa acc tới map có NPC {id} để tiếp tục Auto"
+                            ),
+                        },
+                        ..Default::default()
+                    };
+                }
+            }
+            let since = *self.ready_since.get_or_insert(now);
+            if now.saturating_sub(since) < AUTO_RESUME_DELAY_MS {
+                return self.waiting_to_resume();
+            }
+            self.reconnecting = false;
+            self.ready_since = None;
+            self.wait_for_recovery_npc = false;
+            let mut out = match &mut self.engine {
+                AutoEngine::DungNhanh(r) => r.tick(now, false, ctx.bag, &settings.auto_dung_nhanh),
+                AutoEngine::MuaNhieu(r) => r.resume(now, ctx),
+                AutoEngine::Npc(r) => r.resume(now, ctx),
+                AutoEngine::Gop(r) => r.resume(now, ctx),
+            };
+            if !out.stopped {
+                out.log =
+                    Some("Đã tự tiếp tục Auto sau khôi phục, giữ tiến độ lần chạy trước.".into());
+            }
+            return out;
+        }
+        match &mut self.engine {
+            AutoEngine::DungNhanh(r) => r.tick(now, false, ctx.bag, &settings.auto_dung_nhanh),
+            AutoEngine::MuaNhieu(r) => r.tick(now, ctx),
+            AutoEngine::Npc(r) => r.tick(now, ctx),
+            AutoEngine::Gop(r) => r.tick(now, ctx),
+        }
+    }
+
+    pub fn on_event(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        event: AutoEvent<'_>,
+        settings: &ToolSettings,
+    ) -> AutoTickOutput {
+        if self.reconnecting {
+            return self.waiting_to_resume();
+        }
+        if ctx.is_dead {
+            return self.tick(now, ctx, settings);
+        }
+        match &mut self.engine {
+            AutoEngine::DungNhanh(r) => {
+                if let AutoEvent::Info(text) = event {
+                    if let Some(status) = r.on_server_info(text, &settings.auto_dung_nhanh) {
+                        return AutoTickOutput {
+                            status,
+                            stopped: true,
+                            ..Default::default()
+                        };
+                    }
+                }
+                running(AutoKind::AutoDungNhanh, "Chờ nhịp dùng", "", vec![])
+            }
+            AutoEngine::MuaNhieu(r) => r.on_event(now, ctx, event),
+            AutoEngine::Npc(r) => r.on_event(now, ctx, event),
+            AutoEngine::Gop(r) => r.on_event(now, ctx, event),
+        }
+    }
+
+    pub fn kind(&self) -> AutoKind {
+        match &self.engine {
+            AutoEngine::DungNhanh(_) => AutoKind::AutoDungNhanh,
+            AutoEngine::MuaNhieu(_) => AutoKind::AutoMuaNhieu,
+            AutoEngine::Npc(_) => AutoKind::NpcMenuHelper,
+            AutoEngine::Gop(_) => AutoKind::AutoGop,
+        }
+    }
+}

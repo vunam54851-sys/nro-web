@@ -1,0 +1,1 @@
+window.NRO_CONFIG = { apiBase: "${NRO_API_BASE}" };

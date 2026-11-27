@@ -1,0 +1,736 @@
+[
+  {
+    "key": "general",
+    "title": "Chung & khôi phục",
+    "groups": [
+      {
+        "title": "Kết nối và hồi phục",
+        "fields": [
+          {
+            "key": "client_version",
+            "label": "Phiên bản client",
+            "type": "string"
+          },
+          {
+            "key": "auto_reconnect",
+            "label": "Tự kết nối lại khi rớt mạng",
+            "type": "boolean"
+          },
+          {
+            "key": "max_reconnect_retries",
+            "label": "Số lần thử reconnect tối đa",
+            "type": "number",
+            "min": 1,
+            "max": 100
+          },
+          {
+            "key": "reconnect_wait_minutes",
+            "label": "Đợi giữa các vòng thử (phút)",
+            "type": "number",
+            "min": 1,
+            "max": 1440
+          },
+          {
+            "key": "auto_recover_stuck_dead",
+            "label": "Cứu kẹt chết: hồi sinh, về nhà, reconnect",
+            "type": "boolean"
+          },
+          {
+            "key": "auto_revive_on_dead",
+            "label": "Hồi sinh tại chỗ khi chết (khi tắt cứu kẹt chết)",
+            "type": "boolean"
+          },
+          {
+            "key": "auto_return_town_on_dead",
+            "label": "Về nhà khi chết (khi tắt cứu kẹt chết)",
+            "type": "boolean"
+          },
+          {
+            "key": "watched_item_ids",
+            "label": "ID vật phẩm theo dõi thêm",
+            "type": "array",
+            "help": "Ngăn cách các ID bằng dấu phẩy. Túi luôn theo dõi 1581 và 459."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "key": "auto_mua_nhieu",
+    "title": "Mua Nhiều",
+    "groups": [
+      {
+        "title": "Mua theo đợt",
+        "fields": [
+          {
+            "key": "target_item_id",
+            "label": "ID vật phẩm",
+            "type": "number",
+            "min": -1,
+            "max": 32767
+          },
+          {
+            "key": "target_item_name",
+            "label": "Tên vật phẩm",
+            "type": "string"
+          },
+          {
+            "key": "target_buy_type",
+            "label": "Loại tiền",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                0,
+                "Vàng"
+              ],
+              [
+                1,
+                "Ngọc"
+              ],
+              [
+                3,
+                "Vật phẩm đặc biệt"
+              ]
+            ]
+          },
+          {
+            "key": "batch_quantity",
+            "label": "Số lượng mỗi đợt",
+            "type": "number",
+            "min": 1,
+            "max": 1000
+          },
+          {
+            "key": "target_batches",
+            "label": "Số đợt (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "delay_ms",
+            "label": "Delay mỗi đợt (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "hide_client_input",
+            "label": "Ẩn ô nhập của Auto",
+            "type": "boolean"
+          },
+          {
+            "key": "auto_stop_on_error",
+            "label": "Dừng khi server báo thiếu tài nguyên / đầy túi",
+            "type": "boolean"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "key": "auto_dung_nhanh",
+    "title": "Dùng Nhanh",
+    "groups": [
+      {
+        "title": "Dùng vật phẩm",
+        "fields": [
+          {
+            "key": "delay_ms",
+            "label": "Delay mỗi lượt dùng (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "item_ids",
+            "label": "ID vật phẩm dùng xoay vòng",
+            "type": "array"
+          },
+          {
+            "key": "continuous_run",
+            "label": "Hết đồ thì chờ có đồ mới",
+            "type": "boolean"
+          },
+          {
+            "key": "stop_on_bag_full",
+            "label": "Dừng khi đầy hành trang",
+            "type": "boolean"
+          },
+          {
+            "key": "auto_remove_when_empty",
+            "label": "Bỏ vật phẩm khỏi danh sách chạy khi hết",
+            "type": "boolean"
+          },
+          {
+            "key": "follow_banh",
+            "label": "Cho phép tiếp Hồng Ngọc theo tab Bánh của Gộp",
+            "type": "boolean"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "key": "auto_gop",
+    "title": "Gộp · Chung / Bánh / HN / Điểm / Zeno",
+    "groups": [
+      {
+        "title": "Quy trình chung",
+        "fields": [
+          {
+            "key": "run_tab",
+            "label": "Phần cần chạy",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                0,
+                "Quy trình Chung"
+              ],
+              [
+                1,
+                "Chỉ Bánh"
+              ],
+              [
+                2,
+                "Chỉ Hồng Ngọc"
+              ],
+              [
+                3,
+                "Chỉ Điểm"
+              ],
+              [
+                4,
+                "Chỉ Zeno"
+              ]
+            ]
+          },
+          {
+            "key": "hide_ui",
+            "label": "Ẩn hộp thoại client của Auto",
+            "type": "boolean"
+          },
+          {
+            "key": "auto_chat_mua_nhieu",
+            "label": "Tự bật mua số lượng lớn",
+            "type": "boolean"
+          },
+          {
+            "key": "enable_banh",
+            "label": "Bật Bánh",
+            "type": "boolean"
+          },
+          {
+            "key": "order_banh",
+            "label": "Thứ tự Bánh",
+            "type": "number",
+            "min": 1,
+            "max": 4
+          },
+          {
+            "key": "enable_hn",
+            "label": "Bật Hồng Ngọc",
+            "type": "boolean"
+          },
+          {
+            "key": "order_hn",
+            "label": "Thứ tự Hồng Ngọc",
+            "type": "number",
+            "min": 1,
+            "max": 4
+          },
+          {
+            "key": "enable_diem",
+            "label": "Bật Điểm",
+            "type": "boolean"
+          },
+          {
+            "key": "order_diem",
+            "label": "Thứ tự Điểm",
+            "type": "number",
+            "min": 1,
+            "max": 4
+          },
+          {
+            "key": "enable_zeno",
+            "label": "Bật Zeno",
+            "type": "boolean"
+          },
+          {
+            "key": "order_zeno",
+            "label": "Thứ tự Zeno",
+            "type": "number",
+            "min": 1,
+            "max": 4
+          },
+          {
+            "key": "delay_between_tabs_ms",
+            "label": "Nghỉ giữa các tab (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "target_workflow_loops",
+            "label": "Số vòng quy trình (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          }
+        ]
+      },
+      {
+        "title": "Bánh · NPC 92",
+        "fields": [
+          {
+            "key": "target_item_id_banh",
+            "label": "ID Bánh",
+            "type": "number",
+            "min": 0,
+            "max": 32767
+          },
+          {
+            "key": "batch_qty_banh",
+            "label": "Số lượng mỗi đợt",
+            "type": "number",
+            "min": 1,
+            "max": 1000
+          },
+          {
+            "key": "target_batches_banh",
+            "label": "Số đợt (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "delay_buy_banh_ms",
+            "label": "Delay mua Bánh (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "stop_condition_banh",
+            "label": "Điều kiện dừng",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                1,
+                "Đủ số đợt"
+              ],
+              [
+                2,
+                "Đạt mốc Bánh trong túi"
+              ]
+            ]
+          },
+          {
+            "key": "target_item_count_banh",
+            "label": "Mốc Bánh trong túi",
+            "type": "number",
+            "min": 1,
+            "max": 2147483647
+          },
+          {
+            "key": "delay_use_banh_ms",
+            "label": "Delay dùng Bánh / tiếp HN (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "auto_use_ruby_box_banh",
+            "label": "Tự dùng Rương HN khi thiếu Hồng Ngọc",
+            "type": "boolean"
+          },
+          {
+            "key": "ruby_box_use_quantity_banh",
+            "label": "Số lượt dùng HN để tiếp tài nguyên",
+            "type": "number",
+            "min": 1,
+            "max": 2147483647
+          }
+        ]
+      },
+      {
+        "title": "Hồng Ngọc · NPC 56",
+        "fields": [
+          {
+            "key": "target_item_id_hn",
+            "label": "ID Rương Hồng Ngọc",
+            "type": "number",
+            "min": 0,
+            "max": 32767
+          },
+          {
+            "key": "batch_qty_hn",
+            "label": "Số lượng mỗi đợt",
+            "type": "number",
+            "min": 1,
+            "max": 1000
+          },
+          {
+            "key": "target_batches_hn",
+            "label": "Số đợt (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "delay_buy_hn_ms",
+            "label": "Delay mua / dùng HN (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "auto_use_hn",
+            "label": "Tự dùng HN sau khi mua",
+            "type": "boolean"
+          },
+          {
+            "key": "stop_condition_hn",
+            "label": "Điều kiện dừng",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                1,
+                "Đủ số đợt đã đặt"
+              ],
+              [
+                2,
+                "Theo tài nguyên / điều kiện"
+              ]
+            ]
+          },
+          {
+            "key": "enable_routing_hn",
+            "label": "Bật chuyển nhánh",
+            "type": "boolean"
+          },
+          {
+            "key": "route_when_condition_hn",
+            "label": "Khi chuyển nhánh",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                1,
+                "Đủ số đợt"
+              ],
+              [
+                2,
+                "Thiếu tài nguyên / đầy túi"
+              ]
+            ]
+          },
+          {
+            "key": "route_target_tab_hn",
+            "label": "Chuyển đến",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                1,
+                "Bánh"
+              ],
+              [
+                2,
+                "Hồng Ngọc"
+              ],
+              [
+                3,
+                "Điểm"
+              ],
+              [
+                4,
+                "Zeno"
+              ]
+            ]
+          },
+          {
+            "key": "route_delay_hn_ms",
+            "label": "Nghỉ trước khi chuyển nhánh (ms)",
+            "type": "number",
+            "min": 0,
+            "max": 60000
+          }
+        ]
+      },
+      {
+        "title": "Điểm · NPC 66",
+        "fields": [
+          {
+            "key": "point_index",
+            "label": "Mốc đổi điểm",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                0,
+                "10.000.000 điểm"
+              ],
+              [
+                1,
+                "5.000 điểm"
+              ],
+              [
+                2,
+                "3.000 điểm"
+              ],
+              [
+                3,
+                "200 điểm"
+              ],
+              [
+                4,
+                "50 điểm"
+              ]
+            ]
+          },
+          {
+            "key": "target_batches_diem",
+            "label": "Số lượt (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "delay_diem_ms",
+            "label": "Delay đổi điểm (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "stop_condition_diem",
+            "label": "Điều kiện dừng",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                1,
+                "Đủ số lượt"
+              ],
+              [
+                2,
+                "Không đủ điểm cho mốc đã chọn"
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "title": "Zeno · NPC 18",
+        "fields": [
+          {
+            "key": "batch_qty_zeno",
+            "label": "Số lượng mỗi đợt",
+            "type": "number",
+            "min": 1,
+            "max": 2147483647
+          },
+          {
+            "key": "target_batches_zeno",
+            "label": "Số đợt (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "delay_zeno_ms",
+            "label": "Delay đổi Zeno (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "route_target_when_done_zeno",
+            "label": "Chuyển đến khi đủ đợt",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                0,
+                "Tiếp tab kế / hoàn tất"
+              ],
+              [
+                1,
+                "Bánh"
+              ],
+              [
+                2,
+                "Hồng Ngọc"
+              ],
+              [
+                3,
+                "Điểm"
+              ],
+              [
+                4,
+                "Zeno"
+              ]
+            ]
+          },
+          {
+            "key": "route_target_when_lack_zeno",
+            "label": "Chuyển đến khi thiếu vé",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                0,
+                "Tiếp tab kế / hoàn tất"
+              ],
+              [
+                1,
+                "Bánh"
+              ],
+              [
+                2,
+                "Hồng Ngọc"
+              ],
+              [
+                3,
+                "Điểm"
+              ],
+              [
+                4,
+                "Zeno"
+              ]
+            ]
+          },
+          {
+            "key": "route_delay_zeno_ms",
+            "label": "Nghỉ trước khi chuyển nhánh (ms)",
+            "type": "number",
+            "min": 0,
+            "max": 60000
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "key": "npc_menu_helper",
+    "title": "NPC Menu & Spy",
+    "groups": [
+      {
+        "title": "NPC Điểm / Zeno",
+        "fields": [
+          {
+            "key": "selected_tab",
+            "label": "Chức năng",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                0,
+                "Đổi Điểm · NPC 66"
+              ],
+              [
+                1,
+                "Đổi Zeno · NPC 18"
+              ]
+            ]
+          },
+          {
+            "key": "hide_ui",
+            "label": "Ẩn hộp thoại client của Auto",
+            "type": "boolean"
+          },
+          {
+            "key": "is_spy_enabled",
+            "label": "Theo dõi menu NPC trong log",
+            "type": "boolean"
+          },
+          {
+            "key": "is_log_to_file",
+            "label": "Ghi menu vào file log trên backend",
+            "type": "boolean"
+          },
+          {
+            "key": "point_index",
+            "label": "Mốc đổi Điểm",
+            "type": "number",
+            "min": 0,
+            "max": 1000000,
+            "options": [
+              [
+                0,
+                "10.000.000 điểm"
+              ],
+              [
+                1,
+                "5.000 điểm"
+              ],
+              [
+                2,
+                "3.000 điểm"
+              ],
+              [
+                3,
+                "200 điểm"
+              ],
+              [
+                4,
+                "50 điểm"
+              ]
+            ]
+          },
+          {
+            "key": "target_batches_banh",
+            "label": "Số lượt đổi Điểm (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "delay_banh_ms",
+            "label": "Delay đổi Điểm (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          },
+          {
+            "key": "input_quantity",
+            "label": "Số lượng Zeno nhập mỗi đợt",
+            "type": "number",
+            "min": 1,
+            "max": 2147483647
+          },
+          {
+            "key": "target_batches_zeno",
+            "label": "Số đợt Zeno (0 = liên tục)",
+            "type": "number",
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "delay_zeno_ms",
+            "label": "Delay đổi Zeno (ms)",
+            "type": "number",
+            "min": 50,
+            "max": 60000
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,23 @@
+name: nro-web
+services:
+  app:
+    build: .
+    image: nro-web:local
+    restart: unless-stopped
+    init: true
+    environment:
+      NRO_PUBLIC_URL: ${NRO_PUBLIC_URL:-http://127.0.0.1:8080}
+      NRO_ALLOWED_ORIGINS: ${NRO_ALLOWED_ORIGINS:-}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - dashboard_data:/app/data
+      - dashboard_keys:/app/secrets
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  dashboard_data:
+  dashboard_keys:

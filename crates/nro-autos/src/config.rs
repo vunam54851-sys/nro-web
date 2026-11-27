@@ -1,0 +1,533 @@
+//! Toàn bộ struct cấu hình cho TẤT CẢ các tool Auto và đủ các Tab con
+//! (đối chiếu trực tiếp từng trường `[AutoSetting]` từ `DecompiledSource/Game1.Mod/`).
+
+use nro_protocol::{DEFAULT_CLIENT_VERSION, ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolSettings {
+    // --- Chung & Bảo vệ ---
+    pub client_version: String,
+    pub auto_reconnect: bool,
+    pub max_reconnect_retries: u32,
+    pub reconnect_wait_minutes: u32,
+    pub auto_recover_stuck_dead: bool,
+    pub auto_revive_on_dead: bool,
+    pub auto_return_town_on_dead: bool,
+    pub watched_item_ids: Vec<i16>,
+
+    // --- Từng module Auto (đủ 11 tool) ---
+    pub auto_gop: AutoGopConfig,
+    pub auto_mua_nhieu: AutoMuaNhieuConfig,
+    pub auto_dung_nhanh: AutoDungNhanhConfig,
+    pub auto_giao_dich: AutoGiaoDichConfig,
+    pub auto_pha_le: AutoPhaLeConfig,
+    pub auto_pha_le_vip: AutoPhaLeVipConfig,
+    pub auto_phan_ra: AutoPhanRaConfig,
+    pub auto_do_kiep: AutoDoKiepConfig,
+    pub auto_san_boss: AutoSanBossConfig,
+    pub auto_doanh_trai: AutoDoanhTraiConfig,
+    pub npc_menu_helper: NpcMenuHelperConfig,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            client_version: DEFAULT_CLIENT_VERSION.to_string(),
+            auto_reconnect: true,
+            max_reconnect_retries: 20,
+            reconnect_wait_minutes: 5,
+            auto_recover_stuck_dead: true,
+            auto_revive_on_dead: false,
+            auto_return_town_on_dead: false,
+            watched_item_ids: vec![ITEM_ID_RUONG_HONG_NGOC, ITEM_ID_PHIEU_GIAM_GIA],
+            auto_gop: AutoGopConfig::default(),
+            auto_mua_nhieu: AutoMuaNhieuConfig::default(),
+            auto_dung_nhanh: AutoDungNhanhConfig::default(),
+            auto_giao_dich: AutoGiaoDichConfig::default(),
+            auto_pha_le: AutoPhaLeConfig::default(),
+            auto_pha_le_vip: AutoPhaLeVipConfig::default(),
+            auto_phan_ra: AutoPhanRaConfig::default(),
+            auto_do_kiep: AutoDoKiepConfig::default(),
+            auto_san_boss: AutoSanBossConfig::default(),
+            auto_doanh_trai: AutoDoanhTraiConfig::default(),
+            npc_menu_helper: NpcMenuHelperConfig::default(),
+        }
+    }
+}
+
+impl ToolSettings {
+    /// Edit only pacing, leaving quantities, budgets, routes and stop conditions
+    /// intact. Existing valid settings that are faster already stay faster.
+    pub fn apply_fast_auto_delays(&mut self) {
+        self.auto_mua_nhieu.delay_ms = self.auto_mua_nhieu.delay_ms.clamp(50, 100);
+        self.auto_dung_nhanh.delay_ms = self.auto_dung_nhanh.delay_ms.clamp(50, 100);
+        let cfg = &mut self.auto_gop;
+        cfg.delay_buy_banh_ms = cfg.delay_buy_banh_ms.clamp(50, 200);
+        cfg.delay_buy_hn_ms = cfg.delay_buy_hn_ms.clamp(50, 200);
+        cfg.delay_use_banh_ms = cfg.delay_use_banh_ms.clamp(50, 100);
+        cfg.delay_diem_ms = cfg.delay_diem_ms.clamp(50, 150);
+        cfg.delay_zeno_ms = cfg.delay_zeno_ms.clamp(50, 150);
+        cfg.delay_between_tabs_ms = cfg.delay_between_tabs_ms.clamp(50, 150);
+        cfg.route_delay_hn_ms = cfg.route_delay_hn_ms.clamp(0, 150);
+        cfg.route_delay_zeno_ms = cfg.route_delay_zeno_ms.clamp(0, 150);
+    }
+}
+
+/// Auto Gộp — đủ 5 Tab con (Tab 0: Chung, Tab 1: Bánh, Tab 2: HN, Tab 3: Điểm, Tab 4: Zeno)
+/// Đối chiếu `DecompiledSource/Game1.Mod/AutoGop.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoGopConfig {
+    pub run_tab: i32, // 0: workflow; 1..4: standalone tab
+    // Tab 0: Chung
+    pub hide_ui: bool,
+    pub auto_chat_mua_nhieu: bool,
+    pub enable_banh: bool,
+    pub order_banh: i32,
+    pub enable_diem: bool,
+    pub order_diem: i32,
+    pub enable_zeno: bool,
+    pub order_zeno: i32,
+    pub enable_hn: bool,
+    pub order_hn: i32,
+    pub delay_between_tabs_ms: i32,
+    pub target_workflow_loops: i32, // 0 = vô hạn
+
+    // Tab 1: Bánh (NPC 92, Item 1337)
+    pub target_item_id_banh: i32,
+    pub batch_qty_banh: i32,
+    pub target_batches_banh: i32, // 0 = vô hạn
+    pub delay_buy_banh_ms: i32,
+    pub stop_condition_banh: i32, // 1: Đủ số lần/hết tài nguyên; 2: Đạt mốc bánh trong túi
+    pub target_item_count_banh: i32,
+    pub delay_use_banh_ms: i32,
+    pub auto_use_ruby_box_banh: bool,
+    pub ruby_box_use_quantity_banh: i32,
+
+    // Tab 2: HN (NPC 56, Item 1581)
+    pub target_item_id_hn: i32,
+    pub batch_qty_hn: i32,
+    pub target_batches_hn: i32, // 0 = vô hạn
+    pub delay_buy_hn_ms: i32,
+    pub auto_use_hn: bool,
+    pub stop_condition_hn: i32, // 1: Đủ số lượt; 2: Hết tài nguyên / đầy túi
+    pub enable_routing_hn: bool,
+    pub route_when_condition_hn: i32, // 1 hoặc 2
+    pub route_target_tab_hn: i32,     // 1:Bánh, 2:HN, 3:Điểm, 4:Zeno
+    pub route_delay_hn_ms: i32,
+
+    // Tab 3: Điểm (NPC 66)
+    pub point_index: i32, // 0:10Tr, 1:5K, 2:3K, 3:200, 4:50
+    pub target_batches_diem: i32,
+    pub delay_diem_ms: i32,
+    pub stop_condition_diem: i32, // 1: Đủ số lượt; 2: Điểm hiện có < tối thiểu
+
+    // Tab 4: Zeno (NPC 18, Vé 1583)
+    pub batch_qty_zeno: i32,
+    pub target_batches_zeno: i32,
+    pub delay_zeno_ms: i32,
+    pub route_target_when_done_zeno: i32, // 0:Không, 1:Bánh, 2:HN, 3:Điểm, 4:Zeno
+    pub route_target_when_lack_zeno: i32, // 0:Không, 1:Bánh, 2:HN, 3:Điểm, 4:Zeno
+    pub route_delay_zeno_ms: i32,
+}
+
+impl Default for AutoGopConfig {
+    fn default() -> Self {
+        Self {
+            run_tab: 0,
+            hide_ui: true,
+            auto_chat_mua_nhieu: true,
+            enable_banh: true,
+            order_banh: 1,
+            enable_diem: true,
+            order_diem: 2,
+            enable_zeno: true,
+            order_zeno: 3,
+            enable_hn: true,
+            order_hn: 4,
+            delay_between_tabs_ms: 500,
+            target_workflow_loops: 0,
+
+            target_item_id_banh: 1337,
+            batch_qty_banh: 1000,
+            target_batches_banh: 50,
+            delay_buy_banh_ms: 600,
+            stop_condition_banh: 2,
+            target_item_count_banh: 2_000_000,
+            delay_use_banh_ms: 200,
+            auto_use_ruby_box_banh: false,
+            ruby_box_use_quantity_banh: 400_000,
+
+            target_item_id_hn: 1581,
+            batch_qty_hn: 1000,
+            target_batches_hn: 0,
+            delay_buy_hn_ms: 600,
+            auto_use_hn: true,
+            stop_condition_hn: 1,
+            enable_routing_hn: true,
+            route_when_condition_hn: 2,
+            route_target_tab_hn: 4,
+            route_delay_hn_ms: 500,
+
+            point_index: 0,
+            target_batches_diem: 1,
+            delay_diem_ms: 350,
+            stop_condition_diem: 1,
+
+            batch_qty_zeno: 19_800,
+            target_batches_zeno: 1,
+            delay_zeno_ms: 350,
+            route_target_when_done_zeno: 2,
+            route_target_when_lack_zeno: 1,
+            route_delay_zeno_ms: 500,
+        }
+    }
+}
+
+/// Auto Mua Nhiều — đối chiếu `DecompiledSource/Game1.Mod/AutoMuaNhieu.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoMuaNhieuConfig {
+    pub target_item_id: i32,
+    pub target_item_name: String,
+    pub target_buy_type: i8, // 0: Vàng, 1: Ngọc, 3: Đặc biệt
+    pub batch_quantity: i32,
+    pub target_batches: i32,
+    pub delay_ms: i32,
+    pub hide_client_input: bool,
+    pub auto_stop_on_error: bool,
+}
+
+impl Default for AutoMuaNhieuConfig {
+    fn default() -> Self {
+        Self {
+            target_item_id: -1,
+            target_item_name: String::new(),
+            target_buy_type: 3,
+            batch_quantity: 1000,
+            target_batches: 160,
+            delay_ms: 150,
+            hide_client_input: true,
+            auto_stop_on_error: true,
+        }
+    }
+}
+
+/// Auto Dùng Nhanh — đối chiếu `DecompiledSource/Game1.Mod/AutoDungNhanh.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoDungNhanhConfig {
+    pub delay_ms: u64,
+    pub continuous_run: bool,
+    pub stop_on_bag_full: bool,
+    pub auto_remove_when_empty: bool,
+    pub follow_banh: bool,
+    pub item_ids: Vec<i16>,
+}
+
+impl Default for AutoDungNhanhConfig {
+    fn default() -> Self {
+        Self {
+            delay_ms: 200,
+            continuous_run: false,
+            stop_on_bag_full: true,
+            auto_remove_when_empty: true,
+            follow_banh: false,
+            item_ids: vec![ITEM_ID_RUONG_HONG_NGOC],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TradeRole {
+    #[default]
+    Sender,
+    Receiver,
+}
+
+/// Auto Giao Dịch 2 chiều — đối chiếu `DecompiledSource/Game1.Mod/AutoGiaoDich.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoGiaoDichConfig {
+    pub role: TradeRole,
+    pub partner_char_id: i32,
+    pub partner_name: String,
+    pub target_item_id: i16,
+    pub qty_per_trade: i32,
+    pub target_loops: u32,
+    pub delay_between_trades_ms: u64,
+    pub delay_lock_ms: u64,
+    pub delay_accept_ms: u64,
+    pub hide_panel_during_trade: bool,
+}
+
+impl Default for AutoGiaoDichConfig {
+    fn default() -> Self {
+        Self {
+            role: TradeRole::Sender,
+            partner_char_id: -1,
+            partner_name: String::new(),
+            target_item_id: ITEM_ID_RUONG_HONG_NGOC,
+            qty_per_trade: 10_000,
+            target_loops: 0,
+            delay_between_trades_ms: 1000,
+            delay_lock_ms: 300,
+            delay_accept_ms: 300,
+            hide_panel_during_trade: true,
+        }
+    }
+}
+
+/// Auto Bà Hạt Mít — đủ 2 Tab (Tab 0: Pha Lê Hóa, Tab 1: Nâng Cấp Chung)
+/// Đối chiếu `DecompiledSource/Game1.Mod/AutoPhaLe.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoPhaLeConfig {
+    pub selected_tab: i32, // 0: Pha Lê Hóa, 1: Nâng Cấp Chung
+    // Tab 0: Pha Lê Hóa
+    pub default_target_star: i32,
+    pub upgrade_batch_mode: i32, // 1, 10, 100
+    pub upgrade_delay_ms: i32,
+    pub menu_retry_delay_ms: i32,
+    pub sell_gold_delay_ms: i32,
+    pub min_gold_billion: i32,
+    pub max_gold_billion: i32,
+    // Tab 1: Nâng Cấp Chung
+    pub general_batch_mode: i32, // 1, 10, 100
+    pub general_upgrade_delay_ms: i32,
+    pub general_menu_delay_ms: i32,
+    pub companion_material_id: i32,
+    pub companion_material_name: String,
+    // Chung
+    pub allow_add_from_bag: bool,
+    pub hide_ui: bool,
+    pub show_old_hud: bool,
+}
+
+impl Default for AutoPhaLeConfig {
+    fn default() -> Self {
+        Self {
+            selected_tab: 0,
+            default_target_star: 7,
+            upgrade_batch_mode: 100,
+            upgrade_delay_ms: 150,
+            menu_retry_delay_ms: 200,
+            sell_gold_delay_ms: 120,
+            min_gold_billion: 10,
+            max_gold_billion: 60,
+            general_batch_mode: 100,
+            general_upgrade_delay_ms: 150,
+            general_menu_delay_ms: 200,
+            companion_material_id: -1,
+            companion_material_name: String::new(),
+            allow_add_from_bag: true,
+            hide_ui: true,
+            show_old_hud: false,
+        }
+    }
+}
+
+/// Auto Pha Lê VIP — đối chiếu `DecompiledSource/Game1.Mod/AutoPhaLeVip.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoPhaLeVipConfig {
+    pub target_rounds: i32, // 0 = tới tối đa
+    pub action_delay_ms: i32,
+    pub hide_ui: bool,
+    pub allow_quick_add_from_combine: bool,
+    pub allow_add_from_bag: bool,
+    pub material_item_id: i32,
+    pub material_item_name: String,
+}
+
+impl Default for AutoPhaLeVipConfig {
+    fn default() -> Self {
+        Self {
+            target_rounds: 0,
+            action_delay_ms: 300,
+            hide_ui: true,
+            allow_quick_add_from_combine: true,
+            allow_add_from_bag: true,
+            material_item_id: -1,
+            material_item_name: String::new(),
+        }
+    }
+}
+
+/// Auto Phân Rã — đối chiếu `DecompiledSource/Game1.Mod/AutoPhanRa.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoPhanRaConfig {
+    pub enable_luyen_khi: bool,
+    pub enable_truc_co: bool,
+    pub enable_kim_dan: bool,
+    pub combine_delay_ms: i32,
+    pub menu_retry_delay_ms: i32,
+    pub min_batch_items: i32,
+    pub continuous_run: bool,
+    pub hide_ui: bool,
+}
+
+impl Default for AutoPhanRaConfig {
+    fn default() -> Self {
+        Self {
+            enable_luyen_khi: true,
+            enable_truc_co: true,
+            enable_kim_dan: true,
+            combine_delay_ms: 250,
+            menu_retry_delay_ms: 300,
+            min_batch_items: 3,
+            continuous_run: false,
+            hide_ui: true,
+        }
+    }
+}
+
+/// Auto Độ Kiếp — đối chiếu `DecompiledSource/Game1.Mod/AutoDoKiep.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoDoKiepConfig {
+    pub use_target_count: bool,
+    pub target_count: i32,
+    pub stop_on_out_of_resources: bool,
+    pub delay_seconds: i32,
+    pub hide_ui: bool,
+    pub saved_map_id: i32,
+    pub saved_map_name: String,
+    pub saved_zone_id: i32,
+    pub saved_x: i32,
+    pub saved_y: i32,
+}
+
+impl Default for AutoDoKiepConfig {
+    fn default() -> Self {
+        Self {
+            use_target_count: false,
+            target_count: 10,
+            stop_on_out_of_resources: true,
+            delay_seconds: 32,
+            hide_ui: true,
+            saved_map_id: -1,
+            saved_map_name: String::new(),
+            saved_zone_id: -1,
+            saved_x: -1,
+            saved_y: -1,
+        }
+    }
+}
+
+/// Auto Săn Boss — đối chiếu `DecompiledSource/Game1.Mod/AutoSanBoss.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoSanBossConfig {
+    pub use_detector_normal: bool, // 1296
+    pub use_detector_vip: bool,    // 1728
+    pub delay_switch_boss_ms: i32,
+    pub boss_damage_timeout_sec: i32,
+    pub home_rescan_delay_ms: i32,
+    pub eat_pean_percent: i32,
+    pub auto_pick: bool,
+    pub verify_loot_pickup: bool,
+    pub auto_eat_pean: bool,
+    pub tan_sat_nguoi: bool,
+    pub hide_detector_ui: bool,
+    pub return_home_on_dead: bool,
+    pub revive_in_place_on_dead: bool,
+    pub go_home_when_empty: bool,
+}
+
+impl Default for AutoSanBossConfig {
+    fn default() -> Self {
+        Self {
+            use_detector_normal: true,
+            use_detector_vip: false,
+            delay_switch_boss_ms: 1000,
+            boss_damage_timeout_sec: 5,
+            home_rescan_delay_ms: 1000,
+            eat_pean_percent: 50,
+            auto_pick: true,
+            verify_loot_pickup: true,
+            auto_eat_pean: true,
+            tan_sat_nguoi: false,
+            hide_detector_ui: true,
+            return_home_on_dead: true,
+            revive_in_place_on_dead: false,
+            go_home_when_empty: true,
+        }
+    }
+}
+
+/// Auto Doanh Trại — đối chiếu `DecompiledSource/Game1.Mod/AutoDoanhTrai.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoDoanhTraiConfig {
+    pub clan_name: String,
+    pub flag_id: i32,
+    pub run_limit: i32, // 0 = liên tục
+    pub gate_room_id: i32,
+    pub default_skill_id: i32,
+    pub gate_boss_skill_id: i32,
+    pub delay_travel_ms: i32,
+    pub delay_menu_ms: i32,
+    pub delay_fight_ms: i32,
+    pub delay_room_ms: i32,
+    pub delay_clan_ms: i32,
+    pub delay_next_run_ms: i32,
+}
+
+impl Default for AutoDoanhTraiConfig {
+    fn default() -> Self {
+        Self {
+            clan_name: String::new(),
+            flag_id: 0,
+            run_limit: 1,
+            gate_room_id: 59,
+            default_skill_id: -1,
+            gate_boss_skill_id: -1,
+            delay_travel_ms: 700,
+            delay_menu_ms: 500,
+            delay_fight_ms: 400,
+            delay_room_ms: 1500,
+            delay_clan_ms: 1200,
+            delay_next_run_ms: 2000,
+        }
+    }
+}
+
+/// NPC Menu Helper — đủ 2 Tab (Tab 0: Đổi Điểm NPC 66, Tab 1: Đổi Zeno NPC 18)
+/// Đối chiếu `DecompiledSource/Game1.Mod/NpcMenuHelper.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NpcMenuHelperConfig {
+    pub selected_tab: i32, // 0: Đổi Điểm (NPC 66), 1: Đổi Zeno (NPC 18)
+    pub hide_ui: bool,
+    pub is_spy_enabled: bool,
+    pub is_log_to_file: bool,
+    // Tab 0: Đổi Điểm (NPC 66)
+    pub point_index: i32, // 0:10Tr, 1:5K, 2:3K, 3:200, 4:50
+    pub target_batches_banh: i32,
+    pub delay_banh_ms: i32,
+    // Tab 1: Đổi Zeno (NPC 18)
+    pub input_quantity: i32,
+    pub target_batches_zeno: i32,
+    pub delay_zeno_ms: i32,
+}
+
+impl Default for NpcMenuHelperConfig {
+    fn default() -> Self {
+        Self {
+            selected_tab: 0,
+            hide_ui: true,
+            is_spy_enabled: false,
+            is_log_to_file: false,
+            point_index: 1,
+            target_batches_banh: 50,
+            delay_banh_ms: 350,
+            input_quantity: 1000,
+            target_batches_zeno: 50,
+            delay_zeno_ms: 350,
+        }
+    }
+}

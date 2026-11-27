@@ -1,0 +1,124 @@
+# NRO Web Control Center
+
+Bản web độc lập từ NroRustClient. Chỉ cần mang thư mục **NroWeb** sang máy build/deploy; không phụ thuộc thư mục desktop bên cạnh. Backend Rust giữ kết nối TCP tới game và chạy Auto; frontend dùng HTTP/WebSocket để điều khiển. Đóng tab, mất mạng trình duyệt hoặc đăng xuất dashboard không dừng Auto.
+
+## Chạy thử trên Windows
+
+Nếu đã có bản build, nhấp đúp **start_web.cmd**, tạo mật khẩu cho quản trị viên `admin` ở lần đầu (ít nhất 12 ký tự), rồi mở **http://127.0.0.1:8080**. Khi gõ mật khẩu trên Windows sẽ hiện dấu `*`; nhấn Enter, nhập lại rồi Enter để xác nhận. Nếu console ở chế độ Select/Mark, nhấn Esc để thoát chế độ chọn chữ và tiếp tục nhập. Tài khoản dashboard khác tài khoản game. Giữ cửa sổ backend chạy.
+
+Nếu dùng gói `artifacts/NroWeb-windows.zip`, giải nén toàn bộ rồi mở `start_web.cmd`. Gói này không cần Rust hoặc Node.
+
+Build từ mã nguồn với Rust GNU x64, Node 22+ và Python 3:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_release.ps1
+```
+
+Script kiểm thử trước khi build, sau đó tạo các gói trong `artifacts/`. Nếu chưa tải dependency, Cargo cần Internet. Môi trường Windows có script linker dành cho toolchain `stable-x86_64-pc-windows-gnu`.
+
+## Những chức năng có sẵn
+
+- Thêm/sửa/xóa tài khoản, chọn server, kết nối/ngắt từng acc hoặc hàng loạt, tìm kiếm và lọc.
+- Xem HP/KI, map/khu, túi/rương, vật phẩm 1581/459, trạng thái và log trực tiếp.
+- Chạy/dừng Dùng Nhanh, Mua Nhiều, Gộp, NPC Menu Helper; toàn bộ các trường cài đặt của bốn Auto này.
+- Lưu riêng từng acc, áp bản nháp cho acc đã tick hoặc toàn bộ acc; tạo/sửa/xóa/áp preset dùng chung.
+- Danh sách server có thể thêm/sửa/xóa. Đổi endpoint của acc đang online có hiệu lực từ lần kết nối tiếp theo.
+- NPC/menu/form/shop theo dữ liệu server, chọn vật phẩm shop cho Mua Nhiều, dùng vật phẩm túi, hồi sinh, về nhà, chuyển khu và chat thủ công. Dừng Auto trước khi dùng NPC/túi thủ công.
+- Giữ nguyên cơ chế reconnect theo vòng thử và thời gian đợi, tiếp tục Auto/tiến độ sau reconnect, cứu kẹt chết từ desktop. Cấu hình delay mặc định giữ nguyên; nút giảm delay chỉ có hiệu lực khi bạn chủ động chọn và áp dụng.
+
+NPC/menu/form có kiểm tra phiên bản tương tác để ngăn bấm lựa chọn cũ hoặc gửi trùng. Mua/Gộp/NPC giữ cấu hình của lượt đang chạy; dừng và bắt đầu lượt mới để dùng cấu hình mới. Dùng Nhanh và cài đặt reconnect nhận thay đổi ngay.
+
+Chưa có tự di chuyển liên bản đồ: sau khi về nhà, Auto cần NPC sẽ giữ tiến độ và chờ bạn đưa nhân vật tới map phù hợp. Các Auto chưa triển khai ở desktop không được giả lập trên web.
+
+## Deploy chung trên VPS bằng Docker
+
+VPS cần Docker Engine + Compose, RAM đủ cho số tài khoản dự kiến và cho phép kết nối TCP đi tới game. Backend phải là dịch vụ chạy liên tục; hosting serverless chỉ xử lý request không phù hợp.
+
+Tại thư mục NroWeb:
+
+```sh
+docker compose build
+docker compose run --rm --no-deps app setup --username admin
+docker compose up -d
+docker compose logs --tail=100 app
+```
+
+Lần setup hỏi mật khẩu trên terminal, không truyền mật khẩu trong dòng lệnh. Mặc định chỉ mở cổng trên loopback VPS. Để thử qua máy cá nhân, dùng SSH tunnel `ssh -L 8080:127.0.0.1:8080 user@your-vps`, rồi truy cập http://127.0.0.1:8080.
+
+Để dùng tên miền HTTPS, trỏ DNS về VPS, mở cổng 80/443, thay ví dụ sau bằng tên miền của bạn:
+
+```sh
+export NRO_DOMAIN=dashboard.example.com
+export NRO_PUBLIC_URL=https://dashboard.example.com
+docker compose -f compose.yaml -f compose.production.yaml up -d
+```
+
+Caddy tự cấp HTTPS và chuyển tiếp WebSocket. Không cần mở cổng backend ra Internet. Nếu bạn đã có Nginx/Caddy riêng, proxy tới `127.0.0.1:8080`, hỗ trợ WebSocket Upgrade, và đặt `NRO_PUBLIC_URL` đúng tên miền HTTPS đang truy cập. Không đặt URL có đường dẫn con.
+
+## Deploy frontend và backend riêng
+
+**Backend:** build Dockerfile ở gốc NroWeb trên dịch vụ hỗ trợ container/tiến trình lâu dài, kết nối TCP đi, và ổ lưu trữ bền vững. Mount dữ liệu và khóa; chạy lệnh setup một lần bằng console của dịch vụ trước khi khởi động. Chỉ chạy **một instance/replica**, không cho sleep hoặc scale-to-zero. Ví dụ biến công khai:
+
+```text
+NRO_BIND=0.0.0.0:8080
+NRO_PUBLIC_URL=https://api.example.com
+NRO_ALLOWED_ORIGINS=https://dashboard.example.com
+NRO_DATA_DIR=/app/data
+NRO_KEY_FILE=/app/secrets/vault.key
+```
+
+Dịch vụ có biến `PORT` có thể bỏ `NRO_BIND` để backend lắng nghe `0.0.0.0:$PORT`. Proxy HTTPS phía dịch vụ cần hỗ trợ WebSocket và không ghi query string `/api/ws` vào access log. Nếu có nhiều FE tin cậy, liệt kê origin cách nhau dấu phẩy; không dùng ký tự `*`.
+
+**Frontend:** giải nén `artifacts/NroWeb-frontend.zip`, sửa `config.js`:
+
+```js
+window.NRO_CONFIG = { apiBase: "https://api.example.com" };
+```
+
+Upload sáu tệp static lên hosting FE; không cần npm/build command. Publish directory là thư mục chứa `index.html`. Có thể deploy trực tiếp `frontend/`, nhưng nên dùng zip để chỉ xuất các tệp cần thiết. Cấu hình HTTPS, MIME JavaScript cho `.mjs`, không cache `config.js`, và security headers theo `frontend/nginx.conf`. Khi tách FE/BE, phiên dashboard được giữ trong `sessionStorage` của tab; mật khẩu game không lưu ở frontend. Reload tab giữ đăng nhập, đóng tab xóa phiên phía trình duyệt (phiên backend tự hết hạn).
+
+Nếu FE cũng dùng Docker:
+
+```sh
+docker build -t nro-web-frontend ./frontend
+docker run --rm -p 127.0.0.1:8081:80 -e NRO_API_BASE=https://api.example.com nro-web-frontend
+```
+
+Đặt reverse proxy HTTPS phía trước FE và thêm origin đó vào `NRO_ALLOWED_ORIGINS` của backend.
+
+## Dữ liệu và vận hành
+
+`data/dashboard.vault` chứa thông tin acc/cài đặt được mã hóa AES-256-GCM; `secrets/vault.key` là khóa riêng. Mật khẩu dashboard lưu dạng Argon2 hash. API không trả lại mật khẩu game. Cần giữ cả dữ liệu **và** khóa khi sao lưu/chuyển máy, và bảo vệ quyền truy cập hai nơi này. Mất khóa sẽ không giải mã được dữ liệu. Source/static/Windows zip không chứa dữ liệu runtime hoặc khóa.
+
+Docker dùng hai named volume `dashboard_data`, `dashboard_keys`. Sao lưu lúc backend dừng để nhất quán. `docker compose down` giữ volume; không dùng `down -v` nếu muốn giữ dữ liệu. Không chạy hai backend chung một vault. Không đưa runtime data vào Git hoặc FE hosting.
+
+Setup từ chối ghi đè vault đã tồn tại. Khi dữ liệu hỏng hoặc sai khóa, backend dừng và báo lỗi, không tự tạo dữ liệu rỗng. Khi lưu thất bại, worker và dữ liệu trong bộ nhớ giữ trạng thái trước đó.
+
+Khởi động lại backend giữ tài khoản, preset và cài đặt; acc bật “Tự kết nối khi backend khởi động” sẽ kết nối lại. **Lượt Auto đang chạy không được phục hồi sau khi tiến trình backend bị dừng**, vì quota/tiến độ chỉ ở RAM. Bạn cần bắt đầu lượt mới sau khi kiểm tra tài nguyên. Reconnect mạng trong cùng tiến trình vẫn giữ tiến độ như desktop.
+
+Hiện là mô hình một chủ dashboard, nhiều phiên đăng nhập của chủ đó. Có lớp xác thực, API, lưu trữ và worker tách riêng để mở rộng; đa người dùng vẫn cần thêm owner_id, phân quyền từng acc, kho khóa riêng, quota và kiểm thử cách ly. Không mở đăng ký công khai trên bản này.
+
+## Kiểm thử và mã nguồn
+
+```sh
+sh scripts/test.sh
+```
+
+Windows dùng `scripts/run_tests.ps1`. Kiểm thử bao gồm parser/packet, thời gian chờ/retry/death recovery, giữ tiến độ Auto, API/auth/CSRF/CORS, WebSocket thật, lưu thất bại, mã hóa, CRUD/preset, schema đủ trường cài đặt và logic frontend. Các fixtures dùng dữ liệu giả, không truy cập tài khoản game thật.
+
+- `backend/src/`: HTTP, WebSocket, auth, encrypted vault.
+- `crates/`: protocol/core/Auto được mang sang độc lập.
+- `frontend/`: giao diện static, không cần Node runtime khi deploy.
+- `deploy/`, `compose*.yaml`, `Dockerfile`: các cấu hình deploy.
+- `artifacts/`: source snapshot, FE zip và gói chạy Windows sau build.
+
+Container chạy user không phải root. Docker build cũng chạy frontend/Rust tests trước release build. Nền tảng game chạy trong backend, không chạy trong browser hoặc Sites hosting.
+
+## Kết quả xác minh bản bàn giao
+
+- 99 kiểm thử Rust và 5 kiểm thử frontend đạt, không có cảnh báo biên dịch.
+- Launcher Windows đặt UTF-8 và dùng bước nhập mật khẩu có dấu `*`. Đã kiểm thử nhánh mật khẩu ngắn/không khớp/hủy/lỗi CLI, cùng luồng gọi executable thật qua stdin với dữ liệu Unicode giả.
+- Bản release Windows đã chạy thử qua HTTP với dữ liệu giả: setup, chống ghi đè, healthcheck cổng tùy chỉnh, cookie login, bearer login từ origin FE riêng, CORS/CSRF, lưu cài đặt qua restart và xóa tài khoản.
+- WebSocket thật, vé một lần, đóng phiên sau logout và giữ worker sau logout đã được kiểm thử tự động.
+- Hai cấu hình Compose đã qua `docker compose config --quiet`.
+- Chưa chạy Docker build/container: Docker daemon trên máy bàn giao chưa hoạt động. Chưa kiểm tra giao diện bằng trình duyệt vì browser host không kết nối được. Chưa deploy lên dịch vụ thật hoặc đăng nhập tài khoản game thật bằng bản web này.

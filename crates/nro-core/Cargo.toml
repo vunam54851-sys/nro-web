@@ -1,0 +1,15 @@
+[package]
+name = "nro-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+nro-autos = { path = "../nro-autos" }
+nro-protocol = { path = "../nro-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

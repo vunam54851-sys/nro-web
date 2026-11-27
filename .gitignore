@@ -1,0 +1,9 @@
+/target/
+/data/
+/secrets/
+/logs/
+/artifacts/
+*.env*
+*credentials*
+node_modules/
+.DS_Store

@@ -1,0 +1,138 @@
+use crate::*;
+
+#[test]
+fn npc_menu_optional_avatar_and_truncation() {
+    let mut w = MsgWriter::new();
+    w.write_i16(66)
+        .write_utf("Bạn có 5.000 điểm")
+        .write_u8(2)
+        .write_utf("Shop")
+        .write_utf("Đổi điểm");
+    let msg = Message::from_writer(32, w);
+    let menu = parse_npc_menu(&msg).unwrap();
+    assert_eq!(menu.npc_id, 66);
+    assert_eq!(menu.options, ["Shop", "Đổi điểm"]);
+    for len in 0..msg.data.len() {
+        assert!(parse_npc_menu(&Message::new(32, msg.data[..len].to_vec())).is_err());
+    }
+    let mut extended = msg.clone();
+    extended.data.extend([0, 42]);
+    assert_eq!(parse_npc_menu(&extended).unwrap(), menu);
+}
+
+#[test]
+fn ui_menu_uses_explicit_focused_npc_and_rejects_truncated_utf() {
+    let mut w = MsgWriter::new();
+    w.write_utf("Đổi điểm").write_utf("Cửa hàng");
+    let msg = Message::from_writer(33, w);
+    let menu = parse_ui_menu(&msg, 66).unwrap();
+    assert_eq!(menu.npc_id, 66);
+    assert_eq!(menu.options, ["Đổi điểm", "Cửa hàng"]);
+    assert!(parse_ui_menu(
+        &Message::new(33, msg.data[..msg.data.len() - 1].to_vec()),
+        66
+    )
+    .is_err());
+}
+
+#[test]
+fn all_supported_shop_layouts_options_parts_and_empty_slots() {
+    for kind in [0, 1, 2, 3, 4, 8] {
+        let mut w = MsgWriter::new();
+        w.write_i8(kind).write_u8(1).write_utf("Sự kiện\nĐặc biệt");
+        if kind == 2 {
+            w.write_u8(4);
+        }
+        w.write_u8(2).write_i16(-1).write_i16(1581);
+        match kind {
+            0 | 8 => {
+                w.write_i32(200).write_i32(3);
+                if kind == 8 {
+                    w.write_i32(50);
+                }
+            }
+            1 => {
+                w.write_i64(2_000_000_000);
+            }
+            2 => {
+                w.write_i16(20)
+                    .write_i32(30)
+                    .write_i32(40)
+                    .write_i8(1)
+                    .write_i32(50)
+                    .write_i8(0);
+            }
+            3 => {
+                w.write_i16(459).write_i32(9);
+            }
+            4 => {
+                w.write_utf("Cần thêm điều kiện");
+            }
+            _ => unreachable!(),
+        }
+        w.write_u8(2)
+            .write_i16(30)
+            .write_i32(7)
+            .write_i16(-1)
+            .write_i32(0)
+            .write_i8(1)
+            .write_i8(1)
+            .write_i16(10)
+            .write_i16(11)
+            .write_i16(12)
+            .write_i16(13);
+        let msg = Message::from_writer(-44, w);
+        let shop = parse_shop(&msg).unwrap();
+        assert_eq!(shop.shop_type, kind);
+        assert!(shop.tabs[0].items[0].is_none());
+        let item = shop.find(1581).unwrap();
+        assert_eq!(item.options, [ItemOption { id: 30, param: 7 }]);
+        if kind == 3 {
+            assert_eq!(item.special_currency, Some(459));
+            assert_eq!(item.special_price, 9);
+            assert_eq!(item.buy_type, 3);
+        }
+        if kind == 2 {
+            assert_eq!(shop.tabs[0].max_pages, Some(4));
+            assert_eq!(item.item_id, Some(20));
+        }
+        if kind == 1 {
+            assert_eq!(item.power_required, 2_000_000_000);
+        }
+        for len in 0..msg.data.len() {
+            assert!(
+                parse_shop(&Message::new(-44, msg.data[..len].to_vec())).is_err(),
+                "kind {kind}, prefix {len}"
+            );
+        }
+    }
+    assert!(parse_shop(&Message::new(-44, vec![99, 0])).is_err());
+}
+
+#[test]
+fn only_single_quantity_forms_are_eligible_for_automatic_reply() {
+    assert!(is_quantity_input(&ClientInputPacket {
+        title: "Nhập số lượng".into(),
+        field_names: vec!["Số lượng mua".into()]
+    }));
+    assert!(!is_quantity_input(&ClientInputPacket {
+        title: "Đổi mật khẩu".into(),
+        field_names: vec!["Mật khẩu".into()]
+    }));
+    assert!(!is_quantity_input(&ClientInputPacket {
+        title: "Số lượng".into(),
+        field_names: vec!["A".into(), "B".into()]
+    }));
+    let mut w = MsgWriter::new();
+    w.write_utf("Nhập")
+        .write_u8(1)
+        .write_utf("Số lượng")
+        .write_i8(0);
+    assert_eq!(
+        parse_client_input(&Message::from_writer(-125, w))
+            .unwrap()
+            .field_names,
+        ["Số lượng"]
+    );
+    assert!(parse_client_input(&Message::new(-125, vec![0, 0, 1])).is_err());
+}

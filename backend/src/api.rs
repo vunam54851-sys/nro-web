@@ -1,0 +1,963 @@
+use crate::{
+    auth::{self, Auth},
+    store::{Stored, Vault},
+};
+use axum::{
+    extract::{
+        ws::{Message as WsMessage, WebSocketUpgrade},
+        DefaultBodyLimit, Path, Query, Request, State,
+    },
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
+use nro_autos::{AutoKind, ToolSettings};
+use nro_core::{AccountCommand, AccountConfig, AccountManager, PresetConfig, ServerEndpoint};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{Mutex, Semaphore};
+
+#[derive(Clone)]
+pub struct WebConfig {
+    pub origins: Vec<String>,
+    pub secure: bool,
+}
+
+impl WebConfig {
+    pub fn new(public_url: &str, extra: &str) -> std::result::Result<Self, String> {
+        let mut origins = Vec::new();
+        for raw in
+            std::iter::once(public_url).chain(extra.split(',').filter(|v| !v.trim().is_empty()))
+        {
+            let url = url::Url::parse(raw.trim()).map_err(|_| "URL dashboard không hợp lệ")?;
+            let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+                return Err("URL công khai cần HTTPS; HTTP chỉ dùng cho localhost".into());
+            }
+            if url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err("URL chỉ gồm giao thức, tên miền và cổng, không thêm đường dẫn".into());
+            }
+            let origin = url.origin().ascii_serialization();
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        Ok(Self {
+            secure: public_url.starts_with("https://"),
+            origins,
+        })
+    }
+    fn permits(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|origin| self.origins.iter().any(|v| v == origin))
+    }
+}
+
+pub struct World {
+    pub stored: Stored,
+    pub manager: AccountManager,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub world: Arc<Mutex<World>>,
+    pub auth: Arc<Mutex<Auth>>,
+    pub vault: Arc<Vault>,
+    pub config: WebConfig,
+    login_gate: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub fn new(vault: Vault, stored: Stored, config: WebConfig) -> Self {
+        let manager = AccountManager::from_store(&stored.core());
+        Self {
+            world: Arc::new(Mutex::new(World { stored, manager })),
+            auth: Arc::new(Mutex::new(Auth::new())),
+            vault: Arc::new(vault),
+            config,
+            login_gate: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Identity {
+    session: String,
+    csrf: String,
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, String);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+type Result<T> = std::result::Result<T, ApiError>;
+fn bad(message: &str) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message.into())
+}
+fn missing() -> ApiError {
+    ApiError(
+        StatusCode::NOT_FOUND,
+        "Không tìm thấy tài khoản hoặc mục đã chọn".into(),
+    )
+}
+fn save(state: &AppState, stored: &Stored) -> Result<()> {
+    state
+        .vault
+        .save(stored)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+async fn protect(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let origin = req.headers().get("origin").cloned();
+    let allowed = state.config.permits(req.headers());
+    let mut response = if req.method() == Method::OPTIONS {
+        if allowed {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "Nguồn truy cập không được phép".into(),
+            )
+            .into_response()
+        }
+    } else if path.starts_with("/api/") {
+        if origin.is_some() && !allowed {
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "Nguồn truy cập không được phép".into(),
+            )
+            .into_response()
+        } else if path == "/api/login" || path == "/api/ws" {
+            next.run(req).await
+        } else {
+            let bearer = req
+                .headers()
+                .get("authorization")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+            let id = bearer
+                .or_else(|| auth::cookie_token(req.headers()))
+                .unwrap_or("")
+                .to_string();
+            let identity = state.auth.lock().await.get(&id).map(|s| Identity {
+                session: id.clone(),
+                csrf: s.csrf.clone(),
+            });
+            match identity {
+                None => ApiError(
+                    StatusCode::UNAUTHORIZED,
+                    "Phiên đăng nhập đã hết hạn".into(),
+                )
+                .into_response(),
+                Some(identity) => {
+                    let changes = !matches!(*req.method(), Method::GET | Method::HEAD);
+                    if changes
+                        && (!allowed
+                            || req
+                                .headers()
+                                .get("x-csrf-token")
+                                .and_then(|v| v.to_str().ok())
+                                != Some(&identity.csrf))
+                    {
+                        ApiError(
+                            StatusCode::FORBIDDEN,
+                            "Yêu cầu không hợp lệ; hãy tải lại dashboard".into(),
+                        )
+                        .into_response()
+                    } else {
+                        req.extensions_mut().insert(identity);
+                        next.run(req).await
+                    }
+                }
+            }
+        }
+    } else {
+        next.run(req).await
+    };
+    let h = response.headers_mut();
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    h.insert("content-security-policy", HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss: ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"));
+    if allowed {
+        if let Some(origin) = origin {
+            h.insert("access-control-allow-origin", origin);
+        }
+        h.insert("vary", HeaderValue::from_static("Origin"));
+        h.insert(
+            "access-control-allow-credentials",
+            HeaderValue::from_static("true"),
+        );
+        h.insert(
+            "access-control-allow-methods",
+            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+        );
+        h.insert(
+            "access-control-allow-headers",
+            HeaderValue::from_static("content-type, authorization, x-csrf-token"),
+        );
+    }
+    response
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../../frontend/index.html")) }),
+        )
+        .route(
+            "/app.mjs",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../../frontend/app.mjs"),
+                )
+            }),
+        )
+        .route(
+            "/model.mjs",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../../frontend/model.mjs"),
+                )
+            }),
+        )
+        .route(
+            "/config.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../../frontend/config.js"),
+                )
+            }),
+        )
+        .route(
+            "/styles.css",
+            get(|| async {
+                (
+                    [("content-type", "text/css; charset=utf-8")],
+                    include_str!("../../frontend/styles.css"),
+                )
+            }),
+        )
+        .route(
+            "/schema.json",
+            get(|| async {
+                (
+                    [("content-type", "application/json")],
+                    include_str!("../../frontend/schema.json"),
+                )
+            }),
+        )
+        .route("/healthz", get(|| async { Json(json!({"ok": true})) }))
+        .route("/api/login", post(login))
+        .route("/api/session", get(session))
+        .route("/api/logout", post(logout))
+        .route("/api/ws-ticket", post(ticket))
+        .route("/api/ws", get(websocket))
+        .route("/api/bootstrap", get(bootstrap))
+        .route("/api/world", get(world))
+        .route("/api/accounts", post(add_account))
+        .route("/api/accounts/delete", post(delete_accounts))
+        .route("/api/accounts/{id}", put(edit_account))
+        .route("/api/commands", post(command))
+        .route("/api/settings", put(settings))
+        .route("/api/presets/{name}", put(preset).delete(delete_preset))
+        .route("/api/apply-preset", post(apply_preset))
+        .route("/api/servers/{name}", put(server).delete(delete_server))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), protect))
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct Login {
+    username: String,
+    password: String,
+    #[serde(default)]
+    bearer: bool,
+}
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<Login>,
+) -> Result<Response> {
+    if !state.config.permits(&headers) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Nguồn đăng nhập không được phép".into(),
+        ));
+    }
+    if input.username.len() > 64 || input.password.len() > 256 {
+        return Err(bad("Thông tin đăng nhập không hợp lệ"));
+    }
+    if !state.auth.lock().await.allow_login() {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Thử đăng nhập quá nhiều; đợi một phút rồi thử lại".into(),
+        ));
+    }
+    let _permit = state.login_gate.clone().try_acquire_owned().map_err(|_| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Đang xử lý đăng nhập, hãy thử lại".into(),
+        )
+    })?;
+    let owner = state.world.lock().await.stored.owner.clone();
+    let matches_name = input.username == owner.username;
+    let success =
+        tokio::task::spawn_blocking(move || auth::verify(&input.password, &owner.password_hash))
+            .await
+            .unwrap_or(false);
+    if !(success && matches_name) {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Tên đăng nhập hoặc mật khẩu không đúng".into(),
+        ));
+    }
+    let (id, csrf) = state.auth.lock().await.create();
+    let username = state.world.lock().await.stored.owner.username.clone();
+    let mut response = Json(json!({"username":username,"csrf":csrf,"token":if input.bearer {Some(id.clone())}else{None}})).into_response();
+    if !input.bearer {
+        let cookie = format!(
+            "{}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200{}",
+            auth::COOKIE,
+            if state.config.secure { "; Secure" } else { "" }
+        );
+        response
+            .headers_mut()
+            .insert("set-cookie", HeaderValue::from_str(&cookie).unwrap());
+    }
+    Ok(response)
+}
+async fn session(
+    State(state): State<AppState>,
+    axum::Extension(id): axum::Extension<Identity>,
+) -> Json<Value> {
+    Json(json!({"username":state.world.lock().await.stored.owner.username,"csrf":id.csrf}))
+}
+async fn logout(
+    State(state): State<AppState>,
+    axum::Extension(id): axum::Extension<Identity>,
+) -> Response {
+    state.auth.lock().await.sessions.remove(&id.session);
+    let mut response = Json(json!({"ok":true})).into_response();
+    let cookie = format!(
+        "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
+        auth::COOKIE,
+        if state.config.secure { "; Secure" } else { "" }
+    );
+    response
+        .headers_mut()
+        .insert("set-cookie", HeaderValue::from_str(&cookie).unwrap());
+    response
+}
+async fn ticket(
+    State(state): State<AppState>,
+    axum::Extension(id): axum::Extension<Identity>,
+) -> Result<Json<Value>> {
+    let ticket = state.auth.lock().await.ticket(&id.session).ok_or(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "Phiên đăng nhập đã hết hạn".into(),
+    ))?;
+    Ok(Json(json!({"ticket":ticket})))
+}
+
+fn account_meta(account: &AccountConfig) -> Value {
+    json!({"id":account.id,"username":account.username,"server":account.server,"preset":account.preset,"auto_connect":account.auto_connect,"has_password":!account.password.is_empty(),"has_overrides":account.overrides.is_some()})
+}
+fn clean(value: &mut Value, passwords: &[&str]) {
+    match value {
+        Value::String(text) => {
+            for password in passwords.iter().filter(|v| !v.is_empty()) {
+                *text = text.replace(password, "[ẩn]");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                clean(item, passwords);
+            }
+        }
+        Value::Object(items) => {
+            for value in items.values_mut() {
+                clean(value, passwords);
+            }
+        }
+        _ => {}
+    }
+}
+fn public_world(world: &World, selected: Option<&str>) -> Value {
+    let passwords: Vec<&str> = world
+        .stored
+        .accounts
+        .accounts
+        .iter()
+        .map(|a| a.password.as_str())
+        .collect();
+    let rows: Vec<Value> = world.manager.snapshots().iter().map(|snap| {
+        let mut value = json!({"id":snap.account_id,"server":snap.server,"username":snap.username,"name":snap.display_name(),"connection":snap.connection,"connection_label":snap.connection.label(),"online":snap.connection.is_online(),"auto_status":snap.auto_status,"hp":snap.hp,"hp_full":snap.hp_full,"mp":snap.mp,"mp_full":snap.mp_full,"is_dead":snap.is_dead,"map":snap.map_zone_label(),"bag_used":snap.bag.used_slots(),"bag_total":snap.bag.total_slots(),"ruby":snap.bag.ruong_hong_ngoc_count(),"coupon":snap.bag.phieu_giam_gia_count()});
+        clean(&mut value, &passwords);
+        value
+    }).collect();
+    let detail = selected
+        .and_then(|id| world.manager.snapshot(id))
+        .map(|snap| {
+            let mut value = serde_json::to_value(&snap).unwrap_or(Value::Null);
+            clean(&mut value, &passwords);
+            value
+        });
+    json!({"accounts":rows,"detail":detail})
+}
+#[derive(Deserialize, Default)]
+struct Selection {
+    account: Option<String>,
+}
+async fn world(State(state): State<AppState>, Query(query): Query<Selection>) -> Json<Value> {
+    Json(public_world(
+        &*state.world.lock().await,
+        query.account.as_deref(),
+    ))
+}
+async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
+    let world = state.world.lock().await;
+    let mut fast = ToolSettings::default();
+    fast.apply_fast_auto_delays();
+    Json(
+        json!({"accounts":world.stored.accounts.accounts.iter().map(account_meta).collect::<Vec<_>>(),"presets":world.stored.presets,"servers":world.stored.accounts.servers,"defaults":ToolSettings::default(),"fast":fast,"supported_autos":["AutoDungNhanh","AutoMuaNhieu","AutoGop","NpcMenuHelper"]}),
+    )
+}
+#[derive(Deserialize)]
+struct WsQuery {
+    ticket: String,
+}
+async fn websocket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WsQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response> {
+    if !state.config.permits(&headers) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Nguồn WebSocket không được phép".into(),
+        ));
+    }
+    let session = state
+        .auth
+        .lock()
+        .await
+        .consume_ticket(&query.ticket)
+        .ok_or(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Vé kết nối đã hết hạn; thử lại".into(),
+        ))?;
+    Ok(upgrade.max_message_size(4096).on_upgrade(move |mut socket| async move {
+        let mut selected: Option<String> = None;
+        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = String::new();
+        loop {
+            tokio::select! {
+                _ = timer.tick() => {
+                    if state.auth.lock().await.get(&session).is_none() { let _ = socket.send(WsMessage::Close(None)).await; break; }
+                    let text = public_world(&*state.world.lock().await, selected.as_deref()).to_string();
+                    if text != previous {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(5),socket.send(WsMessage::Text(text.clone().into()))).await, Ok(Ok(()))) { break; }
+                        previous = text;
+                    }
+                }
+                message = socket.recv() => match message {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<Selection>(&text) {
+                            selected = value.account.filter(|id| id.len() <= 64);
+                            previous.clear();
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(value))) => { if socket.send(WsMessage::Pong(value)).await.is_err() { break; } }
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+        // Dropping a browser socket never drops the manager or its workers.
+    }))
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+fn validate_settings(settings: &ToolSettings) -> Result<()> {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let schema = SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!("../../frontend/schema.json"))
+            .expect("embedded settings schema")
+    });
+    let values = serde_json::to_value(settings).map_err(|_| bad("Invalid settings"))?;
+    for section in schema.as_array().unwrap() {
+        let key = section["key"].as_str().unwrap();
+        let group = if key == "general" {
+            &values
+        } else {
+            &values[key]
+        };
+        for fields in section["groups"].as_array().unwrap() {
+            for field in fields["fields"].as_array().unwrap() {
+                let value = &group[field["key"].as_str().unwrap()];
+                let invalid = match field["type"].as_str().unwrap() {
+                    "number" => value.as_i64().is_none_or(|n| {
+                        field["min"].as_i64().is_some_and(|m| n < m)
+                            || field["max"].as_i64().is_some_and(|m| n > m)
+                    }),
+                    "string" => value.as_str().is_none_or(|s| s.len() > 1000),
+                    "array" => value.as_array().is_none_or(|a| {
+                        a.len() > 256
+                            || a.iter()
+                                .any(|v| v.as_i64().is_none_or(|n| !(0..=32767).contains(&n)))
+                    }),
+                    "boolean" => !value.is_boolean(),
+                    _ => true,
+                };
+                let invalid_option = field["options"]
+                    .as_array()
+                    .is_some_and(|options| !options.iter().any(|option| option[0] == *value));
+                if invalid || invalid_option {
+                    return Err(bad(&format!(
+                        "Invalid setting: {}",
+                        field["key"].as_str().unwrap()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_account(account: &AccountConfig, stored: &Stored) -> Result<()> {
+    if let Some(settings) = &account.overrides {
+        validate_settings(settings)?;
+    }
+    if !valid_id(&account.id) {
+        return Err(bad("ID acc cần 1–64 ký tự chữ, số, dấu chấm/gạch"));
+    }
+    if account.username.trim().is_empty()
+        || account.username.len() > 200
+        || account.password.is_empty()
+        || account.password.len() > 256
+    {
+        return Err(bad("Tài khoản/mật khẩu game không hợp lệ"));
+    }
+    if !stored.accounts.servers.contains_key(&account.server)
+        || !stored.presets.presets.contains_key(&account.preset)
+    {
+        return Err(bad("Server hoặc preset không tồn tại"));
+    }
+    Ok(())
+}
+fn ids_exist(stored: &Stored, ids: &[String]) -> Result<()> {
+    if ids.is_empty() || ids.len() > 1000 {
+        return Err(bad("Hãy chọn từ 1 đến 1000 tài khoản"));
+    }
+    if ids
+        .iter()
+        .any(|id| !stored.accounts.accounts.iter().any(|a| &a.id == id))
+    {
+        return Err(missing());
+    }
+    Ok(())
+}
+async fn add_account(
+    State(state): State<AppState>,
+    Json(account): Json<AccountConfig>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    validate_account(&account, &world.stored)?;
+    if world
+        .stored
+        .accounts
+        .accounts
+        .iter()
+        .any(|a| a.id == account.id)
+    {
+        return Err(bad("ID tài khoản đã tồn tại"));
+    }
+    let mut next = world.stored.clone();
+    next.accounts.accounts.push(account.clone());
+    save(&state, &next)?;
+    let store = next.core();
+    world.manager.add_account(account, &store);
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+async fn edit_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut account): Json<AccountConfig>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    let old = world
+        .stored
+        .accounts
+        .accounts
+        .iter()
+        .find(|a| a.id == id)
+        .ok_or_else(missing)?
+        .clone();
+    if account.id != id {
+        return Err(bad("Không đổi ID của acc hiện có"));
+    }
+    if account.password.is_empty() {
+        account.password = old.password;
+    }
+    account.overrides = old.overrides;
+    validate_account(&account, &world.stored)?;
+    let mut next = world.stored.clone();
+    *next
+        .accounts
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == id)
+        .unwrap() = account.clone();
+    save(&state, &next)?;
+    let store = next.core();
+    world.manager.send(
+        &id,
+        AccountCommand::UpdateAccountInfo {
+            new_endpoint: store.resolve_server(&account.server).unwrap(),
+            new_config: account.clone(),
+        },
+    );
+    world.manager.send(
+        &id,
+        AccountCommand::UpdateSettings {
+            settings: store.effective_settings(&account),
+            preset_name: Some(account.preset),
+        },
+    );
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+struct Ids {
+    ids: Vec<String>,
+}
+async fn delete_accounts(
+    State(state): State<AppState>,
+    Json(input): Json<Ids>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    ids_exist(&world.stored, &input.ids)?;
+    let mut next = world.stored.clone();
+    next.accounts
+        .accounts
+        .retain(|a| !input.ids.contains(&a.id));
+    save(&state, &next)?;
+    for id in &input.ids {
+        world.manager.remove_account(id);
+    }
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+struct SettingsInput {
+    ids: Vec<String>,
+    settings: ToolSettings,
+}
+async fn settings(
+    State(state): State<AppState>,
+    Json(input): Json<SettingsInput>,
+) -> Result<Json<Value>> {
+    validate_settings(&input.settings)?;
+    let mut world = state.world.lock().await;
+    ids_exist(&world.stored, &input.ids)?;
+    let mut next = world.stored.clone();
+    for account in &mut next.accounts.accounts {
+        if input.ids.contains(&account.id) {
+            account.overrides = Some(input.settings.clone());
+        }
+    }
+    save(&state, &next)?;
+    world.manager.broadcast(
+        &input.ids,
+        AccountCommand::UpdateSettings {
+            settings: input.settings,
+            preset_name: None,
+        },
+    );
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+async fn preset(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(preset): Json<PresetConfig>,
+) -> Result<Json<Value>> {
+    validate_settings(&preset.settings)?;
+    if !valid_id(&name) || preset.label.trim().is_empty() || preset.label.len() > 200 {
+        return Err(bad("Tên preset không hợp lệ"));
+    }
+    let mut world = state.world.lock().await;
+    let mut next = world.stored.clone();
+    next.presets.presets.insert(name.clone(), preset);
+    save(&state, &next)?;
+    let store = next.core();
+    for account in &next.accounts.accounts {
+        if account.preset == name && account.overrides.is_none() {
+            world.manager.send(
+                &account.id,
+                AccountCommand::UpdateSettings {
+                    settings: store.effective_settings(account),
+                    preset_name: Some(name.clone()),
+                },
+            );
+        }
+    }
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+async fn delete_preset(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    if world
+        .stored
+        .accounts
+        .accounts
+        .iter()
+        .any(|a| a.preset == name)
+    {
+        return Err(bad("Preset đang được tài khoản sử dụng"));
+    }
+    if world.stored.presets.presets.len() <= 1 {
+        return Err(bad("Cần giữ ít nhất một preset"));
+    }
+    let mut next = world.stored.clone();
+    if next.presets.presets.remove(&name).is_none() {
+        return Err(missing());
+    }
+    save(&state, &next)?;
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+struct ApplyPreset {
+    ids: Vec<String>,
+    name: String,
+}
+async fn apply_preset(
+    State(state): State<AppState>,
+    Json(input): Json<ApplyPreset>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    ids_exist(&world.stored, &input.ids)?;
+    let preset = world
+        .stored
+        .presets
+        .presets
+        .get(&input.name)
+        .ok_or_else(missing)?
+        .clone();
+    let mut next = world.stored.clone();
+    for account in &mut next.accounts.accounts {
+        if input.ids.contains(&account.id) {
+            account.preset = input.name.clone();
+            account.overrides = None;
+        }
+    }
+    save(&state, &next)?;
+    world.manager.broadcast(
+        &input.ids,
+        AccountCommand::UpdateSettings {
+            settings: preset.settings,
+            preset_name: Some(input.name),
+        },
+    );
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+async fn server(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(endpoint): Json<ServerEndpoint>,
+) -> Result<Json<Value>> {
+    if !valid_id(&name)
+        || endpoint.port == 0
+        || endpoint.host.is_empty()
+        || endpoint.host.len() > 253
+        || !endpoint
+            .host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+    {
+        return Err(bad("Tên server, địa chỉ hoặc cổng không hợp lệ"));
+    }
+    let mut world = state.world.lock().await;
+    let mut next = world.stored.clone();
+    next.accounts.servers.insert(name.clone(), endpoint.clone());
+    save(&state, &next)?;
+    for account in &next.accounts.accounts {
+        if account.server == name {
+            world.manager.send(
+                &account.id,
+                AccountCommand::UpdateAccountInfo {
+                    new_config: account.clone(),
+                    new_endpoint: endpoint.clone(),
+                },
+            );
+        }
+    }
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+async fn delete_server(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    if world
+        .stored
+        .accounts
+        .accounts
+        .iter()
+        .any(|a| a.server == name)
+    {
+        return Err(bad("Server đang được tài khoản sử dụng"));
+    }
+    let mut next = world.stored.clone();
+    if next.accounts.servers.remove(&name).is_none() {
+        return Err(missing());
+    }
+    save(&state, &next)?;
+    world.stored = next;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+struct CommandInput {
+    ids: Vec<String>,
+    #[serde(flatten)]
+    action: Action,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Action {
+    Connect,
+    Disconnect,
+    Start {
+        kind: AutoKind,
+    },
+    Stop,
+    Revive,
+    ReturnHome,
+    ChangeZone {
+        zone: i8,
+    },
+    Chat {
+        text: String,
+    },
+    UseItem {
+        item: i16,
+    },
+    UseSlot {
+        slot: usize,
+    },
+    OpenNpc {
+        npc: i16,
+    },
+    ConfirmMenu {
+        npc: i16,
+        option: usize,
+        revision: u64,
+    },
+    Input {
+        values: Vec<String>,
+        revision: u64,
+    },
+}
+async fn command(
+    State(state): State<AppState>,
+    Json(input): Json<CommandInput>,
+) -> Result<Json<Value>> {
+    let cmd = match input.action {
+        Action::Connect => AccountCommand::Connect,
+        Action::Disconnect => AccountCommand::Disconnect,
+        Action::Start { kind } => {
+            if !matches!(
+                kind,
+                AutoKind::AutoDungNhanh
+                    | AutoKind::AutoMuaNhieu
+                    | AutoKind::AutoGop
+                    | AutoKind::NpcMenuHelper
+            ) {
+                return Err(bad("Auto này chưa được triển khai"));
+            }
+            AccountCommand::StartAuto(kind)
+        }
+        Action::Stop => AccountCommand::StopAuto("Dừng từ dashboard web".into()),
+        Action::Revive => AccountCommand::ReviveOnSpot,
+        Action::ReturnHome => AccountCommand::ReturnTown,
+        Action::ChangeZone { zone } if zone >= 0 => AccountCommand::ChangeZone(zone),
+        Action::Chat { text } if text.len() <= 1000 => AccountCommand::SendChat(text),
+        Action::UseItem { item } if item >= 0 => AccountCommand::UseItemById(item),
+        Action::UseSlot { slot } if slot <= 255 => AccountCommand::UseBagSlot(slot),
+        Action::OpenNpc { npc } if npc >= 0 => AccountCommand::OpenNpcMenu(npc),
+        Action::ConfirmMenu {
+            npc,
+            option,
+            revision,
+        } if option <= 255 => AccountCommand::ConfirmNpcMenu {
+            npc_id: npc,
+            option,
+            revision,
+        },
+        Action::Input { values, revision }
+            if values.len() <= 10 && values.iter().all(|v| v.len() <= 256) =>
+        {
+            AccountCommand::SubmitClientInput { values, revision }
+        }
+        _ => return Err(bad("Thông số lệnh không hợp lệ")),
+    };
+    let world = state.world.lock().await;
+    ids_exist(&world.stored, &input.ids)?;
+    if input.ids.len() != 1
+        && matches!(
+            cmd,
+            AccountCommand::OpenNpcMenu(_)
+                | AccountCommand::ConfirmNpcMenu { .. }
+                | AccountCommand::SubmitClientInput { .. }
+                | AccountCommand::UseBagSlot(_)
+        )
+    {
+        return Err(bad("Thao tác này cần chọn đúng một tài khoản"));
+    }
+    world.manager.broadcast(&input.ids, cmd);
+    Ok(Json(json!({"ok":true})))
+}
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

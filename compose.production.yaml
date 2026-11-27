@@ -1,0 +1,24 @@
+# Set NRO_DOMAIN and NRO_PUBLIC_URL before running this override.
+services:
+  app:
+    environment:
+      NRO_PUBLIC_URL: ${NRO_PUBLIC_URL:?Set NRO_PUBLIC_URL to https://your-domain}
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      NRO_DOMAIN: ${NRO_DOMAIN:?Set NRO_DOMAIN to your-domain}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+volumes:
+  caddy_data:
+  caddy_config:

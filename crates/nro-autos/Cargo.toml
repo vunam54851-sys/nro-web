@@ -1,0 +1,8 @@
+[package]
+name = "nro-autos"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nro-protocol = { path = "../nro-protocol" }
+serde.workspace = true

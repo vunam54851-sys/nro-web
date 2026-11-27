@@ -1,0 +1,312 @@
+//! Trạng thái thời gian thực của từng tài khoản (`AccountSnapshot`) & bộ đếm hành trang `1581`/`459`.
+
+use std::collections::VecDeque;
+
+use chrono::{DateTime, Local};
+use nro_autos::{AutoRunStatus, ToolSettings};
+use nro_protocol::{
+    BagItem, ClientInputPacket, NpcEntry, NpcMenuPacket, ShopPacket, ITEM_ID_PHIEU_GIAM_GIA,
+    ITEM_ID_RUONG_HONG_NGOC,
+};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_LOGS_PER_ACCOUNT: usize = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectionStatus {
+    #[default]
+    Offline,
+    Connecting,
+    LoggingIn,
+    Online,
+    Reconnecting {
+        attempt: u32,
+        max: u32,
+    },
+    ReconnectWaiting {
+        remaining_secs: u64,
+    },
+    Error(String),
+}
+
+impl ConnectionStatus {
+    pub fn is_online(&self) -> bool {
+        matches!(self, ConnectionStatus::Online)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            ConnectionStatus::Offline => "Chưa kết nối".to_string(),
+            ConnectionStatus::Connecting => "Đang kết nối...".to_string(),
+            ConnectionStatus::LoggingIn => "Đang đăng nhập...".to_string(),
+            ConnectionStatus::Online => "Online".to_string(),
+            ConnectionStatus::Reconnecting { attempt, max } => {
+                format!("Reconnect ({attempt}/{max})")
+            }
+            ConnectionStatus::ReconnectWaiting { remaining_secs } => {
+                format!(
+                    "Đợi reconnect {:02}:{:02}",
+                    remaining_secs / 60,
+                    remaining_secs % 60
+                )
+            }
+            ConnectionStatus::Error(msg) => format!("Lỗi: {msg}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogLevel {
+    Info,
+    Server,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub time: String,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+impl LogEntry {
+    pub fn now(level: LogLevel, message: impl Into<String>) -> Self {
+        let now: DateTime<Local> = Local::now();
+        Self {
+            time: now.format("%H:%M:%S").to_string(),
+            level,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BagState {
+    pub slots: Vec<Option<BagItem>>,
+    pub box_slots: Vec<Option<BagItem>>,
+}
+
+impl BagState {
+    pub fn set_full_bag(&mut self, slots: Vec<Option<BagItem>>) {
+        self.slots = slots;
+    }
+
+    pub fn set_full_box(&mut self, slots: Vec<Option<BagItem>>) {
+        self.box_slots = slots;
+    }
+
+    pub fn update_quantity(&mut self, slot: usize, quantity: i32) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            if quantity <= 0 {
+                *entry = None;
+            } else if let Some(item) = entry.as_mut() {
+                item.quantity = quantity;
+            }
+        }
+    }
+
+    pub fn clear_slot(&mut self, slot: usize) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            *entry = None;
+        }
+    }
+
+    /// Đếm tổng số lượng của 1 `template_id` trên toàn bộ hành trang (`arrItemBag`).
+    pub fn count_item(&self, template_id: i16) -> i64 {
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .filter(|it| it.template_id == template_id && it.quantity > 0)
+            .map(|it| it.quantity as i64)
+            .sum()
+    }
+
+    /// Số lượng Rương Hồng Ngọc (`ID: 1581`) đang có trong hành trang.
+    pub fn ruong_hong_ngoc_count(&self) -> i64 {
+        self.count_item(ITEM_ID_RUONG_HONG_NGOC)
+    }
+
+    /// Số lượng Phiếu Giảm Giá (`ID: 459`) đang có trong hành trang.
+    pub fn phieu_giam_gia_count(&self) -> i64 {
+        self.count_item(ITEM_ID_PHIEU_GIAM_GIA)
+    }
+
+    pub fn used_slots(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn find_first_slot(&self, template_id: i16) -> Option<usize> {
+        self.slots.iter().enumerate().find_map(|(i, s)| {
+            s.as_ref()
+                .filter(|it| it.template_id == template_id && it.quantity > 0)
+                .map(|_| i)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    pub account_id: String,
+    pub server: String,
+    pub username: String,
+    pub preset_name: String,
+
+    pub connection: ConnectionStatus,
+    pub char_id: i32,
+    pub char_name: String,
+    pub hp: i32,
+    pub hp_full: i32,
+    pub mp: i32,
+    pub mp_full: i32,
+    pub is_dead: bool,
+
+    pub map_id: u8,
+    pub map_name: String,
+    pub zone_id: i8,
+    pub x: i16,
+    pub y: i16,
+    pub npcs: Vec<NpcEntry>,
+    pub npc_menu: Option<NpcMenuPacket>,
+    pub client_input: Option<ClientInputPacket>,
+    pub shop: Option<ShopPacket>,
+    pub interaction_revision: u64,
+    pub bulk_buy_enabled: bool,
+    pub focused_npc: Option<i16>,
+
+    pub xu: i64,
+    pub luong: i32,
+    pub luong_khoa: i32,
+
+    pub bag: BagState,
+    pub auto_status: AutoRunStatus,
+    pub last_server_info: String,
+    pub logs: VecDeque<LogEntry>,
+    pub settings: ToolSettings,
+    #[serde(skip)]
+    pub(crate) death_recovery: crate::death_recovery::DeathRecovery,
+}
+
+impl AccountSnapshot {
+    pub fn new(
+        account_id: String,
+        server: String,
+        username: String,
+        preset_name: String,
+        settings: ToolSettings,
+    ) -> Self {
+        Self {
+            account_id,
+            server,
+            username,
+            preset_name,
+            connection: ConnectionStatus::Offline,
+            char_id: 0,
+            char_name: String::new(),
+            hp: 0,
+            hp_full: 0,
+            mp: 0,
+            mp_full: 0,
+            is_dead: false,
+            map_id: 0,
+            map_name: String::new(),
+            zone_id: -1,
+            x: 0,
+            y: 0,
+            npcs: Vec::new(),
+            npc_menu: None,
+            client_input: None,
+            shop: None,
+            interaction_revision: 0,
+            bulk_buy_enabled: false,
+            focused_npc: None,
+            xu: 0,
+            luong: 0,
+            luong_khoa: 0,
+            bag: BagState::default(),
+            auto_status: AutoRunStatus::Idle,
+            last_server_info: String::new(),
+            logs: VecDeque::with_capacity(MAX_LOGS_PER_ACCOUNT),
+            settings,
+            death_recovery: Default::default(),
+        }
+    }
+
+    pub fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        if self.logs.len() >= MAX_LOGS_PER_ACCOUNT {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogEntry::now(level, message));
+    }
+
+    pub fn display_name(&self) -> &str {
+        if !self.char_name.is_empty() {
+            &self.char_name
+        } else {
+            &self.account_id
+        }
+    }
+
+    pub fn map_zone_label(&self) -> String {
+        if !self.connection.is_online() {
+            return "--".to_string();
+        }
+        if self.map_name.is_empty() {
+            format!("M{} K{}", self.map_id, self.zone_id)
+        } else {
+            format!("{} (M{} K{})", self.map_name, self.map_id, self.zone_id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(slot: usize, id: i16, qty: i32) -> Option<BagItem> {
+        Some(BagItem {
+            index_ui: slot,
+            template_id: id,
+            quantity: qty,
+            info: String::new(),
+            content: String::new(),
+            options: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn bag_counts_1581_and_459_across_multiple_slots_and_updates() {
+        let mut bag = BagState::default();
+        bag.set_full_bag(vec![
+            item(0, 1581, 99),
+            item(1, 459, 12),
+            None,
+            item(3, 1581, 45),
+            item(4, 194, 1),
+            item(5, 459, 8),
+        ]);
+
+        assert_eq!(bag.ruong_hong_ngoc_count(), 144);
+        assert_eq!(bag.phieu_giam_gia_count(), 20);
+        assert_eq!(bag.used_slots(), 5);
+        assert_eq!(bag.total_slots(), 6);
+
+        // Giảm số lượng ô 0 xuống 50
+        bag.update_quantity(0, 50);
+        assert_eq!(bag.ruong_hong_ngoc_count(), 95);
+
+        // Dùng hết ô 1 (quantity = 0 -> xóa ô)
+        bag.update_quantity(1, 0);
+        assert_eq!(bag.phieu_giam_gia_count(), 8);
+        assert_eq!(bag.used_slots(), 4);
+
+        // Rơi ô 3 (-18)
+        bag.clear_slot(3);
+        assert_eq!(bag.ruong_hong_ngoc_count(), 50);
+        assert_eq!(bag.used_slots(), 3);
+    }
+}

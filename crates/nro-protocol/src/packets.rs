@@ -1,0 +1,729 @@
+//! Bộ dựng gói tin gửi lên server (`Service.cs`) và bộ giải mã gói tin nhận (`Controller.cs`).
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Message, MsgWriter, ProtocolError, DEFAULT_IS_READ_INT};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemOption {
+    pub id: i16,
+    pub param: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BagItem {
+    pub index_ui: usize,
+    pub template_id: i16,
+    pub quantity: i32,
+    pub info: String,
+    pub content: String,
+    pub options: Vec<ItemOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyExchange {
+    pub raw_key: Vec<u8>,
+    pub ip2: Option<String>,
+    pub port2: Option<i32>,
+    pub is_connect2: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharLoginInfo {
+    pub char_id: i32,
+    pub gender: i8,
+    pub name: String,
+    pub power: i64,
+    pub xu: i64,
+    pub luong_khoa: i32,
+    pub luong: i32,
+    pub bag: Vec<Option<BagItem>>,
+    pub box_items: Vec<Option<BagItem>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BagUpdate {
+    Full(Vec<Option<BagItem>>),
+    UpdateQuantity { slot: usize, quantity: i32 },
+    Ignored(i8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharStats {
+    pub hp_goc: i32,
+    pub mp_goc: i32,
+    pub dam_goc: i32,
+    pub hp_full: i32,
+    pub mp_full: i32,
+    pub hp: i32,
+    pub mp: i32,
+    pub speed: i8,
+    pub dam_full: i32,
+    pub def_full: i32,
+    pub critical_full: i8,
+    pub tiem_nang: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharDiedInfo {
+    pub pk: i8,
+    pub x: i16,
+    pub y: i16,
+    pub power: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpcEntry {
+    pub index: usize,
+    pub status: i8,
+    pub x: i16,
+    pub y: i16,
+    pub template_id: i8,
+    pub avatar: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapInfo {
+    pub map_id: u8,
+    pub planet_id: i8,
+    pub tile_id: i8,
+    pub bg_id: i8,
+    pub type_map: i8,
+    pub map_name: String,
+    pub zone_id: i8,
+    pub x: Option<i16>,
+    pub y: Option<i16>,
+    pub npcs: Vec<NpcEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpcMenuPacket {
+    pub npc_id: i16,
+    pub say: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInputPacket {
+    pub title: String,
+    pub field_names: Vec<String>,
+}
+
+// =========================================================================
+// BUILDERS: Client -> Server (khớp `Service.cs`)
+// =========================================================================
+
+pub fn build_get_key() -> Message {
+    Message::empty(-27)
+}
+
+pub fn build_set_client_type(version: &str) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(2) // messageNotLogin(2)
+        .write_i8(4) // Main.typeClient = PC (4)
+        .write_i8(2) // zoomLevel
+        .write_bool(false) // isGprs
+        .write_i32(1024) // GameCanvas.w
+        .write_i32(600) // GameCanvas.h
+        .write_bool(true) // isQwerty
+        .write_bool(false) // isTouch
+        // Khớp chính xác `GameCanvas.getPlatformName() + "|" + GameMidlet.VERSION`
+        .write_utf(&format!("Pc platform xxx|{version}"));
+    Message::from_writer(-29, w)
+}
+
+pub fn build_update_caption(gender: i8) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(gender);
+    Message::from_writer(-41, w)
+}
+
+pub fn build_login(username: &str, password: &str, version: &str, login_type: i8) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(0) // messageNotLogin(0)
+        .write_utf(username)
+        .write_utf(password)
+        .write_utf(version)
+        .write_i8(login_type);
+    Message::from_writer(-29, w)
+}
+
+pub fn build_client_ok() -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(13); // messageNotMap(13)
+    Message::from_writer(-28, w)
+}
+
+pub fn build_finish_load_map() -> Message {
+    Message::empty(-39)
+}
+
+pub fn build_finish_update() -> Message {
+    Message::empty(-38)
+}
+
+pub fn build_request_map_template(map_id: u8) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(10) // messageNotMap(10)
+        .write_u8(map_id);
+    Message::from_writer(-28, w)
+}
+
+pub fn build_chat(text: &str) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_utf(text);
+    Message::from_writer(44, w)
+}
+
+pub fn build_use_item(use_type: i8, where_loc: i8, index_ui: i8, template_id: i16) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(use_type).write_i8(where_loc).write_i8(index_ui);
+    if index_ui == -1 {
+        w.write_i16(template_id);
+    }
+    Message::from_writer(-43, w)
+}
+
+pub fn build_wake_up_from_dead() -> Message {
+    Message::empty(-16)
+}
+
+pub fn build_return_town_from_dead() -> Message {
+    Message::empty(-15)
+}
+
+pub fn build_request_change_zone(zone_id: i8, index_ui: i8) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(zone_id).write_i8(index_ui);
+    Message::from_writer(21, w)
+}
+
+pub fn build_open_menu(npc_id: i16) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i16(npc_id);
+    Message::from_writer(33, w)
+}
+
+pub fn build_confirm_menu(npc_id: i16, select: i8) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i16(npc_id).write_i8(select);
+    Message::from_writer(32, w)
+}
+
+pub fn build_buy_item(buy_type: i8, id: i16, quantity: i16) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(buy_type).write_i16(id);
+    if quantity > 1 {
+        w.write_i16(quantity);
+    }
+    Message::from_writer(6, w)
+}
+
+pub fn build_pick_item(item_map_id: i16) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i16(item_map_id);
+    Message::from_writer(-20, w)
+}
+
+pub fn build_giaodich(action: i8, player_id: i32, index: i8, num: i32) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(action);
+    if action == 0 || action == 1 {
+        w.write_i32(player_id);
+    } else if action == 2 {
+        w.write_i8(index).write_i32(num);
+    } else if action == 4 {
+        w.write_i8(index);
+    }
+    Message::from_writer(-86, w)
+}
+
+pub fn build_client_input(values: &[&str]) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_u8(values.len() as u8);
+    for v in values {
+        w.write_utf(v);
+    }
+    Message::from_writer(-125, w)
+}
+
+pub fn build_char_move(x: i16, y: i16, is_flying: bool) -> Message {
+    let mut w = MsgWriter::new();
+    w.write_i8(if is_flying { 1 } else { 0 })
+        .write_i16(x)
+        .write_i16(y);
+    Message::from_writer(-7, w)
+}
+
+// =========================================================================
+// PARSERS: Server -> Client (khớp `Controller.cs`)
+// =========================================================================
+
+pub fn parse_key_packet(msg: &Message) -> Result<KeyExchange, ProtocolError> {
+    let mut r = msg.reader();
+    let len = r.read_i8()?;
+    if len <= 0 {
+        return Err(ProtocolError::InvalidPacket(format!(
+            "độ dài khóa -27 không hợp lệ: {len}"
+        )));
+    }
+    let raw_key = r.read_bytes(len as usize)?;
+    let ip2 = r.read_utf().ok();
+    let port2 = r.read_i32().ok();
+    let is_connect2 = r.read_u8().map(|b| b != 0).unwrap_or(false);
+    Ok(KeyExchange {
+        raw_key,
+        ip2,
+        port2,
+        is_connect2,
+    })
+}
+
+fn read_item_slot_array(
+    r: &mut crate::MsgReader<'_>,
+    count: usize,
+    unsigned_opt_count: bool,
+) -> Result<Vec<Option<BagItem>>, ProtocolError> {
+    let mut items = Vec::with_capacity(count);
+    for slot in 0..count {
+        let template_id = r.read_i16()?;
+        if template_id == -1 {
+            items.push(None);
+            continue;
+        }
+        let quantity = r.read_i32()?;
+        let info = r.read_utf()?;
+        let content = r.read_utf()?;
+        let opt_count = if unsigned_opt_count {
+            r.read_u8()? as usize
+        } else {
+            let v = r.read_i8()?;
+            if v > 0 {
+                v as usize
+            } else {
+                0
+            }
+        };
+        let mut options = Vec::with_capacity(opt_count);
+        for _ in 0..opt_count {
+            let opt_id = r.read_i16()?;
+            let param = r.read_i32()?;
+            if opt_id != -1 {
+                options.push(ItemOption { id: opt_id, param });
+            }
+        }
+        items.push(Some(BagItem {
+            index_ui: slot,
+            template_id,
+            quantity,
+            info,
+            content,
+            options,
+        }));
+    }
+    Ok(items)
+}
+
+/// Giải mã gói `-30` (sub = `0`): thông tin nhân vật & hành trang/rương ban đầu khi đăng nhập (`Controller.cs:5520-5655`).
+pub fn parse_sub_command_char_info(msg: &Message) -> Result<Option<CharLoginInfo>, ProtocolError> {
+    let mut r = msg.reader();
+    let sub = r.read_i8()?;
+    if sub != 0 {
+        return Ok(None);
+    }
+
+    let char_id = r.read_i32()?;
+    let _task_id = r.read_i8()?;
+    let gender = r.read_i8()?;
+    let _head = r.read_i16()?;
+    let name = r.read_utf()?;
+    let _pk = r.read_i8()?;
+    let _type_pk = r.read_i8()?;
+    let power = r.read_i64()?;
+    let _eff5_hp = r.read_i16()?;
+    let _eff5_mp = r.read_i16()?;
+    let _nclass = r.read_i8()?;
+
+    let skill_count = r.read_u8()? as usize;
+    for _ in 0..skill_count {
+        let _skill_id = r.read_i16()?;
+    }
+
+    let xu = r.read_i64()?;
+    let luong_khoa = r.read_i32()?;
+    let luong = r.read_i32()?;
+
+    let body_len = r.read_u8()? as usize;
+    let _body = read_item_slot_array(&mut r, body_len, true)?;
+
+    let bag_len = r.read_u8()? as usize;
+    let bag = read_item_slot_array(&mut r, bag_len, false)?;
+
+    let box_items = if r.remaining() > 0 {
+        let box_len = r.read_u8()? as usize;
+        read_item_slot_array(&mut r, box_len, false).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok(Some(CharLoginInfo {
+        char_id,
+        gender,
+        name,
+        power,
+        xu,
+        luong_khoa,
+        luong,
+        bag,
+        box_items,
+    }))
+}
+
+/// Cập nhật HP bản thân `-30/5` (`Controller.cs:5742`, `Message.readLong`).
+pub fn parse_sub_command_hp(msg: &Message) -> Result<Option<i32>, ProtocolError> {
+    let mut r = msg.reader();
+    if r.read_i8()? != 5 {
+        return Ok(None);
+    }
+    // Message.readLong uses the server's isReadInt mode (same as map/char HP).
+    let hp = if crate::DEFAULT_IS_READ_INT {
+        r.read_i32()?
+    } else {
+        r.read_i64()?.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    };
+    Ok(Some(hp))
+}
+
+#[cfg(test)]
+mod hp_update_tests {
+    use super::*;
+
+    #[test]
+    fn hp_update_reads_server_int_mode_zero_positive_and_rejects_truncation() {
+        for hp in [0, 100, i32::MAX] {
+            let mut w = MsgWriter::new();
+            w.write_i8(5).write_i32(hp);
+            let msg = Message::from_writer(-30, w);
+            assert_eq!(parse_sub_command_hp(&msg).unwrap(), Some(hp));
+            for length in 0..msg.data.len() {
+                assert!(
+                    parse_sub_command_hp(&Message::new(-30, msg.data[..length].to_vec())).is_err()
+                );
+            }
+        }
+        assert_eq!(
+            parse_sub_command_hp(&Message::new(-30, vec![6])).unwrap(),
+            None
+        );
+    }
+}
+
+/// Giải mã gói `-36`: cập nhật hành trang (`Controller.cs:2462-2528`).
+pub fn parse_bag_update(msg: &Message) -> Result<BagUpdate, ProtocolError> {
+    let mut r = msg.reader();
+    let action = r.read_i8()?;
+    match action {
+        0 => {
+            let count = r.read_u8()? as usize;
+            let items = read_item_slot_array(&mut r, count, true)?;
+            Ok(BagUpdate::Full(items))
+        }
+        2 => {
+            let slot = r.read_u8()? as usize;
+            let quantity = r.read_i32()?;
+            Ok(BagUpdate::UpdateQuantity { slot, quantity })
+        }
+        other => Ok(BagUpdate::Ignored(other)),
+    }
+}
+
+/// Giải mã gói `-18`: rơi vật phẩm khỏi hành trang (`Controller.cs:2936-2944`).
+pub fn parse_item_dropped_slot(msg: &Message) -> Result<usize, ProtocolError> {
+    let mut r = msg.reader();
+    Ok(r.read_u8()? as usize)
+}
+
+/// Giải mã gói `-42`: chỉ số HP/KI/Sức đánh (`Controller.cs:2378-2398`).
+pub fn parse_char_stats(msg: &Message) -> Result<CharStats, ProtocolError> {
+    let mut r = msg.reader();
+    let hp_goc = r.read_i32()?;
+    let mp_goc = r.read_i32()?;
+    let dam_goc = r.read_i32()?;
+    let hp_full = r.read_i32()?;
+    let mp_full = r.read_i32()?;
+    let hp = r.read_i32()?;
+    let mp = r.read_i32()?;
+    let speed = r.read_i8()?;
+    let _hp_1000 = r.read_i8()?;
+    let _mp_1000 = r.read_i8()?;
+    let _dam_1000 = r.read_i8()?;
+    let dam_full = r.read_i32()?;
+    let def_full = r.read_i32()?;
+    let critical_full = r.read_i8()?;
+    let tiem_nang = r.read_i64()?;
+    Ok(CharStats {
+        hp_goc,
+        mp_goc,
+        dam_goc,
+        hp_full,
+        mp_full,
+        hp,
+        mp,
+        speed,
+        dam_full,
+        def_full,
+        critical_full,
+        tiem_nang,
+    })
+}
+
+/// Giải mã gói `-17`: nhân vật chết (`Controller.cs:3956-3969`).
+pub fn parse_char_died(msg: &Message) -> Result<CharDiedInfo, ProtocolError> {
+    let mut r = msg.reader();
+    let pk = r.read_i8()?;
+    let x = r.read_i16()?;
+    let y = r.read_i16()?;
+    let power = r.read_i64().ok();
+    Ok(CharDiedInfo { pk, x, y, power })
+}
+
+/// Giải mã gói `-24`: thông tin bản đồ, khu, tọa độ và danh sách NPC (`Controller.cs:2764-2791`, `4823-4953`).
+pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
+    let mut r = msg.reader();
+    let map_id = r.read_u8()?;
+    let planet_id = r.read_i8()?;
+    let tile_id = r.read_i8()?;
+    let bg_id = r.read_i8()?;
+    let type_map = r.read_i8()?;
+    let map_name = r.read_utf()?;
+    let zone_id = r.read_i8()?;
+
+    let mut x = None;
+    let mut y = None;
+    let mut npcs = Vec::new();
+
+    if let (Ok(cx), Ok(cy)) = (r.read_i16(), r.read_i16()) {
+        x = Some(cx);
+        y = Some(cy);
+
+        // Bỏ qua waypoints
+        if let Ok(wp_count) = r.read_u8() {
+            let mut ok = true;
+            for _ in 0..wp_count {
+                if r.read_i16().is_err()
+                    || r.read_i16().is_err()
+                    || r.read_i16().is_err()
+                    || r.read_i16().is_err()
+                    || r.read_bool().is_err()
+                    || r.read_bool().is_err()
+                    || r.read_utf().is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            // Bỏ qua mobs (khớp `Controller.cs:4860-4865` với `DEFAULT_IS_READ_INT`)
+            if ok {
+                if let Ok(mob_count) = r.read_u8() {
+                    for _ in 0..mob_count {
+                        let mob_ok = r.read_bool().is_ok()
+                            && r.read_bool().is_ok()
+                            && r.read_bool().is_ok()
+                            && r.read_bool().is_ok()
+                            && r.read_bool().is_ok()
+                            && r.read_i8().is_ok()
+                            && r.read_i8().is_ok()
+                            && r.read_long_compat(DEFAULT_IS_READ_INT).is_ok()
+                            && r.read_i8().is_ok()
+                            && r.read_long_compat(DEFAULT_IS_READ_INT).is_ok()
+                            && r.read_i16().is_ok()
+                            && r.read_i16().is_ok()
+                            && r.read_i8().is_ok()
+                            && r.read_i8().is_ok()
+                            && r.read_bool().is_ok();
+                        if !mob_ok {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            // Byte trống trước NPC (`Controller.cs:4927`)
+            if ok {
+                let _ = r.read_u8();
+                if let Ok(npc_count) = r.read_u8() {
+                    for idx in 0..(npc_count as usize) {
+                        if let (Ok(status), Ok(nx), Ok(ny), Ok(tid), Ok(avatar)) = (
+                            r.read_i8(),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_i8(),
+                            r.read_i16(),
+                        ) {
+                            npcs.push(NpcEntry {
+                                index: idx,
+                                status,
+                                x: nx,
+                                y: ny,
+                                template_id: tid,
+                                avatar,
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(MapInfo {
+        map_id,
+        planet_id,
+        tile_id,
+        bg_id,
+        type_map,
+        map_name,
+        zone_id,
+        x,
+        y,
+        npcs,
+    })
+}
+
+pub fn parse_utf_message(msg: &Message) -> Result<String, ProtocolError> {
+    msg.reader().read_utf()
+}
+
+pub fn parse_client_input(msg: &Message) -> Result<ClientInputPacket, ProtocolError> {
+    let mut r = msg.reader();
+    let title = r.read_utf()?;
+    let count = r.read_u8()? as usize;
+    let mut field_names = Vec::with_capacity(count);
+    for _ in 0..count {
+        field_names.push(r.read_utf()?);
+        let _input_type = r.read_i8()?;
+    }
+    Ok(ClientInputPacket { title, field_names })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC};
+
+    #[test]
+    fn parse_bag_update_full_and_quantity_for_1581_and_459() {
+        let mut w = MsgWriter::new();
+        w.write_i8(0); // cAction = 0 (Full bag)
+        w.write_u8(4); // 4 slots
+
+        // Slot 0: Rương Hồng Ngọc (1581) x 250
+        w.write_i16(ITEM_ID_RUONG_HONG_NGOC)
+            .write_i32(250)
+            .write_utf("")
+            .write_utf("")
+            .write_u8(0);
+        // Slot 1: Trống
+        w.write_i16(-1);
+        // Slot 2: Phiếu Giảm Giá (459) x 17
+        w.write_i16(ITEM_ID_PHIEU_GIAM_GIA)
+            .write_i32(17)
+            .write_utf("Giảm giá")
+            .write_utf("")
+            .write_u8(1)
+            .write_i16(30)
+            .write_i32(1);
+        // Slot 3: Rương Hồng Ngọc (1581) x 99 (ô gộp thứ 2)
+        w.write_i16(ITEM_ID_RUONG_HONG_NGOC)
+            .write_i32(99)
+            .write_utf("")
+            .write_utf("")
+            .write_u8(0);
+
+        let msg = Message::from_writer(-36, w);
+        match parse_bag_update(&msg).unwrap() {
+            BagUpdate::Full(slots) => {
+                assert_eq!(slots.len(), 4);
+                assert_eq!(slots[0].as_ref().unwrap().template_id, 1581);
+                assert_eq!(slots[0].as_ref().unwrap().quantity, 250);
+                assert!(slots[1].is_none());
+                assert_eq!(slots[2].as_ref().unwrap().template_id, 459);
+                assert_eq!(slots[2].as_ref().unwrap().quantity, 17);
+                assert_eq!(slots[3].as_ref().unwrap().template_id, 1581);
+                assert_eq!(slots[3].as_ref().unwrap().quantity, 99);
+            }
+            other => panic!("expected Full bag, got {other:?}"),
+        }
+
+        // cAction = 2: cập nhật số lượng ô 2 xuống 16
+        let mut w2 = MsgWriter::new();
+        w2.write_i8(2).write_u8(2).write_i32(16);
+        let msg2 = Message::from_writer(-36, w2);
+        assert_eq!(
+            parse_bag_update(&msg2).unwrap(),
+            BagUpdate::UpdateQuantity {
+                slot: 2,
+                quantity: 16
+            }
+        );
+    }
+
+    #[test]
+    fn parse_char_died_and_stats() {
+        let mut w = MsgWriter::new();
+        w.write_i8(0)
+            .write_i16(350)
+            .write_i16(240)
+            .write_i64(123456789);
+        let died = parse_char_died(&Message::from_writer(-17, w)).unwrap();
+        assert_eq!(died.x, 350);
+        assert_eq!(died.y, 240);
+        assert_eq!(died.power, Some(123456789));
+
+        let mut ws = MsgWriter::new();
+        ws.write_i32(1000)
+            .write_i32(500)
+            .write_i32(200)
+            .write_i32(50000)
+            .write_i32(30000)
+            .write_i32(42000)
+            .write_i32(28000)
+            .write_i8(7)
+            .write_i8(20)
+            .write_i8(20)
+            .write_i8(1)
+            .write_i32(9000)
+            .write_i32(400)
+            .write_i8(5)
+            .write_i64(555_000);
+        let stats = parse_char_stats(&Message::from_writer(-42, ws)).unwrap();
+        assert_eq!(stats.hp, 42000);
+        assert_eq!(stats.hp_full, 50000);
+        assert_eq!(stats.mp, 28000);
+        assert_eq!(stats.mp_full, 30000);
+    }
+
+    #[test]
+    fn login_handshake_builders_match_csharp_client() {
+        let client_type = build_set_client_type("2.4.8");
+        assert_eq!(client_type.cmd, -29);
+        let mut r = client_type.reader();
+        assert_eq!(r.read_i8().unwrap(), 2); // messageNotLogin(2)
+        assert_eq!(r.read_i8().unwrap(), 4); // PC_VERSION
+        assert_eq!(r.read_i8().unwrap(), 2); // zoomLevel
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_i32().unwrap(), 1024);
+        assert_eq!(r.read_i32().unwrap(), 600);
+        assert!(r.read_bool().unwrap());
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_utf().unwrap(), "Pc platform xxx|2.4.8");
+
+        assert_eq!(build_client_ok().cmd, -28);
+        assert_eq!(build_finish_update().cmd, -38);
+        assert_eq!(build_update_caption(1).cmd, -41);
+        assert_eq!(build_finish_load_map().cmd, -39);
+    }
+}

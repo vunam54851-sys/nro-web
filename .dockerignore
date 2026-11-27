@@ -1,0 +1,9 @@
+target
+data
+secrets
+logs
+artifacts
+.git
+*.env*
+*credentials*
+node_modules
