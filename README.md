@@ -66,14 +66,14 @@ Caddy tự cấp HTTPS và chuyển tiếp WebSocket. Không cần mở cổng b
 
 ## Deploy frontend và backend riêng
 
-**Backend:** build Dockerfile ở gốc NroWeb trên dịch vụ hỗ trợ container/tiến trình lâu dài, kết nối TCP đi, và ổ lưu trữ bền vững. Mount dữ liệu và khóa; chạy lệnh setup một lần bằng console của dịch vụ trước khi khởi động. Chỉ chạy **một instance/replica**, không cho sleep hoặc scale-to-zero. Ví dụ biến công khai:
+**Backend:** build Dockerfile ở gốc NroWeb trên dịch vụ hỗ trợ container/tiến trình lâu dài, kết nối TCP đi, và ổ lưu trữ bền vững. Mount dữ liệu và khóa; lần đầu có thể tạo admin bằng biến môi trường theo phần Railway bên dưới hoặc dùng lệnh `setup`. Chỉ chạy **một instance/replica**, không cho sleep hoặc scale-to-zero. Ví dụ biến công khai:
 
 ```text
 NRO_BIND=0.0.0.0:8080
 NRO_PUBLIC_URL=https://api.example.com
 NRO_ALLOWED_ORIGINS=https://dashboard.example.com
 NRO_DATA_DIR=/app/data
-NRO_KEY_FILE=/app/secrets/vault.key
+NRO_KEY_FILE=/app/data/vault.key
 ```
 
 Dịch vụ có biến `PORT` có thể bỏ `NRO_BIND` để backend lắng nghe `0.0.0.0:$PORT`. Proxy HTTPS phía dịch vụ cần hỗ trợ WebSocket và không ghi query string `/api/ws` vào access log. Nếu có nhiều FE tin cậy, liệt kê origin cách nhau dấu phẩy; không dùng ký tự `*`.
@@ -95,11 +95,41 @@ docker run --rm -p 127.0.0.1:8081:80 -e NRO_API_BASE=https://api.example.com nro
 
 Đặt reverse proxy HTTPS phía trước FE và thêm origin đó vào `NRO_ALLOWED_ORIGINS` của backend.
 
+## Railway: lần chạy đầu không cần console tương tác
+
+Root Directory **NroWeb**, branch **feat/nro-web-dashboard**, build từ Dockerfile. Dùng một volume gắn **/app/data**, một replica, tắt Serverless. Đặt các biến trên Railway Variables trước khi deploy:
+
+```text
+NRO_PUBLIC_URL=https://nromod-production.up.railway.app
+NRO_DATA_DIR=/app/data
+NRO_KEY_FILE=/app/data/vault.key
+NRO_ADMIN_USERNAME=admin
+RAILWAY_RUN_UID=0
+```
+
+Thêm **NRO_ADMIN_PASSWORD** bằng mật khẩu riêng 12–256 ký tự trong Variables; không đưa giá trị vào Git, Dockerfile hoặc dòng lệnh. Username mặc định là `admin` nếu không đặt. `PORT` do Railway cấp; Docker mặc định 8080 khi chạy ở nơi khác. Không đặt `NRO_BIND` trên Railway để backend tự lắng nghe `0.0.0.0:$PORT`.
+
+Railway mount volume với chủ sở hữu root, trong khi image mặc định dùng user `nro`; `RAILWAY_RUN_UID=0` là cấu hình quyền truy cập volume theo [tài liệu Railway](https://docs.railway.com/volumes#permissions). Docker Compose vẫn dùng user `nro` như trước. Đặt Healthcheck Path **/healthz**; [Railway dùng PORT để healthcheck](https://docs.railway.com/deployments/healthchecks#configure-the-healthcheck-port).
+
+Ở volume trống, backend tự tạo thư mục cha và khóa riêng bằng quyền 0600 trên Linux, hash mật khẩu admin bằng Argon2, ghi vault rồi khởi động HTTP trong cùng tiến trình. Không cần SSH, one-off job, pre-deploy setup hay thao tác tạo admin qua web. Log thành công dạng:
+
+```text
+bootstrap: key created
+bootstrap: admin created
+listening: 0.0.0.0:<PORT>
+```
+
+Restart/redeploy đọc khóa và vault hiện có, không ghi đè, không thay đổi admin hoặc acc/preset. Các biến `NRO_ADMIN_*` được bỏ qua hoàn toàn, kể cả thiếu hoặc có giá trị không hợp lệ; có thể xóa `NRO_ADMIN_PASSWORD` khỏi Variables sau khi đã khởi tạo thành công. Lúc này log là `bootstrap: key loaded` và `bootstrap: skipped (already initialized)`.
+
+Nếu chưa có vault mà thiếu/sai biến tạo admin, backend dừng với lỗi cấu hình rõ ràng và không tạo dở khóa/vault. Nếu vault đã có nhưng thiếu khóa gốc, sai khóa hoặc dữ liệu hỏng, backend dừng để bảo toàn dữ liệu; không sinh khóa khác để thay thế hoặc reset admin từ env. Khôi phục khóa/vault đúng từ backup. Lỗi quyền ghi cần kiểm tra biến quyền volume và mount path; không fallback âm thầm sang ổ tạm.
+
+**Nâng cấp Compose cũ:** Compose giữ `NRO_KEY_FILE=/app/secrets/vault.key` và hai named volume hiện có để tiếp tục đọc khóa cũ. Docker image chạy riêng/Railway mặc định dùng khóa cùng `/app/data`. Không đổi đường dẫn khóa của một vault đã có nếu chưa chuyển đúng khóa gốc.
+
 ## Dữ liệu và vận hành
 
-`data/dashboard.vault` chứa thông tin acc/cài đặt được mã hóa AES-256-GCM; `secrets/vault.key` là khóa riêng. Mật khẩu dashboard lưu dạng Argon2 hash. API không trả lại mật khẩu game. Cần giữ cả dữ liệu **và** khóa khi sao lưu/chuyển máy, và bảo vệ quyền truy cập hai nơi này. Mất khóa sẽ không giải mã được dữ liệu. Source/static/Windows zip không chứa dữ liệu runtime hoặc khóa.
+`data/dashboard.vault` chứa thông tin acc/cài đặt được mã hóa AES-256-GCM. Local/Compose giữ khóa ở `secrets/vault.key`; Docker image chạy riêng/Railway mặc định dùng `/app/data/vault.key`, cùng volume dữ liệu. `NRO_KEY_FILE` luôn được tôn trọng nếu đặt rõ. Mật khẩu dashboard lưu dạng Argon2 hash. API không trả lại mật khẩu game. Cần giữ cả dữ liệu **và** khóa khi sao lưu/chuyển máy, và bảo vệ quyền truy cập nơi lưu. Mất khóa sẽ không giải mã được dữ liệu. Source/static/Windows zip không chứa dữ liệu runtime hoặc khóa.
 
-Docker dùng hai named volume `dashboard_data`, `dashboard_keys`. Sao lưu lúc backend dừng để nhất quán. `docker compose down` giữ volume; không dùng `down -v` nếu muốn giữ dữ liệu. Không chạy hai backend chung một vault. Không đưa runtime data vào Git hoặc FE hosting.
+Docker Compose dùng hai named volume `dashboard_data`, `dashboard_keys` để tương thích dữ liệu cũ; Railway chỉ cần volume `/app/data`. Sao lưu lúc backend dừng để nhất quán. `docker compose down` giữ volume; không dùng `down -v` nếu muốn giữ dữ liệu. Không chạy hai backend chung một vault. Không đưa runtime data vào Git hoặc FE hosting.
 
 Setup từ chối ghi đè vault đã tồn tại. Khi dữ liệu hỏng hoặc sai khóa, backend dừng và báo lỗi, không tự tạo dữ liệu rỗng. Khi lưu thất bại, worker và dữ liệu trong bộ nhớ giữ trạng thái trước đó.
 
@@ -125,9 +155,10 @@ Container chạy user không phải root. Docker build cũng chạy frontend/Rus
 
 ## Kết quả xác minh bản bàn giao
 
-- 118 kiểm thử Rust và 9 kiểm thử frontend đạt, không có cảnh báo biên dịch. Bao gồm Capsule VIP: giới hạn thử/timeout, phản hồi cũ, retry giữ tiến độ, TCP localhost và API → worker → gói chọn đích thực.
+- 123 kiểm thử Rust và 9 kiểm thử frontend đạt, không có cảnh báo biên dịch. Bao gồm bootstrap volume trống/khóa có sẵn, bỏ qua env khi restart, bảo toàn vault/khóa, Capsule VIP, reconnect và API.
 - Launcher Windows đặt UTF-8 và dùng bước nhập mật khẩu có dấu `*`. Đã kiểm thử nhánh mật khẩu ngắn/không khớp/hủy/lỗi CLI, cùng luồng gọi executable thật qua stdin với dữ liệu Unicode giả.
 - Bản release Windows đã chạy thử qua HTTP với dữ liệu giả: setup, chống ghi đè, healthcheck cổng tùy chỉnh, cookie login, bearer login từ origin FE riêng, CORS/CSRF, lưu cài đặt qua restart và xóa tài khoản.
+- Bản sửa Railway đã chạy acceptance cục bộ với executable thật và stdin đóng: volume trống, tạo admin từ env, login, PORT, log không lộ mật khẩu, restart giữ nguyên byte khóa/vault và tài khoản, thiếu/sai env sau setup không reset admin. Đăng nhập thật trên Railway cần người vận hành đặt Variables và redeploy commit mới.
 - WebSocket thật, vé một lần, đóng phiên sau logout và giữ worker sau logout đã được kiểm thử tự động.
 - Hai cấu hình Compose đã qua `docker compose config --quiet`.
 - Chưa chạy Docker build/container: Docker daemon trên máy bàn giao chưa hoạt động. Chưa kiểm tra giao diện bằng trình duyệt vì browser host không kết nối được. Chưa deploy lên dịch vụ thật hoặc đăng nhập tài khoản game thật bằng bản web này.

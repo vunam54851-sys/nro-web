@@ -40,6 +40,17 @@ pub struct Vault {
     cipher: Aes256Gcm,
 }
 
+pub struct BootstrapReport {
+    pub key_created: bool,
+    pub admin_created: bool,
+}
+
+fn exists(path: &Path) -> Result<bool, String> {
+    path.try_exists().map_err(|_| {
+        "Không kiểm tra được kho dữ liệu/khóa; kiểm tra đường dẫn và quyền volume".into()
+    })
+}
+
 fn private_file(path: &Path, data: &[u8], exclusive: bool) -> Result<(), String> {
     let mut options = fs::OpenOptions::new();
     options.write(true);
@@ -62,28 +73,74 @@ fn private_file(path: &Path, data: &[u8], exclusive: bool) -> Result<(), String>
 }
 
 impl Vault {
+    pub fn bootstrap(
+        data_dir: &Path,
+        key_path: &Path,
+        owner: impl FnOnce() -> Result<Owner, String>,
+    ) -> Result<(Self, Stored, BootstrapReport), String> {
+        if exists(&data_dir.join("dashboard.vault"))? {
+            // A missing/wrong key or a damaged vault is not a fresh install.
+            // Fail closed without touching existing data or consulting env.
+            let vault = Self::open(data_dir, key_path)?;
+            let stored = vault.load()?;
+            return Ok((
+                vault,
+                stored,
+                BootstrapReport {
+                    key_created: false,
+                    admin_created: false,
+                },
+            ));
+        }
+        let owner = owner()?;
+        let (vault, stored, key_created) = Self::create(data_dir, key_path, owner)?;
+        Ok((
+            vault,
+            stored,
+            BootstrapReport {
+                key_created,
+                admin_created: true,
+            },
+        ))
+    }
+
     pub fn initialize(data_dir: &Path, key_path: &Path, owner: Owner) -> Result<(), String> {
+        Self::create(data_dir, key_path, owner).map(|_| ())
+    }
+
+    fn create(
+        data_dir: &Path,
+        key_path: &Path,
+        owner: Owner,
+    ) -> Result<(Self, Stored, bool), String> {
         let path = data_dir.join("dashboard.vault");
-        if path.exists() {
+        if exists(&path)? {
             return Err("Dashboard đã được thiết lập; không ghi đè dữ liệu hiện có".into());
         }
-        fs::create_dir_all(data_dir).map_err(|_| "Không thể tạo thư mục dữ liệu")?;
-        if let Some(parent) = key_path.parent() {
-            fs::create_dir_all(parent).map_err(|_| "Không thể tạo thư mục khóa")?;
+        fs::create_dir_all(data_dir)
+            .map_err(|_| "Không thể tạo NRO_DATA_DIR; kiểm tra quyền ghi volume")?;
+        if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|_| "Không thể tạo thư mục NRO_KEY_FILE; kiểm tra quyền ghi volume")?;
         }
-        if !key_path.exists() {
+        let key_created = !exists(key_path)?;
+        if key_created {
             private_file(key_path, &Aes256Gcm::generate_key(OsRng), true)?;
         }
         let vault = Self::open(data_dir, key_path)?;
-        vault.save(&Stored {
+        let stored = Stored {
             owner,
             accounts: AccountsFile::default(),
             presets: PresetsFile::default(),
-        })
+        };
+        // Exclusive creation also prevents a concurrent setup from replacing
+        // an owner initialized between the existence check and this write.
+        private_file(&path, &vault.seal(&stored)?, true)?;
+        Ok((vault, stored, key_created))
     }
 
     pub fn open(data_dir: &Path, key_path: &Path) -> Result<Self, String> {
-        let key = fs::read(key_path).map_err(|_| "Chưa có khóa dữ liệu. Chạy lệnh setup trước")?;
+        let key = fs::read(key_path).map_err(|_| "Không đọc được NRO_KEY_FILE; kiểm tra đường dẫn/quyền truy cập. Nếu vault đã tồn tại, cần khôi phục khóa gốc")?;
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Khóa dữ liệu không hợp lệ")?;
         Ok(Self {
             path: data_dir.join("dashboard.vault"),
@@ -113,7 +170,7 @@ impl Vault {
         serde_json::from_slice(&plain).map_err(|_| "Cấu trúc dữ liệu không hợp lệ".into())
     }
 
-    pub fn save(&self, state: &Stored) -> Result<(), String> {
+    fn seal(&self, state: &Stored) -> Result<Vec<u8>, String> {
         let plain = serde_json::to_vec(state).map_err(|_| "Không thể chuẩn bị dữ liệu")?;
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let sealed = self
@@ -129,7 +186,12 @@ impl Vault {
         let mut bytes = b"NROVAULT1".to_vec();
         bytes.extend_from_slice(&nonce);
         bytes.extend_from_slice(&sealed);
-        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(bytes)
+    }
+
+    pub fn save(&self, state: &Stored) -> Result<(), String> {
+        let bytes = self.seal(state)?;
+        let suffix: String = bytes[9..21].iter().map(|b| format!("{b:02x}")).collect();
         let temp = self.path.with_extension(format!("{suffix}.tmp"));
         private_file(&temp, &bytes, true)?;
         if fs::rename(&temp, &self.path).is_err() {

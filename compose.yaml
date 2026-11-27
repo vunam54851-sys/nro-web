@@ -8,6 +8,8 @@ services:
     environment:
       NRO_PUBLIC_URL: ${NRO_PUBLIC_URL:-http://127.0.0.1:8080}
       NRO_ALLOWED_ORIGINS: ${NRO_ALLOWED_ORIGINS:-}
+      # Preserve the existing Compose key volume when upgrading.
+      NRO_KEY_FILE: /app/secrets/vault.key
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

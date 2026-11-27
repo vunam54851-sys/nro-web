@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod bootstrap;
 mod store;
 
 use std::{io::Read, path::PathBuf};
@@ -32,14 +33,7 @@ async fn run() -> Result<(), String> {
             .find(|pair| pair[0] == "--username")
             .map(|pair| pair[1].clone())
             .unwrap_or_else(|| "admin".into());
-        if username.len() < 3
-            || username.len() > 64
-            || !username
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
-        {
-            return Err("Tên đăng nhập cần 3–64 ký tự chữ, số, dấu chấm/gạch".into());
-        }
+        auth::validate_username(&username)?;
         let password = if args.iter().any(|arg| arg == "--password-stdin") {
             let mut value = String::new();
             std::io::stdin()
@@ -109,12 +103,35 @@ async fn run() -> Result<(), String> {
     let public_url = std::env::var("NRO_PUBLIC_URL").unwrap_or(default_url);
     let extra = std::env::var("NRO_ALLOWED_ORIGINS").unwrap_or_default();
     let config = api::WebConfig::new(&public_url, &extra)?;
-    let vault = store::Vault::open(&data, &key)?;
-    let stored = vault.load()?;
+    let (vault, stored, report) = store::Vault::bootstrap(&data, &key, || {
+        bootstrap::owner_from_env(bootstrap::read_env)
+    })?;
+    println!(
+        "bootstrap: key {}",
+        if report.key_created {
+            "created"
+        } else {
+            "loaded"
+        }
+    );
+    println!(
+        "bootstrap: {}",
+        if report.admin_created {
+            "admin created"
+        } else {
+            "skipped (already initialized)"
+        }
+    );
     let state = api::AppState::new(vault, stored, config);
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|_| "Không mở được cổng HTTP")?;
+    println!(
+        "listening: {}",
+        listener
+            .local_addr()
+            .map_err(|_| "Không đọc được địa chỉ HTTP")?
+    );
     println!("NRO Web đang chạy tại {public_url}. Đóng trình duyệt không dừng Auto.");
     axum::serve(listener, api::router(state))
         .with_graceful_shutdown(shutdown())

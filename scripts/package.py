@@ -33,6 +33,10 @@ def verify():
         if 'NroRustClient' in manifest.read_text(encoding='utf-8'):
             raise ValueError('Source package depends on desktop folder')
     assert 'cargo test --locked --workspace && cargo build' in (ROOT/'Dockerfile').read_text()
+    image = (ROOT/'Dockerfile').read_text()
+    assert 'NRO_KEY_FILE=/app/data/vault.key' in image
+    assert 'ENV NRO_BIND=' not in image and 'ENV PORT=8080' in image
+    assert 'NRO_KEY_FILE: /app/secrets/vault.key' in (ROOT/'compose.yaml').read_text()
     schema = json.loads((ROOT/'frontend/schema.json').read_text(encoding='utf-8'))
     assert len(schema) == 5
     assert {s['key'] for s in schema} == {'general','auto_mua_nhieu','auto_dung_nhanh','auto_gop','npc_menu_helper'}

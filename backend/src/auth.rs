@@ -12,6 +12,18 @@ use std::{
 pub const COOKIE: &str = "nro_session";
 const TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
+pub fn validate_username(username: &str) -> Result<(), String> {
+    if username.len() < 3
+        || username.len() > 64
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    {
+        return Err("Tên đăng nhập cần 3–64 ký tự chữ, số, dấu chấm/gạch".into());
+    }
+    Ok(())
+}
+
 pub fn token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
