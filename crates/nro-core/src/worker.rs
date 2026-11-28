@@ -64,6 +64,9 @@ fn record_menu_spy(snap: &mut AccountSnapshot, menu: &nro_protocol::NpcMenuPacke
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_TICK_PERIOD: Duration = Duration::from_millis(20);
+const NORMAL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const AUTO_RECOVERY_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const AUTO_RECOVERY_RECONNECT_MAX_RETRIES: u32 = 5;
 
 fn auto_tick_timer() -> tokio::time::Interval {
     let mut timer = interval(AUTO_TICK_PERIOD);
@@ -106,6 +109,14 @@ fn retryable_login_dialog(text: &str) -> bool {
         "server full",
         "mất kết nối",
         "mat ket noi",
+        "vui lòng chờ",
+        "vui long cho",
+        "thử lại sau",
+        "thu lai sau",
+        "đang đăng nhập",
+        "dang dang nhap",
+        "vui lòng thử lại",
+        "vui long thu lai",
     ]
     .iter()
     .any(|part| lower.contains(part))
@@ -160,11 +171,13 @@ pub fn spawn_account_worker(
         let mut auto_runner: Option<AutoRunner> = None;
         let mut should_stay_connected = config.auto_connect;
         let mut reconnect_attempts: u32 = 0;
+        let mut auto_reconnect_cycle = false;
 
         let _ = state_tx.send(snap.clone());
 
         loop {
             if !should_stay_connected {
+                auto_reconnect_cycle = false;
                 match cmd_rx.recv().await {
                     Some(AccountCommand::Shutdown) => break,
                     Some(cmd) => {
@@ -186,12 +199,17 @@ pub fn spawn_account_worker(
             }
 
             // Kết nối TCP với timeout 7s (khớp Session_ME.cs)
+            let active_max_retries = if auto_reconnect_cycle {
+                AUTO_RECOVERY_RECONNECT_MAX_RETRIES
+            } else {
+                snap.settings.max_reconnect_retries.max(1)
+            };
             snap.connection = if reconnect_attempts == 0 {
                 ConnectionStatus::Connecting
             } else {
                 ConnectionStatus::Reconnecting {
                     attempt: reconnect_attempts,
-                    max: snap.settings.max_reconnect_retries,
+                    max: active_max_retries,
                 }
             };
             snap.push_log(
@@ -209,6 +227,7 @@ pub fn spawn_account_worker(
                         &mut snap,
                         &mut should_stay_connected,
                         &mut reconnect_attempts,
+                        &mut auto_reconnect_cycle,
                         &state_tx,
                         &mut cmd_rx,
                         &mut config,
@@ -228,6 +247,7 @@ pub fn spawn_account_worker(
                         &mut snap,
                         &mut should_stay_connected,
                         &mut reconnect_attempts,
+                        &mut auto_reconnect_cycle,
                         &state_tx,
                         &mut cmd_rx,
                         &mut config,
@@ -261,6 +281,7 @@ pub fn spawn_account_worker(
                     &mut snap,
                     &mut should_stay_connected,
                     &mut reconnect_attempts,
+                    &mut auto_reconnect_cycle,
                     &state_tx,
                     &mut cmd_rx,
                     &mut config,
@@ -319,6 +340,9 @@ pub fn spawn_account_worker(
                                         break;
                                     }
                                     record_sent_packet(&pkt, &mut snap);
+                                }
+                                if session_ready(&snap) {
+                                    auto_reconnect_cycle = false;
                                 }
                                 if let ConnectionStatus::Error(reason) = &snap.connection {
                                     if retryable_login_dialog(reason) {
@@ -450,23 +474,18 @@ pub fn spawn_account_worker(
             }
 
             if force_death_reconnect {
-                // Recovery explicitly requests one immediate reconnect even if
-                // ordinary network auto-reconnect is off. Later failures use
-                // the existing retry/wait settings. Never use Disconnect here:
-                // that command deliberately cancels the retained Auto runner.
-                reconnect_attempts = 1;
-                snap.connection = ConnectionStatus::Reconnecting {
-                    attempt: 1,
-                    max: snap.settings.max_reconnect_retries.max(1),
-                };
-                let _ = state_tx.send(snap.clone());
-                continue;
+                // Recovery explicitly starts a dedicated 5s x 5-attempt reconnect
+                // cycle (even if ordinary network auto-reconnect is off) so the
+                // server has time to release the old session before re-login.
+                auto_reconnect_cycle = true;
+                reconnect_attempts = 0;
             }
 
             if !schedule_reconnect(
                 &mut snap,
                 &mut should_stay_connected,
                 &mut reconnect_attempts,
+                &mut auto_reconnect_cycle,
                 &state_tx,
                 &mut cmd_rx,
                 &mut config,
@@ -487,6 +506,7 @@ async fn schedule_reconnect(
     snap: &mut AccountSnapshot,
     should_stay_connected: &mut bool,
     reconnect_attempts: &mut u32,
+    auto_reconnect_cycle: &mut bool,
     state_tx: &watch::Sender<AccountSnapshot>,
     cmd_rx: &mut mpsc::UnboundedReceiver<AccountCommand>,
     config: &mut AccountConfig,
@@ -494,7 +514,18 @@ async fn schedule_reconnect(
     active_auto: &mut AutoKind,
     auto_runner: &mut Option<AutoRunner>,
 ) -> bool {
-    if !snap.settings.auto_reconnect {
+    let max = if *auto_reconnect_cycle {
+        AUTO_RECOVERY_RECONNECT_MAX_RETRIES
+    } else {
+        snap.settings.max_reconnect_retries.max(1)
+    };
+    let cooldown = *reconnect_attempts >= max;
+
+    // Normal disconnects obey `auto_reconnect` immediately.
+    // Forced auto/death-recovery cycles always get their 5 attempts first;
+    // only after exhausting all 5 attempts does `auto_reconnect == false` stop.
+    if !snap.settings.auto_reconnect && (!*auto_reconnect_cycle || cooldown) {
+        *auto_reconnect_cycle = false;
         clear_auto_recovery(snap);
         if *active_auto != AutoKind::None {
             cancel_auto(
@@ -510,8 +541,6 @@ async fn schedule_reconnect(
         return true;
     }
 
-    let max = snap.settings.max_reconnect_retries.max(1);
-    let cooldown = *reconnect_attempts >= max;
     if !cooldown {
         *reconnect_attempts += 1;
     }
@@ -542,12 +571,23 @@ async fn schedule_reconnect(
                 snap.settings.reconnect_wait_minutes.clamp(1, 1440)
             ),
         );
+    } else if *auto_reconnect_cycle {
+        snap.push_log(
+            LogLevel::Info,
+            format!(
+                "Chờ {}s trước khi kết nối lại (lần {}/{max})...",
+                AUTO_RECOVERY_RECONNECT_DELAY.as_secs(),
+                *reconnect_attempts
+            ),
+        );
     }
     let mut countdown = interval(Duration::from_secs(1));
     loop {
-        // Settings can change during the wait. Disabling reconnect cancels it;
-        // changing minutes recalculates the deadline from the original start.
-        if !snap.settings.auto_reconnect {
+        // Settings can change during the wait. Disabling reconnect cancels it
+        // (for normal mode or during cooldown); changing minutes recalculates
+        // the deadline from the original start.
+        if !snap.settings.auto_reconnect && (!*auto_reconnect_cycle || cooldown) {
+            *auto_reconnect_cycle = false;
             clear_auto_recovery(snap);
             *should_stay_connected = false;
             if *active_auto != AutoKind::None {
@@ -559,8 +599,10 @@ async fn schedule_reconnect(
         }
         let delay = if cooldown {
             Duration::from_secs(u64::from(snap.settings.reconnect_wait_minutes.clamp(1, 1440)) * 60)
+        } else if *auto_reconnect_cycle {
+            AUTO_RECOVERY_RECONNECT_DELAY
         } else {
-            Duration::from_secs(3)
+            NORMAL_RECONNECT_DELAY
         };
         let deadline = started + delay;
         if Instant::now() >= deadline {
@@ -571,9 +613,14 @@ async fn schedule_reconnect(
                     "Hết thời gian đợi; bắt đầu vòng reconnect mới.",
                 );
             }
+            let effective_max = if *auto_reconnect_cycle {
+                AUTO_RECOVERY_RECONNECT_MAX_RETRIES
+            } else {
+                snap.settings.max_reconnect_retries.max(1)
+            };
             snap.connection = ConnectionStatus::Reconnecting {
                 attempt: *reconnect_attempts,
-                max: snap.settings.max_reconnect_retries.max(1),
+                max: effective_max,
             };
             let _ = state_tx.send(snap.clone());
             return true;
@@ -599,6 +646,7 @@ async fn schedule_reconnect(
                 match maybe_cmd {
                     Some(AccountCommand::Shutdown) | None => return false,
                     Some(cmd @ (AccountCommand::Disconnect | AccountCommand::Connect)) => {
+                        *auto_reconnect_cycle = false;
                         handle_offline_command(cmd, snap, config, endpoint, active_auto,
                             auto_runner, should_stay_connected, reconnect_attempts);
                         if *should_stay_connected {
@@ -1403,7 +1451,7 @@ fn death_recovery_tick(
                 "Kẹt chết/về nhà quá 5s; đang kết nối lại",
             );
             snap.death_recovery.reconnecting();
-            snap.push_log(LogLevel::Warn, "Quá 5s từ lệnh khôi phục đầu mà chưa thành công; đóng riêng socket acc này và kết nối lại ngay, giữ Auto.");
+            snap.push_log(LogLevel::Warn, "Quá 5s từ lệnh khôi phục đầu mà chưa thành công; đóng riêng socket acc này và chờ 5s kết nối lại (tối đa 5 lần), giữ Auto.");
             (vec![], true)
         }
         RecoveryAction::Recovered => {

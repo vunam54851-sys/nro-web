@@ -308,6 +308,7 @@ async fn interrupted_auto_stops_when_auto_reconnect_is_disabled() {
     let mut runner = AutoRunner::new(active, &snap.settings);
     let mut keep = true;
     let mut retries = 0;
+    let mut auto_cycle = false;
     let (state_tx, _rx) = watch::channel(snap.clone());
     let (_cmd, mut cmd_rx) = mpsc::unbounded_channel();
     assert!(
@@ -315,6 +316,7 @@ async fn interrupted_auto_stops_when_auto_reconnect_is_disabled() {
             &mut snap,
             &mut keep,
             &mut retries,
+            &mut auto_cycle,
             &state_tx,
             &mut cmd_rx,
             &mut config,
@@ -355,6 +357,7 @@ async fn reconnect_retains_each_implemented_auto_and_stop_or_disconnect_cancels_
             let mut runner = AutoRunner::new(kind, &snap.settings);
             let mut keep = true;
             let mut retries = 0;
+            let mut auto_cycle = false;
             let (state_tx, _rx) = watch::channel(snap.clone());
             let (cmd, mut cmd_rx) = mpsc::unbounded_channel();
             if let Some(action) = action.clone() {
@@ -365,6 +368,7 @@ async fn reconnect_retains_each_implemented_auto_and_stop_or_disconnect_cancels_
                     &mut snap,
                     &mut keep,
                     &mut retries,
+                    &mut auto_cycle,
                     &state_tx,
                     &mut cmd_rx,
                     &mut config,
@@ -404,12 +408,14 @@ async fn retry_exhaustion_retains_auto_resume_and_completed_auto_is_not_restarte
     let mut runner = AutoRunner::new(active, &snap.settings);
     let mut keep = true;
     let mut retries = 1;
+    let mut auto_cycle = false;
     let (state_tx, _rx) = watch::channel(snap.clone());
     let (_cmd, mut cmd_rx) = mpsc::unbounded_channel();
     schedule_reconnect(
         &mut snap,
         &mut keep,
         &mut retries,
+        &mut auto_cycle,
         &state_tx,
         &mut cmd_rx,
         &mut config,
@@ -434,6 +440,7 @@ async fn retry_exhaustion_retains_auto_resume_and_completed_auto_is_not_restarte
         &mut snap,
         &mut keep,
         &mut retries,
+        &mut auto_cycle,
         &state_tx,
         &mut cmd_rx,
         &mut config,

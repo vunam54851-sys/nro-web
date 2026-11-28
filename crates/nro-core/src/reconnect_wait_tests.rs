@@ -30,10 +30,12 @@ fn start_wait(
         let mut runner = AutoRunner::new(kind, &snap.settings);
         let mut keep = true;
         let mut retries = retries;
+        let mut auto_cycle = false;
         let result = schedule_reconnect(
             &mut snap,
             &mut keep,
             &mut retries,
+            &mut auto_cycle,
             &state_tx,
             &mut cmd_rx,
             &mut config,
@@ -110,6 +112,7 @@ async fn repeated_rounds_use_configured_limit_and_wait_without_extra_attempt_or_
         };
         let (tx, _rx) = watch::channel(snap.clone());
         let (_more_cmd, mut rx) = mpsc::unbounded_channel();
+        let mut auto_cycle = false;
         for _round in 0..3 {
             for attempt in 2..=limit {
                 let started = Instant::now();
@@ -118,6 +121,7 @@ async fn repeated_rounds_use_configured_limit_and_wait_without_extra_attempt_or_
                         &mut snap,
                         &mut keep,
                         &mut retries,
+                        &mut auto_cycle,
                         &tx,
                         &mut rx,
                         &mut config,
@@ -136,6 +140,7 @@ async fn repeated_rounds_use_configured_limit_and_wait_without_extra_attempt_or_
                     &mut snap,
                     &mut keep,
                     &mut retries,
+                    &mut auto_cycle,
                     &tx,
                     &mut rx,
                     &mut config,
@@ -255,6 +260,10 @@ fn temporary_server_dialogs_retry_but_bad_password_locked_and_unknown_dialogs_st
         "Máy chủ quá tải",
         "Server full",
         "Maintenance",
+        "Vui lòng chờ 1s",
+        "Vui long cho 5s",
+        "Tài khoản đang đăng nhập, vui lòng thử lại sau",
+        "Vui lòng thử lại",
     ] {
         assert!(retryable_login_dialog(text), "{text}");
     }
@@ -264,8 +273,159 @@ fn temporary_server_dialogs_retry_but_bad_password_locked_and_unknown_dialogs_st
         "Thông tin tài khoản không chính xác",
         "Tài khoản bị khóa trong lúc bảo trì",
         "Invalid password; server busy",
+        "Sai mật khẩu, vui lòng chờ 1s",
         "Lỗi khác",
     ] {
         assert!(!retryable_login_dialog(text), "{text}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_recovery_reconnect_waits_5s_for_5_attempts_then_cooldown_keeping_auto() {
+    let mut settings = ToolSettings::default();
+    settings.max_reconnect_retries = 20;
+    settings.reconnect_wait_minutes = 2;
+    let mut config = super::tests::test_account();
+    let mut endpoint = ServerEndpoint {
+        host: "127.0.0.1".into(),
+        port: 1,
+    };
+    let mut snap = AccountSnapshot::new(
+        "test".into(),
+        "mock".into(),
+        "dkboss6".into(),
+        "default_farm".into(),
+        settings,
+    );
+    let mut active = AutoKind::AutoGop;
+    let mut runner = AutoRunner::new(active, &snap.settings);
+    let mut keep = true;
+    let mut retries = 0;
+    let mut auto_cycle = true;
+    let (tx, _rx) = watch::channel(snap.clone());
+    let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+
+    // Attempts 1..=5 each wait exactly 5s and keep Auto paused.
+    for expected_attempt in 1..=5 {
+        let started = Instant::now();
+        assert!(
+            schedule_reconnect(
+                &mut snap,
+                &mut keep,
+                &mut retries,
+                &mut auto_cycle,
+                &tx,
+                &mut cmd_rx,
+                &mut config,
+                &mut endpoint,
+                &mut active,
+                &mut runner,
+            )
+            .await
+        );
+        assert_eq!(Instant::now() - started, Duration::from_secs(5));
+        assert_eq!(retries, expected_attempt);
+        assert!(keep && auto_cycle && runner.is_some());
+        assert_eq!(active, AutoKind::AutoGop);
+        assert_eq!(
+            snap.connection,
+            ConnectionStatus::Reconnecting {
+                attempt: expected_attempt,
+                max: 5
+            }
+        );
+    }
+
+    // After 5 failed attempts, enters configured 2-minute cooldown, keeps Auto, then restarts at 1/5.
+    let started = Instant::now();
+    assert!(
+        schedule_reconnect(
+            &mut snap,
+            &mut keep,
+            &mut retries,
+            &mut auto_cycle,
+            &tx,
+            &mut cmd_rx,
+            &mut config,
+            &mut endpoint,
+            &mut active,
+            &mut runner,
+        )
+        .await
+    );
+    assert_eq!(Instant::now() - started, Duration::from_secs(120));
+    assert!(keep && auto_cycle && runner.is_some());
+    assert_eq!(retries, 1);
+    assert_eq!(
+        snap.connection,
+        ConnectionStatus::Reconnecting { attempt: 1, max: 5 }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_recovery_gets_5_attempts_when_auto_reconnect_is_off_then_stops_at_cooldown() {
+    let mut settings = ToolSettings::default();
+    settings.auto_reconnect = false;
+    let mut config = super::tests::test_account();
+    let mut endpoint = ServerEndpoint {
+        host: "127.0.0.1".into(),
+        port: 1,
+    };
+    let mut snap = AccountSnapshot::new(
+        "test".into(),
+        "mock".into(),
+        "dkboss6".into(),
+        "default_farm".into(),
+        settings,
+    );
+    let mut active = AutoKind::AutoMuaNhieu;
+    let mut runner = AutoRunner::new(active, &snap.settings);
+    let mut keep = true;
+    let mut retries = 0;
+    let mut auto_cycle = true;
+    let (tx, _rx) = watch::channel(snap.clone());
+    let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+
+    for expected_attempt in 1..=5 {
+        let started = Instant::now();
+        assert!(
+            schedule_reconnect(
+                &mut snap,
+                &mut keep,
+                &mut retries,
+                &mut auto_cycle,
+                &tx,
+                &mut cmd_rx,
+                &mut config,
+                &mut endpoint,
+                &mut active,
+                &mut runner,
+            )
+            .await
+        );
+        assert_eq!(Instant::now() - started, Duration::from_secs(5));
+        assert_eq!(retries, expected_attempt);
+        assert!(keep && runner.is_some());
+    }
+
+    // 6th call hits cooldown with auto_reconnect=false -> stops cleanly.
+    let started = Instant::now();
+    assert!(
+        schedule_reconnect(
+            &mut snap,
+            &mut keep,
+            &mut retries,
+            &mut auto_cycle,
+            &tx,
+            &mut cmd_rx,
+            &mut config,
+            &mut endpoint,
+            &mut active,
+            &mut runner,
+        )
+        .await
+    );
+    assert_eq!(Instant::now(), started);
+    assert!(!keep && !auto_cycle && runner.is_none());
+    assert_eq!(snap.connection, ConnectionStatus::Offline);
 }

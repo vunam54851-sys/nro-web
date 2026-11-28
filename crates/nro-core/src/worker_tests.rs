@@ -168,10 +168,16 @@ async fn tcp_self_stop_retries_twice_then_reconnects_and_resumes_after_fresh_log
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(20100)).await;
     tokio::time::resume();
-    let (mut fresh, _) = timeout(Duration::from_secs(3), listener.accept())
+    let reconnect_started = Instant::now();
+    wait_snapshot(&mut state, |s| {
+        s.connection == ConnectionStatus::Reconnecting { attempt: 1, max: 5 }
+    })
+    .await;
+    let (mut fresh, _) = timeout(Duration::from_secs(7), listener.accept())
         .await
         .unwrap()
         .unwrap();
+    assert!(reconnect_started.elapsed() >= Duration::from_millis(4800));
     let mut header = [0; 3];
     fresh.read_exact(&mut header).await.unwrap();
     assert_eq!(header, [229, 0, 0]);
@@ -608,10 +614,16 @@ async fn tcp_stuck_death_reconnects_after_five_seconds_and_resumes_only_after_fr
         0
     );
     assert!(started.elapsed() >= Duration::from_millis(4800));
-    let (mut fresh, _) = timeout(Duration::from_secs(2), listener.accept())
+    let reconnect_started = Instant::now();
+    wait_snapshot(&mut state, |s| {
+        s.connection == ConnectionStatus::Reconnecting { attempt: 1, max: 5 }
+    })
+    .await;
+    let (mut fresh, _) = timeout(Duration::from_secs(7), listener.accept())
         .await
         .unwrap()
         .unwrap();
+    assert!(reconnect_started.elapsed() >= Duration::from_millis(4800));
     let mut header = [0; 3];
     fresh.read_exact(&mut header).await.unwrap();
     assert_eq!(header, [229, 0, 0]);
@@ -1202,6 +1214,7 @@ async fn reconnect_limit_and_disconnect_during_backoff() {
     let (cmd, mut cmd_rx) = mpsc::unbounded_channel();
     let mut keep = true;
     let mut retries = 0;
+    let mut auto_cycle = false;
     let mut active = AutoKind::None;
     let mut runner = None;
     for attempt in 1..=3 {
@@ -1211,6 +1224,7 @@ async fn reconnect_limit_and_disconnect_during_backoff() {
                 &mut snap,
                 &mut keep,
                 &mut retries,
+                &mut auto_cycle,
                 &state_tx,
                 &mut cmd_rx,
                 &mut config,
@@ -1239,6 +1253,7 @@ async fn reconnect_limit_and_disconnect_during_backoff() {
             &mut snap,
             &mut keep,
             &mut retries,
+            &mut auto_cycle,
             &state_tx,
             &mut cmd_rx,
             &mut config,
