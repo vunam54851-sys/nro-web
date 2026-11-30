@@ -277,7 +277,7 @@ $('check-all').addEventListener('change',event=>{for(const account of visibleAcc
 $('detail-tabs').addEventListener('click',event=>{const button=event.target.closest('[data-tab]');if(button)changeTab(button.dataset.tab);});
 document.querySelectorAll('[data-bulk]').forEach(button=>button.addEventListener('click',()=>perform(async()=>{const ids=[...S.checked],action=button.dataset.bulk;if(action==='delete')await removeAccounts(ids);else{await send(action,ids,action==='start'?{kind:$('bulk-auto').value}:{});toast(`Đã gửi lệnh cho ${ids.length} acc`);}})));
 const TRADE_ITEMS=[[1581,'Hộp HN SS (1581)'],[1337,'Bánh Thập Cẩm (1337)'],[459,'Phiếu Giảm Giá (459)'],[1583,'Vé Zeno (1583)']];
-const TRADE_MAPS=['Làng Mori','Đảo Kamê','Làng Aru','Làng Kakarot','Siêu thị'];
+const TRADE_MAPS=['Làng Moori','Đảo Kamê','Làng Aru','Làng Kakarot','Siêu thị'];
 function setNav(target){
   S.nav=target;
   document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===target));
@@ -367,14 +367,17 @@ function renderTrade(force=false){
   // Khối dưới: 3 cột (Chạy/Dừng | Log GD | Thống kê Nhận GD)
   const runBox=E('div',{class:'trade-run-box'},
     E('button',{class:`trade-run-btn ${locked?'danger':'primary'}`,onClick:()=>perform(async()=>{
-      if(locked){const res=await api('trade/stop',{method:'POST'});S.trade=res.trade;toast('Đã dừng Auto Giao Dịch');}
-      else{await saveTradeConfig();const res=await api('trade/start',{method:'POST'});S.trade=res.trade;toast('Đã bắt đầu Auto Giao Dịch');}
-      renderTrade(true);
+      if(locked){const res=await api('trade/stop',{method:'POST'});S.trade=res.trade;toast('Đã dừng Auto Giao Dịch');renderTrade(true);}
+      else{
+        try{await saveTradeConfig(S.tradeDraft);const res=await api('trade/start',{method:'POST'});S.trade=res.trade;toast('Đã bắt đầu Auto Giao Dịch');renderTrade(true);}
+        catch(err){await loadWorld();renderTrade(true);throw err;}
+      }
     })},locked?'Dừng Auto GD':'Chạy Auto GD'),
     E('button',{disabled:locked||!S.tradeDirty,onClick:()=>perform(async()=>{await saveTradeConfig();toast('Đã lưu cấu hình Auto Giao Dịch');})},'Lưu cấu hình'),
     E('p',{class:'subtle-note'},t.status||'Chưa chạy'));
 
-  const logBox=E('div',{class:'trade-log-box'},E('strong',{},'Log GD'),...(t.logs?.length?t.logs.slice().reverse().map(l=>E('div',{class:`log-entry ${l.level}`},E('time',{},l.time),l.message)):[E('p',{class:'subtle-note'},'Log giao dịch sẽ hiện tại đây khi chạy.')]));
+  const activeLabel=t.running?(t.active_sender_id?`Đang chạy: ${t.active_sender_id} → ${cfg.receiver_id||'--'} (lượt ${t.active_sender_turn}/${t.active_sender_target})`:`Đang chuẩn bị Acc nhận: ${cfg.receiver_id||'--'}`):'Chưa chạy';
+  const logBox=E('div',{class:'trade-log-box'},E('div',{class:'trade-col-head'},E('strong',{},'Log GD'),E('span',{class:`badge ${t.running?'good':'wait'}`},activeLabel)),...(t.logs?.length?t.logs.slice().reverse().map(l=>E('div',{class:`log-entry ${l.level}`},E('time',{},l.time),l.message)):[E('p',{class:'subtle-note'},'Log giao dịch sẽ hiện tại đây khi chạy.')]));
 
   const statBox=E('div',{class:'trade-stat-box'},
     E('h3',{style:'margin:0;font-size:.95rem'},'Nhận GD'),

@@ -41,7 +41,7 @@ impl Default for TradeQueueConfig {
             qty_per_trade: 200_000,
             delay_between_trades_ms: 5_500,
             delay_lock_accept_ms: 300,
-            map_name: "Làng Mori".to_string(),
+            map_name: "Làng Moori".to_string(),
             zone_id: 5,
             resume_auto: true,
         }
@@ -119,7 +119,7 @@ impl Default for TravelDriver {
 }
 
 enum TravelStep {
-    InProgress,
+    InProgress(Option<String>),
     Ready,
     Failed(String),
 }
@@ -152,22 +152,33 @@ impl TravelDriver {
             match self.phase {
                 TravelPhase::WaitCapsuleList { since, last_seq } => {
                     if snap.capsule_seq != last_seq {
-                        if let Some(idx) = find_capsule_index(&snap.last_capsule_maps, target_map) {
+                        if let Some((idx, matched_name)) =
+                            find_capsule_index(&snap.last_capsule_maps, target_map)
+                        {
                             mgr.send(account_id, AccountCommand::SelectCapsule(idx));
                             self.phase = TravelPhase::WaitMapArrival { since: now };
-                            return TravelStep::InProgress;
+                            return TravelStep::InProgress(Some(format!(
+                                "Đã chọn '{matched_name}' (index {idx}) trong Capsule, chờ vào map..."
+                            )));
                         }
+                        let avail: Vec<&str> = snap
+                            .last_capsule_maps
+                            .iter()
+                            .take(10)
+                            .map(|m| m.map_name.as_str())
+                            .collect();
                         return TravelStep::Failed(format!(
-                            "Capsule của {account_id} không có map '{target_map}'"
+                            "Capsule của {account_id} không có map '{target_map}' (có: {:?})",
+                            avail
                         ));
                     }
                     if now.saturating_sub(since) < TRAVEL_TIMEOUT_MS {
-                        return TravelStep::InProgress;
+                        return TravelStep::InProgress(None);
                     }
                 }
                 TravelPhase::WaitMapArrival { since } => {
                     if now.saturating_sub(since) < TRAVEL_TIMEOUT_MS {
-                        return TravelStep::InProgress;
+                        return TravelStep::InProgress(None);
                     }
                 }
                 TravelPhase::Idle | TravelPhase::WaitZoneChange { .. } => {}
@@ -189,14 +200,17 @@ impl TravelDriver {
                 last_seq: snap.capsule_seq,
             };
             mgr.send(account_id, AccountCommand::UseItemById(194));
-            return TravelStep::InProgress;
+            return TravelStep::InProgress(Some(format!(
+                "Đang mở Capsule VIP 194 bay tới '{target_map}' (lần {}/3)...",
+                self.attempts
+            )));
         }
 
         // Đã đúng map -> đổi khu
         match self.phase {
             TravelPhase::WaitZoneChange { since } => {
                 if now.saturating_sub(since) < ZONE_TIMEOUT_MS {
-                    return TravelStep::InProgress;
+                    return TravelStep::InProgress(None);
                 }
             }
             _ => {
@@ -211,7 +225,10 @@ impl TravelDriver {
         self.attempts += 1;
         self.phase = TravelPhase::WaitZoneChange { since: now };
         mgr.send(account_id, AccountCommand::ChangeZone(target_zone));
-        TravelStep::InProgress
+        TravelStep::InProgress(Some(format!(
+            "Đang đổi từ K{} sang K{target_zone} (lần {}/3)...",
+            snap.zone_id, self.attempts
+        )))
     }
 }
 
@@ -321,7 +338,7 @@ impl TradeCoordinator {
         cfg.zone_id = cfg.zone_id.clamp(0, 99);
         cfg.map_name = cfg.map_name.trim().to_string();
         if cfg.map_name.is_empty() {
-            cfg.map_name = "Làng Mori".to_string();
+            cfg.map_name = "Làng Moori".to_string();
         }
         // Loại bỏ trùng lặp và không cho Acc nhận nằm trong danh sách Acc gửi
         let mut seen = Vec::new();
@@ -346,26 +363,28 @@ impl TradeCoordinator {
         if self.running {
             return Ok(());
         }
-        let receiver_id = self
-            .config
-            .receiver_id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Chưa chọn Acc nhận giao dịch".to_string())?;
+        let fail = |this: &mut Self, msg: String| -> Result<(), String> {
+            this.status = format!("Không thể chạy: {msg}");
+            this.push_log(LogLevel::Error, format!("Không thể chạy Auto GD: {msg}"));
+            Err(msg)
+        };
+        let Some(receiver_id) = self.config.receiver_id.clone().filter(|s| !s.is_empty()) else {
+            return fail(self, "Chưa chọn Acc nhận giao dịch".into());
+        };
         if self.config.sender_ids.is_empty() {
-            return Err("Hàng chờ Acc giao dịch đang trống".into());
+            return fail(self, "Hàng chờ Acc giao dịch đang trống".into());
         }
         if self.config.qty_per_trade <= 0 {
-            return Err("Số lượng mỗi lần phải > 0".into());
+            return fail(self, "Số lượng mỗi lần phải > 0".into());
         }
         if self.config.map_name.trim().is_empty() {
-            return Err("Chưa nhập tên Map giao dịch".into());
+            return fail(self, "Chưa nhập tên Map giao dịch".into());
         }
-        let recv = mgr
-            .snapshot(&receiver_id)
-            .ok_or_else(|| format!("Không tìm thấy Acc nhận '{receiver_id}'"))?;
+        let Some(recv) = mgr.snapshot(&receiver_id) else {
+            return fail(self, format!("Không tìm thấy Acc nhận '{receiver_id}'"));
+        };
         if !recv.connection.is_online() || recv.char_id == 0 {
-            return Err(format!("Acc nhận '{receiver_id}' chưa Online"));
+            return fail(self, format!("Acc nhận '{receiver_id}' chưa Online"));
         }
 
         self.running = true;
@@ -404,6 +423,7 @@ impl TradeCoordinator {
                 self.config.zone_id
             ),
         );
+        self.step(now_ms, mgr);
         Ok(())
     }
 
@@ -538,7 +558,12 @@ impl TradeCoordinator {
                     self.config.zone_id,
                     mgr,
                 ) {
-                    TravelStep::InProgress => {}
+                    TravelStep::InProgress(note) => {
+                        if let Some(msg) = note {
+                            self.push_log(LogLevel::Info, format!("[Acc nhận: {rid}] {msg}"));
+                            self.status = format!("[Acc nhận: {rid}] {msg}");
+                        }
+                    }
                     TravelStep::Ready => {
                         self.push_log(
                             LogLevel::Info,
@@ -641,7 +666,12 @@ impl TradeCoordinator {
                     self.config.zone_id,
                     mgr,
                 ) {
-                    TravelStep::InProgress => {}
+                    TravelStep::InProgress(note) => {
+                        if let Some(msg) = note {
+                            self.push_log(LogLevel::Info, format!("[Acc gửi: {sid}] {msg}"));
+                            self.status = format!("[Acc gửi: {sid}] {msg}");
+                        }
+                    }
                     TravelStep::Ready => {
                         // Áp sát đúng tọa độ nhân vật Acc nhận
                         mgr.send(
@@ -710,6 +740,14 @@ impl TradeCoordinator {
                     "Đang GD: {sid} -> {rid} (lượt {}/{})",
                     self.sender_turns_done + 1,
                     self.sender_turns_target
+                );
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "[GD: {sid} -> {rid}] Gửi lời mời GD (lượt {}/{})...",
+                        self.sender_turns_done + 1,
+                        self.sender_turns_target
+                    ),
                 );
             }
             CoordPhase::WaitOpen { since } => {
@@ -1098,11 +1136,27 @@ impl TradeCoordinator {
 }
 
 fn normalize_map_name(s: &str) -> String {
-    s.trim()
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for c in s.trim().to_lowercase().chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&c) {
+            continue;
+        }
+        let mapped = match c {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ'
+            | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ'
+            | 'ớ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            'đ' => 'd',
+            _ => c,
+        };
+        out.push(mapped);
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.replace("moori", "mori")
 }
 
 fn map_matches(current: &str, target: &str) -> bool {
@@ -1111,7 +1165,7 @@ fn map_matches(current: &str, target: &str) -> bool {
     !cur.is_empty() && !tgt.is_empty() && (cur == tgt || cur.contains(&tgt) || tgt.contains(&cur))
 }
 
-fn find_capsule_index(maps: &[CapsuleDestination], target: &str) -> Option<u8> {
+fn find_capsule_index(maps: &[CapsuleDestination], target: &str) -> Option<(u8, String)> {
     let tgt = normalize_map_name(target);
     if tgt.is_empty() {
         return None;
@@ -1124,7 +1178,7 @@ fn find_capsule_index(maps: &[CapsuleDestination], target: &str) -> Option<u8> {
                 .enumerate()
                 .find(|(_, d)| normalize_map_name(&d.map_name).contains(&tgt))
         })
-        .and_then(|(i, _)| u8::try_from(i).ok())
+        .and_then(|(i, d)| u8::try_from(i).ok().map(|idx| (idx, d.map_name.clone())))
 }
 
 fn is_fatal_trade_info(text: &str) -> bool {
