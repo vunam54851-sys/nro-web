@@ -294,17 +294,17 @@ pub(super) fn test_account() -> AccountConfig {
 }
 
 #[tokio::test(start_paused = true)]
-async fn action_timer_runs_at_twenty_ms_and_skips_stalled_ticks_without_burst() {
+async fn action_timer_runs_at_five_ms_and_skips_stalled_ticks_without_burst() {
     let mut timer = auto_tick_timer();
     let started = Instant::now();
     timer.tick().await;
     timer.tick().await;
-    assert_eq!(Instant::now() - started, Duration::from_millis(20));
+    assert_eq!(Instant::now() - started, Duration::from_millis(5));
     tokio::time::advance(Duration::from_secs(1)).await;
     timer.tick().await;
     let after_stall = Instant::now();
     timer.tick().await;
-    assert_eq!(Instant::now() - after_stall, Duration::from_millis(20));
+    assert_eq!(Instant::now() - after_stall, Duration::from_millis(5));
 }
 
 async fn start_worker(

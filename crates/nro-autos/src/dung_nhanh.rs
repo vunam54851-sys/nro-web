@@ -88,7 +88,8 @@ impl AutoDungNhanhRunner {
             };
         }
 
-        let delay = cfg.delay_ms.clamp(50, 60_000);
+        let delay = cfg.delay_ms.clamp(5, 60_000);
+        let batch = cfg.batch_size.clamp(1, 4) as usize;
         if self
             .last_use_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < delay)
@@ -129,15 +130,26 @@ impl AutoDungNhanhRunner {
         }
 
         if let Some((idx, item_id, slot)) = chosen {
+            let slot_qty = bag
+                .get(slot)
+                .and_then(|s| s.as_ref())
+                .map_or(0, |it| it.quantity)
+                .max(0) as usize;
+            let send_count = batch.min(slot_qty).max(1);
             self.cursor = (idx + 1) % self.active_items.len().max(1);
             self.last_use_ms = Some(now_ms);
-            self.used_count += 1;
+            self.used_count += send_count as u64;
             let pkt = build_use_item(0, 1, slot as i8, -1);
+            let step = if send_count > 1 {
+                format!("Dùng ID {item_id} ×{send_count} (ô {slot})")
+            } else {
+                format!("Dùng ID {item_id} (ô {slot})")
+            };
             return AutoTickOutput {
-                packets: vec![pkt],
+                packets: vec![pkt; send_count],
                 status: AutoRunStatus::Running {
                     kind: AutoKind::AutoDungNhanh,
-                    step: format!("Dùng ID {item_id} (ô {slot})"),
+                    step,
                     progress: format!("Đã dùng: {}", self.used_count),
                 },
                 stopped: false,
@@ -200,6 +212,7 @@ mod tests {
     fn uses_1581_respecting_delay_and_stops_when_empty() {
         let cfg = AutoDungNhanhConfig {
             delay_ms: 200,
+            batch_size: 1,
             continuous_run: false,
             stop_on_bag_full: true,
             auto_remove_when_empty: false,
@@ -237,6 +250,51 @@ mod tests {
         let runner = AutoDungNhanhRunner::new(&cfg);
         let status = runner.on_server_info("Hành trang đã đầy, không thể nhận thêm", &cfg);
         assert!(matches!(status, Some(AutoRunStatus::Stopped { .. })));
+    }
+
+    #[test]
+    fn supports_five_ms_delay_and_batch_size_capped_by_bag_qty_and_clamped() {
+        let legacy: AutoDungNhanhConfig = serde_json::from_str(r#"{"delay_ms":200}"#).unwrap();
+        assert_eq!(legacy.batch_size, 1);
+
+        let mut cfg = AutoDungNhanhConfig {
+            delay_ms: 0, // clamps to 5ms
+            batch_size: 2,
+            continuous_run: false,
+            stop_on_bag_full: true,
+            auto_remove_when_empty: false,
+            follow_banh: false,
+            item_ids: vec![ITEM_ID_RUONG_HONG_NGOC],
+        };
+        let mut runner = AutoDungNhanhRunner::new(&cfg);
+        let bag = vec![None, make_item(1, ITEM_ID_RUONG_HONG_NGOC, 10)];
+
+        let out1 = runner.tick(1000, false, &bag, &cfg);
+        assert_eq!(out1.packets.len(), 2);
+        assert!(out1.packets.iter().all(|p| p.cmd == -43));
+        assert_eq!(runner.used_count, 2);
+
+        // Chưa đủ 5ms -> không gửi
+        let out_early = runner.tick(1004, false, &bag, &cfg);
+        assert!(out_early.packets.is_empty());
+
+        // Đủ 5ms -> gửi tiếp 2 gói
+        let out2 = runner.tick(1005, false, &bag, &cfg);
+        assert_eq!(out2.packets.len(), 2);
+        assert_eq!(runner.used_count, 4);
+
+        // batch_size > 4 bị clamp về 4, nhưng túi chỉ còn 2 -> chỉ gửi 2
+        cfg.batch_size = 99;
+        let small_bag = vec![None, make_item(1, ITEM_ID_RUONG_HONG_NGOC, 2)];
+        let out3 = runner.tick(1010, false, &small_bag, &cfg);
+        assert_eq!(out3.packets.len(), 2);
+        assert_eq!(runner.used_count, 6);
+
+        // batch_size = 0 bị clamp về 1
+        cfg.batch_size = 0;
+        let out4 = runner.tick(1015, false, &bag, &cfg);
+        assert_eq!(out4.packets.len(), 1);
+        assert_eq!(runner.used_count, 7);
     }
 
     #[test]

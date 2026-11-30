@@ -57,3 +57,14 @@ export function applyFastDelays(draft, fast) {
   }
   return draft;
 }
+export function applyUseSpeedLevel(draft, section, level) {
+  const batch = level === 2 ? 2 : 1;
+  if (section === 'auto_dung_nhanh') {
+    draft.auto_dung_nhanh.delay_ms = 5;
+    draft.auto_dung_nhanh.batch_size = batch;
+  } else if (section === 'auto_gop') {
+    draft.auto_gop.delay_use_banh_ms = 5;
+    draft.auto_gop.use_banh_batch_size = batch;
+  }
+  return draft;
+}

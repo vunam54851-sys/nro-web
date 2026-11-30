@@ -1,4 +1,4 @@
-import {AUTO_NAMES,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem} from './model.mjs';
+import {AUTO_NAMES,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
@@ -127,6 +127,7 @@ function renderSettings(){
   wrap.append(select,E('p',{class:'subtle-note'},'Cấu hình đang xem là bản nháp. Áp dụng cho acc, các acc đã tick, hoặc toàn bộ tài khoản để lưu.'),E('p',{id:'dirty-note',class:'dirty-note'},S.dirty?'Có thay đổi chưa áp dụng':'Đã đồng bộ cấu hình'));
   const section=S.schema.find(v=>v.key===S.section)||S.schema[0];
   if(['auto_mua_nhieu','npc_menu_helper'].includes(section.key))wrap.append(E('div',{class:'action-row'},E('button',{id:'capture-map',disabled:!canCaptureMap(S.detail),onClick:()=>{captureDestination(S.draft,section.key,S.detail);markDirty();renderDetail(true);}},'Lấy map hiện tại')));
+  if(['auto_dung_nhanh','auto_gop'].includes(section.key))wrap.append(E('div',{class:'action-row'},E('button',{onClick:()=>{applyUseSpeedLevel(S.draft,section.key,1);markDirty();renderDetail(true);}},'Mức 1 (5ms × 1 · ~200 gói/s)'),E('button',{onClick:()=>{applyUseSpeedLevel(S.draft,section.key,2);markDirty();renderDetail(true);}},'Mức 2 (5ms × 2 · ~400 gói/s)')));
   if(section.key==='auto_gop')wrap.append(E('p',{class:'subtle-note'},'Gộp tự dùng Capsule VIP 194 về Đảo Kamê (ID 5). Đến đúng map, chờ ổn định 1,5 giây rồi tiếp tục tab/vòng đang chạy.'));
   for(const [index,group]of section.groups.entries()){
     const fields=E('details',{class:'settings-group',...(index===0?{open:''}:{})},E('summary',{},group.title));

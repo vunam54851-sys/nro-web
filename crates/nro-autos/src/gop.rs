@@ -434,28 +434,36 @@ impl GopRunner {
             Phase::Open if now.saturating_sub(self.at) >= 350 => return self.open(now, ctx),
             Phase::Drain
                 if now.saturating_sub(self.at)
-                    >= self.cfg.delay_use_banh_ms.clamp(50, 60_000) as u64 =>
+                    >= self.cfg.delay_use_banh_ms.clamp(5, 60_000) as u64 =>
             {
                 self.at = now;
-                if let Some(packet) = ctx.use_item(self.cfg.target_item_id_banh) {
-                    self.pending_use = Some((
-                        self.cfg.target_item_id_banh,
-                        ctx.count(self.cfg.target_item_id_banh),
-                        now,
-                    ));
-                    return self.output(vec![packet]);
+                let count = ctx.count(self.cfg.target_item_id_banh);
+                if count > 0 {
+                    if let Some(packet) = ctx.use_item(self.cfg.target_item_id_banh) {
+                        let batch =
+                            (self.cfg.use_banh_batch_size.clamp(1, 4) as i64).min(count) as usize;
+                        self.pending_use = Some((self.cfg.target_item_id_banh, count, now));
+                        return self.output(vec![packet; batch]);
+                    }
                 }
                 return self.complete(now);
             }
             Phase::Refill
                 if now.saturating_sub(self.at)
-                    >= self.cfg.delay_use_banh_ms.clamp(50, 60_000) as u64 =>
+                    >= self.cfg.delay_use_banh_ms.clamp(5, 60_000) as u64 =>
             {
                 self.at = now;
                 if self.refill_left > 0 {
-                    if let Some(packet) = ctx.use_item(1581) {
-                        self.pending_use = Some((1581, ctx.count(1581), now));
-                        return self.output(vec![packet]);
+                    let count = ctx.count(1581);
+                    if count > 0 {
+                        if let Some(packet) = ctx.use_item(1581) {
+                            let max_by_left = self.refill_left.min(4) as i64;
+                            let batch = (self.cfg.use_banh_batch_size.clamp(1, 4) as i64)
+                                .min(count)
+                                .min(max_by_left) as usize;
+                            self.pending_use = Some((1581, count, now));
+                            return self.output(vec![packet; batch]);
+                        }
                     }
                 }
                 if self.refill_left > 0 {

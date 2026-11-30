@@ -243,3 +243,43 @@ fn fast_gop_still_waits_for_bag_confirmation_and_resource_errors_stop_fast_mua()
     assert!(out.stopped);
     assert!(out.packets.is_empty());
 }
+
+#[test]
+fn gop_drain_supports_five_ms_delay_and_batch_size_within_bag_and_defaults() {
+    let legacy: AutoGopConfig = serde_json::from_str(r#"{"delay_use_banh_ms":200}"#).unwrap();
+    assert_eq!(legacy.use_banh_batch_size, 1);
+
+    let mut world = World::new();
+    world.item(1337, 5);
+    let mut settings = ToolSettings::default();
+    settings.auto_gop.run_tab = 1;
+    settings.auto_gop.stop_condition_banh = 2;
+    settings.auto_gop.target_item_count_banh = 5;
+    settings.auto_gop.delay_use_banh_ms = 5;
+    settings.auto_gop.use_banh_batch_size = 2;
+    settings.auto_gop.target_workflow_loops = 1;
+
+    let mut runner = AutoRunner::new(AutoKind::AutoGop, &settings).unwrap();
+    runner.tick(0, &world.ctx(), &settings); // Start -> Transition
+    runner.tick(0, &world.ctx(), &settings); // Transition -> Drain (at=0)
+
+    // Chưa đủ 5ms -> chưa bắn
+    assert!(runner.tick(4, &world.ctx(), &settings).packets.is_empty());
+
+    // Đủ 5ms -> bắn 2 gói
+    let out1 = runner.tick(5, &world.ctx(), &settings);
+    assert_eq!(out1.packets.len(), 2);
+
+    // Chưa giảm túi -> bị chặn bởi pending_use
+    assert!(runner.tick(15, &world.ctx(), &settings).packets.is_empty());
+
+    // Server xác nhận giảm còn 1 cái -> bắn tiếp chỉ 1 gói (không vượt quá số lượng túi)
+    world.item(1337, 1);
+    let out2 = runner.tick(16, &world.ctx(), &settings);
+    assert_eq!(out2.packets.len(), 1);
+
+    // Hết bánh -> hoàn tất
+    world.item(1337, 0);
+    let out3 = runner.tick(25, &world.ctx(), &settings);
+    assert!(out3.stopped);
+}

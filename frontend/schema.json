@@ -190,8 +190,16 @@
             "key": "delay_ms",
             "label": "Delay mỗi lượt dùng (ms)",
             "type": "number",
-            "min": 50,
+            "min": 5,
             "max": 60000
+          },
+          {
+            "key": "batch_size",
+            "label": "Số gói mỗi nhịp (1–4)",
+            "type": "number",
+            "min": 1,
+            "max": 4,
+            "help": "Mức 1: 5ms × 1 (~200 gói/s). Mức 2: 5ms × 2 (~400 gói/s)."
           },
           {
             "key": "item_ids",
@@ -430,8 +438,16 @@
             "key": "delay_use_banh_ms",
             "label": "Delay dùng Bánh / tiếp HN (ms)",
             "type": "number",
-            "min": 50,
+            "min": 5,
             "max": 60000
+          },
+          {
+            "key": "use_banh_batch_size",
+            "label": "Số gói dùng Bánh / tiếp HN mỗi nhịp (1–4)",
+            "type": "number",
+            "min": 1,
+            "max": 4,
+            "help": "Mức 1: 5ms × 1 (~200 gói/s). Mức 2: 5ms × 2 (~400 gói/s)."
           },
           {
             "key": "auto_use_ruby_box_banh",

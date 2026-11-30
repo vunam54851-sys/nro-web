@@ -63,7 +63,7 @@ fn record_menu_spy(snap: &mut AccountSnapshot, menu: &nro_protocol::NpcMenuPacke
 }
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
-const AUTO_TICK_PERIOD: Duration = Duration::from_millis(20);
+const AUTO_TICK_PERIOD: Duration = Duration::from_millis(5);
 const NORMAL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const AUTO_RECOVERY_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const AUTO_RECOVERY_RECONNECT_MAX_RETRIES: u32 = 5;

@@ -64,11 +64,11 @@ impl ToolSettings {
     /// intact. Existing valid settings that are faster already stay faster.
     pub fn apply_fast_auto_delays(&mut self) {
         self.auto_mua_nhieu.delay_ms = self.auto_mua_nhieu.delay_ms.clamp(50, 100);
-        self.auto_dung_nhanh.delay_ms = self.auto_dung_nhanh.delay_ms.clamp(50, 100);
+        self.auto_dung_nhanh.delay_ms = self.auto_dung_nhanh.delay_ms.clamp(5, 100);
         let cfg = &mut self.auto_gop;
         cfg.delay_buy_banh_ms = cfg.delay_buy_banh_ms.clamp(50, 200);
         cfg.delay_buy_hn_ms = cfg.delay_buy_hn_ms.clamp(50, 200);
-        cfg.delay_use_banh_ms = cfg.delay_use_banh_ms.clamp(50, 100);
+        cfg.delay_use_banh_ms = cfg.delay_use_banh_ms.clamp(5, 100);
         cfg.delay_diem_ms = cfg.delay_diem_ms.clamp(50, 150);
         cfg.delay_zeno_ms = cfg.delay_zeno_ms.clamp(50, 150);
         cfg.delay_between_tabs_ms = cfg.delay_between_tabs_ms.clamp(50, 150);
@@ -127,6 +127,7 @@ pub struct AutoGopConfig {
     pub stop_condition_banh: i32, // 1: Đủ số lần/hết tài nguyên; 2: Đạt mốc bánh trong túi
     pub target_item_count_banh: i32,
     pub delay_use_banh_ms: i32,
+    pub use_banh_batch_size: u32,
     pub auto_use_ruby_box_banh: bool,
     pub ruby_box_use_quantity_banh: i32,
 
@@ -186,6 +187,7 @@ impl Default for AutoGopConfig {
             stop_condition_banh: 2,
             target_item_count_banh: 2_000_000,
             delay_use_banh_ms: 200,
+            use_banh_batch_size: 1,
             auto_use_ruby_box_banh: false,
             ruby_box_use_quantity_banh: 400_000,
 
@@ -270,6 +272,7 @@ impl Default for AutoMuaNhieuConfig {
 #[serde(default)]
 pub struct AutoDungNhanhConfig {
     pub delay_ms: u64,
+    pub batch_size: u32,
     pub continuous_run: bool,
     pub stop_on_bag_full: bool,
     pub auto_remove_when_empty: bool,
@@ -281,6 +284,7 @@ impl Default for AutoDungNhanhConfig {
     fn default() -> Self {
         Self {
             delay_ms: 200,
+            batch_size: 1,
             continuous_run: false,
             stop_on_bag_full: true,
             auto_remove_when_empty: true,
