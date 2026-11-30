@@ -33,7 +33,7 @@ async function refreshMeta(){
 }
 function acceptWorld(data){
   S.accounts=data.accounts;S.detail=data.detail;S.checked=cleanSelection(S.checked,S.accounts);
-  if(data.trade){S.trade=data.trade;if(!S.tradeDraft||S.trade.running||!S.tradeDirty)S.tradeDraft=clone(data.trade.config);}
+  if(data.trade){S.trade=data.trade;if(!S.tradeDraft||(S.trade.running&&!$('dialog').open)||(!S.tradeDirty&&!$('dialog').open))S.tradeDraft=clone(data.trade.config);}
   if(S.detail && !S.draft)S.draft=clone(S.detail.settings);
   renderRows();renderMetrics();renderDetail();if(S.nav==='trade')renderTrade();$('last-update').textContent=`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`;
 }
@@ -285,30 +285,31 @@ function setNav(target){
   $('trade-view').hidden=target!=='trade';
   if(target==='trade')renderTrade(true);
 }
-async function saveTradeConfig(){
-  if(!S.tradeDraft)return;
-  const res=await api('trade/config',{method:'PUT',body:S.tradeDraft});
+async function saveTradeConfig(nextCfg=S.tradeDraft){
+  if(!nextCfg)return;
+  S.tradeDraft=nextCfg;
+  const res=await api('trade/config',{method:'PUT',body:nextCfg});
   S.trade=res.trade;S.tradeDraft=clone(res.trade.config);S.tradeDirty=false;
   renderTrade(true);
 }
 function pickSendersDialog(){
-  const cfg=S.tradeDraft;if(!cfg)return;
-  const chosen=new Set(cfg.sender_ids);
+  const snapCfg=clone(S.tradeDraft||S.trade?.config);if(!snapCfg)return;
+  const chosen=new Set(snapCfg.sender_ids);
   const list=E('div',{class:'dialog-form'});
   for(const acc of S.accounts){
-    if(acc.id===cfg.receiver_id)continue;
+    if(acc.id===snapCfg.receiver_id)continue;
     const cb=E('input',{type:'checkbox',checked:chosen.has(acc.id),onChange:e=>{e.target.checked?chosen.add(acc.id):chosen.delete(acc.id);}});
     list.append(E('label',{class:'check'},cb,`${acc.id} · ${acc.name} (${acc.online?'Online':'Offline'} · 1581: ${fmt(acc.ruby)})`));
   }
-  const ordered=()=>[...cfg.sender_ids.filter(id=>chosen.has(id)),...[...chosen].filter(id=>!cfg.sender_ids.includes(id))];
-  list.append(E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'button',class:'primary',onClick:()=>perform(async()=>{cfg.sender_ids=ordered();S.tradeDirty=true;await saveTradeConfig();$('dialog').close();toast(`Đã chọn ${cfg.sender_ids.length} acc gửi vào hàng chờ`);})},'Lưu hàng chờ')));
+  const ordered=()=>[...snapCfg.sender_ids.filter(id=>chosen.has(id)),...[...chosen].filter(id=>!snapCfg.sender_ids.includes(id))];
+  list.append(E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'button',class:'primary',onClick:()=>perform(async()=>{const next=clone(S.tradeDraft||snapCfg);next.sender_ids=ordered();S.tradeDirty=true;await saveTradeConfig(next);$('dialog').close();toast(`Đã chọn ${next.sender_ids.length} acc gửi vào hàng chờ`);})},'Lưu hàng chờ')));
   openDialog('Chọn các Acc giao dịch (Hàng chờ)',list);
 }
 function pickReceiverDialog(){
-  const cfg=S.tradeDraft;if(!cfg)return;
+  const snapCfg=clone(S.tradeDraft||S.trade?.config);if(!snapCfg)return;
   const list=E('div',{class:'dialog-form'});
   for(const acc of S.accounts){
-    list.append(E('div',{class:'list-item'},E('div',{},E('p',{},`${acc.id} · ${acc.name}`),E('small',{},`${acc.online?'Online':'Offline'} · ${acc.map} · 1581: ${fmt(acc.ruby)}`)),E('button',{class:cfg.receiver_id===acc.id?'primary':'',onClick:()=>perform(async()=>{cfg.receiver_id=acc.id;cfg.sender_ids=cfg.sender_ids.filter(id=>id!==acc.id);S.tradeDirty=true;await saveTradeConfig();$('dialog').close();toast(`Đã chọn Acc nhận: ${acc.id}`);})},cfg.receiver_id===acc.id?'Đang chọn':'Chọn')));
+    list.append(E('div',{class:'list-item'},E('div',{},E('p',{},`${acc.id} · ${acc.name}`),E('small',{},`${acc.online?'Online':'Offline'} · ${acc.map} · 1581: ${fmt(acc.ruby)}`)),E('button',{type:'button',class:snapCfg.receiver_id===acc.id?'primary':'',onClick:()=>perform(async()=>{const next=clone(S.tradeDraft||snapCfg);next.receiver_id=acc.id;next.sender_ids=next.sender_ids.filter(id=>id!==acc.id);S.tradeDirty=true;await saveTradeConfig(next);$('dialog').close();toast(`Đã chọn Acc nhận: ${acc.id}`);})},snapCfg.receiver_id===acc.id?'Đang chọn':'Chọn')));
   }
   openDialog('Chọn 1 Acc nhận giao dịch',list);
 }
@@ -326,15 +327,15 @@ function renderTrade(force=false){
     const acc=S.accounts.find(a=>a.id===id);
     const qty=live?live.item_qty:(cfg.item_id===1581?(acc?.ruby||0):cfg.item_id===459?(acc?.coupon||0):0);
     const turns=live&&!S.tradeDirty?live.turns:computeTradeTurns(qty,cfg.keep_qty,cfg.qty_per_trade);
-    const move=dir=>perform(async()=>{const ni=idx+dir;if(ni<0||ni>=cfg.sender_ids.length)return;[cfg.sender_ids[idx],cfg.sender_ids[ni]]=[cfg.sender_ids[ni],cfg.sender_ids[idx]];S.tradeDirty=true;await saveTradeConfig();});
-    const remove=()=>perform(async()=>{cfg.sender_ids.splice(idx,1);S.tradeDirty=true;await saveTradeConfig();});
+    const move=dir=>perform(async()=>{const next=clone(S.tradeDraft||cfg);const ni=idx+dir;if(ni<0||ni>=next.sender_ids.length)return;[next.sender_ids[idx],next.sender_ids[ni]]=[next.sender_ids[ni],next.sender_ids[idx]];S.tradeDirty=true;await saveTradeConfig(next);});
+    const remove=()=>perform(async()=>{const next=clone(S.tradeDraft||cfg);next.sender_ids.splice(idx,1);S.tradeDirty=true;await saveTradeConfig(next);});
     return E('div',{class:`trade-queue-row${live?.active?' active':''}`},
       E('div',{},E('strong',{},`${idx+1}. ${id}`),E('span',{class:'muted'},` (${live?.char_name||acc?.name||id}) — `),E('strong',{},`Số lượt: ${turns}`),E('small',{class:'muted'},` · Túi: ${fmt(qty)}`)),
       E('div',{class:'action-row'},E('button',{disabled:locked||idx===0,onClick:()=>move(-1)},'▲'),E('button',{disabled:locked||idx===cfg.sender_ids.length-1,onClick:()=>move(1)},'▼'),E('button',{class:'danger-text',disabled:locked,onClick:remove},'✕')));
   });
   const leftCol=E('div',{class:'trade-col'},
     E('div',{class:'trade-col-head'},E('h3',{},`Acc giao dịch (Hàng chờ: ${cfg.sender_ids.length})`),E('div',{class:'action-row'},
-      E('button',{disabled:locked||!S.checked.size,onClick:()=>perform(async()=>{const ids=[...S.checked].filter(id=>id!==cfg.receiver_id);cfg.sender_ids=[...new Set([...cfg.sender_ids,...ids])];S.tradeDirty=true;await saveTradeConfig();toast(`Đã thêm ${ids.length} acc tick vào hàng chờ`);})},'Lấy các acc đã tick'),
+      E('button',{disabled:locked||!S.checked.size,onClick:()=>perform(async()=>{const next=clone(S.tradeDraft||cfg);const ids=[...S.checked].filter(id=>id!==next.receiver_id);next.sender_ids=[...new Set([...next.sender_ids,...ids])];S.tradeDirty=true;await saveTradeConfig(next);toast(`Đã thêm ${ids.length} acc tick vào hàng chờ`);})},'Lấy các acc đã tick'),
       E('button',{disabled:locked,onClick:()=>pickSendersDialog()},'Chọn từ DS'))),
     E('div',{class:'trade-queue-list'},...(queueRows.length?queueRows:[E('p',{class:'subtle-note'},'Chưa chọn acc giao dịch nào. Bấm "Chọn từ DS" hoặc tick acc ở tab Tài khoản rồi bấm "Lấy các acc đã tick".')])));
 
