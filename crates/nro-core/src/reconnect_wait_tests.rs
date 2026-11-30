@@ -264,6 +264,8 @@ fn temporary_server_dialogs_retry_but_bad_password_locked_and_unknown_dialogs_st
         "Vui long cho 5s",
         "Tài khoản đang đăng nhập, vui lòng thử lại sau",
         "Vui lòng thử lại",
+        "Ai đó đã vô acc bạn :3 (Đã ngắt phiên cũ, vui lòng đăng nhập lại!)",
+        "Da ngat phien cu, vui long dang nhap lai!",
     ] {
         assert!(retryable_login_dialog(text), "{text}");
     }
@@ -274,6 +276,7 @@ fn temporary_server_dialogs_retry_but_bad_password_locked_and_unknown_dialogs_st
         "Tài khoản bị khóa trong lúc bảo trì",
         "Invalid password; server busy",
         "Sai mật khẩu, vui lòng chờ 1s",
+        "Sai mật khẩu, vui lòng đăng nhập lại",
         "Lỗi khác",
     ] {
         assert!(!retryable_login_dialog(text), "{text}");

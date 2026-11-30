@@ -117,6 +117,12 @@ fn retryable_login_dialog(text: &str) -> bool {
         "dang dang nhap",
         "vui lòng thử lại",
         "vui long thu lai",
+        "đã ngắt phiên cũ",
+        "da ngat phien cu",
+        "vui lòng đăng nhập lại",
+        "vui long dang nhap lai",
+        "đăng nhập lại",
+        "dang nhap lai",
     ]
     .iter()
     .any(|part| lower.contains(part))
