@@ -270,16 +270,27 @@ fn gop_drain_supports_five_ms_delay_and_batch_size_within_bag_and_defaults() {
     let out1 = runner.tick(5, &world.ctx(), &settings);
     assert_eq!(out1.packets.len(), 2);
 
-    // Chưa giảm túi -> bị chặn bởi pending_use
-    assert!(runner.tick(15, &world.ctx(), &settings).packets.is_empty());
+    // Chế độ nhanh (5ms / batch > 1) bắn nối tiếp không bị kẹt bởi ping trước khi -36 về
+    let out_pipelined = runner.tick(10, &world.ctx(), &settings);
+    assert_eq!(out_pipelined.packets.len(), 2);
 
-    // Server xác nhận giảm còn 1 cái -> bắn tiếp chỉ 1 gói (không vượt quá số lượng túi)
+    // Server xác nhận giảm còn 1 cái -> reset watchdog và bắn tiếp chỉ 1 gói (không vượt túi)
     world.item(1337, 1);
-    let out2 = runner.tick(16, &world.ctx(), &settings);
+    let out2 = runner.tick(15, &world.ctx(), &settings);
     assert_eq!(out2.packets.len(), 1);
 
-    // Hết bánh -> hoàn tất
+    // Nếu 3.5s liền server không cập nhật túi -> tự dừng an toàn
+    let out_stall = runner.tick(3520, &world.ctx(), &settings);
+    assert!(out_stall.stopped);
+    assert!(out_stall.packets.is_empty());
+
+    // Khi túi về 0 -> hoàn tất
+    let mut runner2 = AutoRunner::new(AutoKind::AutoGop, &settings).unwrap();
+    world.item(1337, 5);
+    runner2.tick(0, &world.ctx(), &settings);
+    runner2.tick(0, &world.ctx(), &settings);
+    assert_eq!(runner2.tick(5, &world.ctx(), &settings).packets.len(), 2);
     world.item(1337, 0);
-    let out3 = runner.tick(25, &world.ctx(), &settings);
+    let out3 = runner2.tick(10, &world.ctx(), &settings);
     assert!(out3.stopped);
 }

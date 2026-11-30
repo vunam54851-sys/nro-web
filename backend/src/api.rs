@@ -478,7 +478,7 @@ async fn websocket(
         ))?;
     Ok(upgrade.max_message_size(4096).on_upgrade(move |mut socket| async move {
         let mut selected: Option<String> = None;
-        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        let mut timer = tokio::time::interval(Duration::from_millis(200));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut previous = String::new();
         loop {

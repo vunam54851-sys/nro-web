@@ -38,6 +38,7 @@ pub struct GopRunner {
     buy_type: i8,
     points: Option<i64>,
     refill_left: u64,
+    in_flight: u64,
     pending_use: Option<(i32, i64, u64)>,
     enable_attempts: u8,
     resume_bulk_until: Option<u64>,
@@ -93,6 +94,7 @@ impl GopRunner {
             buy_type: 3,
             points: None,
             refill_left: 0,
+            in_flight: 0,
             pending_use: None,
             enable_attempts: 0,
             resume_bulk_until: None,
@@ -119,6 +121,7 @@ impl GopRunner {
         self.at = now;
         self.retries = 0;
         self.enable_attempts = 0;
+        self.in_flight = 0;
         if let Some((id, before, _)) = self.pending_use {
             // Compare with the fresh full bag from login. Do not subtract the
             // same acknowledged use twice, or carry an old timeout forward.
@@ -277,6 +280,7 @@ impl GopRunner {
         self.points = None;
         self.buy_type = 3;
         self.pending_use = None;
+        self.in_flight = 0;
         if tab == 1
             && self.cfg.stop_condition_banh == 2
             && ctx.count(self.cfg.target_item_id_banh)
@@ -360,6 +364,10 @@ impl GopRunner {
         out.packets = packets;
         out
     }
+    fn pipelined_use_mode(&self) -> bool {
+        self.cfg.delay_use_banh_ms < 50 || self.cfg.use_banh_batch_size > 1
+    }
+
     pub fn tick(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
         if let Some(until) = self.resume_bulk_until {
             if now < until {
@@ -367,18 +375,29 @@ impl GopRunner {
             }
             self.resume_bulk_until = None;
         }
+        let pipelined = self.pipelined_use_mode();
         if let Some((id, before, at)) = self.pending_use {
-            if ctx.count(id) < before {
-                self.pending_use = None;
+            let current = ctx.count(id);
+            if current < before {
                 if self.phase == Phase::Refill {
-                    self.refill_left = self
-                        .refill_left
-                        .saturating_sub((before - ctx.count(id)) as u64);
+                    let used = (before - current) as u64;
+                    self.refill_left = self.refill_left.saturating_sub(used);
+                    self.in_flight = self.in_flight.saturating_sub(used);
                 }
                 self.progress = true;
+                if pipelined
+                    && current > 0
+                    && (self.phase == Phase::Drain
+                        || (self.phase == Phase::Refill && self.refill_left > 0))
+                {
+                    self.pending_use = Some((id, current, now));
+                } else {
+                    self.pending_use = None;
+                    self.in_flight = 0;
+                }
             } else if now.saturating_sub(at) >= 3500 {
                 return self.stop("Không nhận được cập nhật hành trang sau khi dùng vật phẩm; dừng để tránh gửi lặp.");
-            } else {
+            } else if !pipelined {
                 return self.output(vec![]);
             }
         }
@@ -442,10 +461,13 @@ impl GopRunner {
                     if let Some(packet) = ctx.use_item(self.cfg.target_item_id_banh) {
                         let batch =
                             (self.cfg.use_banh_batch_size.clamp(1, 4) as i64).min(count) as usize;
-                        self.pending_use = Some((self.cfg.target_item_id_banh, count, now));
+                        if self.pending_use.is_none() {
+                            self.pending_use = Some((self.cfg.target_item_id_banh, count, now));
+                        }
                         return self.output(vec![packet; batch]);
                     }
                 }
+                self.pending_use = None;
                 return self.complete(now);
             }
             Phase::Refill
@@ -453,23 +475,38 @@ impl GopRunner {
                     >= self.cfg.delay_use_banh_ms.clamp(5, 60_000) as u64 =>
             {
                 self.at = now;
-                if self.refill_left > 0 {
-                    let count = ctx.count(1581);
-                    if count > 0 {
-                        if let Some(packet) = ctx.use_item(1581) {
-                            let max_by_left = self.refill_left.min(4) as i64;
-                            let batch = (self.cfg.use_banh_batch_size.clamp(1, 4) as i64)
-                                .min(count)
-                                .min(max_by_left) as usize;
-                            self.pending_use = Some((1581, count, now));
-                            return self.output(vec![packet; batch]);
-                        }
-                    }
+                if self.refill_left == 0 {
+                    self.pending_use = None;
+                    self.in_flight = 0;
+                    return self.buy(now);
                 }
-                if self.refill_left > 0 {
+                let count = ctx.count(1581);
+                if count <= 0 {
+                    self.pending_use = None;
+                    self.in_flight = 0;
                     return self.stop("Hết Rương Hồng Ngọc khi tiếp tài nguyên Tab Bánh");
                 }
-                return self.buy(now);
+                let budget = if pipelined {
+                    self.refill_left.saturating_sub(self.in_flight)
+                } else {
+                    self.refill_left
+                };
+                if budget == 0 {
+                    return self.output(vec![]);
+                }
+                if let Some(packet) = ctx.use_item(1581) {
+                    let batch = (self.cfg.use_banh_batch_size.clamp(1, 4) as u64)
+                        .min(count as u64)
+                        .min(budget) as usize;
+                    if self.pending_use.is_none() {
+                        self.pending_use = Some((1581, count, now));
+                    }
+                    if pipelined {
+                        self.in_flight = self.in_flight.saturating_add(batch as u64);
+                    }
+                    return self.output(vec![packet; batch]);
+                }
+                return self.stop("Hết Rương Hồng Ngọc khi tiếp tài nguyên Tab Bánh");
             }
             Phase::HnUse if now.saturating_sub(self.at) >= self.delay() => {
                 if let Some(packet) = ctx.use_item(self.cfg.target_item_id_hn) {

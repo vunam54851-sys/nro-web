@@ -329,6 +329,7 @@ pub fn spawn_account_worker(
                     frame = frame_rx.recv() => {
                         match frame {
                             Some(Ok(msg)) => {
+                                let was_ready = session_ready(&snap);
                                 let out_packets = handle_server_message(
                                     &msg,
                                     &mut cipher,
@@ -362,7 +363,13 @@ pub fn spawn_account_worker(
                                     }
                                     session_alive = false;
                                 }
-                                let _ = state_tx.send(snap.clone());
+                                if !was_ready
+                                    || !session_ready(&snap)
+                                    || !session_alive
+                                    || matches!(msg.cmd, 32 | 33 | -44 | -125 | -17 | -16 | -24 | -26)
+                                {
+                                    let _ = state_tx.send(snap.clone());
+                                }
                             }
                             Some(Err(e)) => {
                                 snap.push_log(LogLevel::Warn, format!("Ngắt kết nối: {e}"));
