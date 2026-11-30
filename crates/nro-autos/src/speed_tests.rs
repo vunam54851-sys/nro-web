@@ -294,3 +294,54 @@ fn gop_drain_supports_five_ms_delay_and_batch_size_within_bag_and_defaults() {
     let out3 = runner2.tick(10, &world.ctx(), &settings);
     assert!(out3.stopped);
 }
+
+#[test]
+fn gop_pipeline_buy_sends_buy_and_input_together_and_ignores_late_form() {
+    let legacy: AutoGopConfig = serde_json::from_str(r#"{"delay_buy_banh_ms":600}"#).unwrap();
+    assert!(!legacy.pipeline_buy_banh_hn);
+
+    let world = World::new();
+    let mut settings = ToolSettings::default();
+    settings.auto_gop.run_tab = 1;
+    settings.auto_gop.stop_condition_banh = 1;
+    settings.auto_gop.target_batches_banh = 2;
+    settings.auto_gop.batch_qty_banh = 1000;
+    settings.auto_gop.delay_buy_banh_ms = 520;
+    settings.auto_gop.pipeline_buy_banh_hn = true;
+    settings.auto_gop.auto_chat_mua_nhieu = false;
+
+    let mut runner = AutoRunner::new(AutoKind::AutoGop, &settings).unwrap();
+    runner.tick(0, &world.ctx(), &settings);
+    runner.tick(1, &world.ctx(), &settings);
+    runner.on_event(2, &world.ctx(), AutoEvent::Menu(&menu(92, &["Cửa hàng"])), &settings);
+    let mut items = shop();
+    items.tabs[0].items[0].as_mut().unwrap().template_id = 1337;
+    let out1 = runner.on_event(3, &world.ctx(), AutoEvent::Shop(&items), &settings);
+    assert_eq!(
+        out1.packets,
+        vec![
+            build_buy_item(3, 1337, 0),
+            build_client_input(&["1000"]),
+        ]
+    );
+    assert!(!out1.stopped);
+
+    // Form -125 đến trễ từ server bị bỏ qua an toàn
+    let late = runner.on_event(100, &world.ctx(), AutoEvent::Input(&input()), &settings);
+    assert!(late.packets.is_empty());
+    assert!(!late.stopped);
+
+    // Chưa đủ 520ms -> chưa bắn đợt 2
+    assert!(runner.tick(522, &world.ctx(), &settings).packets.is_empty());
+
+    // Đủ 520ms -> bắn đợt 2 (gồm cả 6 + -125) và hoàn tất đủ 2 đợt
+    let out2 = runner.tick(523, &world.ctx(), &settings);
+    assert_eq!(
+        out2.packets,
+        vec![
+            build_buy_item(3, 1337, 0),
+            build_client_input(&["1000"]),
+        ]
+    );
+    assert!(out2.stopped);
+}

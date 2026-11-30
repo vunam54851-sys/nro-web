@@ -307,13 +307,14 @@ impl GopRunner {
         }
     }
     fn buy(&mut self, now: u64) -> AutoTickOutput {
+        let buy_pkt = build_buy_item(self.buy_type, self.item_id() as i16, 0);
+        if self.cfg.pipeline_buy_banh_hn && self.tab <= 2 {
+            let input_pkt = build_client_input(&[&self.quantity().to_string()]);
+            return self.batch_done(now, vec![buy_pkt, input_pkt]);
+        }
         self.phase = Phase::Input;
         self.at = now;
-        self.output(vec![build_buy_item(
-            self.buy_type,
-            self.item_id() as i16,
-            0,
-        )])
+        self.output(vec![buy_pkt])
     }
     fn batch_done(&mut self, now: u64, packets: Vec<Message>) -> AutoTickOutput {
         self.batches += 1;

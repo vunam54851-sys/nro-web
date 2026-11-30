@@ -108,6 +108,7 @@ pub struct AutoGopConfig {
     // Tab 0: Chung
     pub hide_ui: bool,
     pub auto_chat_mua_nhieu: bool,
+    pub pipeline_buy_banh_hn: bool,
     pub enable_banh: bool,
     pub order_banh: i32,
     pub enable_diem: bool,
@@ -169,6 +170,7 @@ impl Default for AutoGopConfig {
             run_tab: 0,
             hide_ui: true,
             auto_chat_mua_nhieu: true,
+            pipeline_buy_banh_hn: false,
             enable_banh: true,
             order_banh: 1,
             enable_diem: true,

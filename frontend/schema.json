@@ -316,6 +316,11 @@
             "type": "boolean"
           },
           {
+            "key": "pipeline_buy_banh_hn",
+            "label": "Gửi thẳng mua Bánh/HN không chờ ô nhập (bỏ ping)",
+            "type": "boolean"
+          },
+          {
             "key": "enable_banh",
             "label": "Bật Bánh",
             "type": "boolean"

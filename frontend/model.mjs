@@ -68,3 +68,9 @@ export function applyUseSpeedLevel(draft, section, level) {
   }
   return draft;
 }
+export function applyFastGopBuy(draft) {
+  draft.auto_gop.delay_buy_banh_ms = 520;
+  draft.auto_gop.delay_buy_hn_ms = 520;
+  draft.auto_gop.pipeline_buy_banh_hn = true;
+  return draft;
+}
