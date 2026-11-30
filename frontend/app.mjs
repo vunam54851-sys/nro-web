@@ -1,8 +1,8 @@
-import {AUTO_NAMES,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem} from './model.mjs';
+import {AUTO_NAMES,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
-const S={meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',draft:null,dirty:false,section:'general',socket:null,retry:null,retryMs:1000,loggedIn:false,pending:false,csrf:'',token:sessionStorage.getItem('nro_session_token')||'',schema:[],logFollow:true,renderKey:null};
+const S={meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,socket:null,retry:null,retryMs:1000,loggedIn:false,pending:false,csrf:'',token:sessionStorage.getItem('nro_session_token')||'',schema:[],logFollow:true,renderKey:null};
 
 function E(tag,attrs={},...children){
   const el=document.createElement(tag);
@@ -33,8 +33,9 @@ async function refreshMeta(){
 }
 function acceptWorld(data){
   S.accounts=data.accounts;S.detail=data.detail;S.checked=cleanSelection(S.checked,S.accounts);
+  if(data.trade){S.trade=data.trade;if(!S.tradeDraft||S.trade.running||!S.tradeDirty)S.tradeDraft=clone(data.trade.config);}
   if(S.detail && !S.draft)S.draft=clone(S.detail.settings);
-  renderRows();renderMetrics();renderDetail();$('last-update').textContent=`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`;
+  renderRows();renderMetrics();renderDetail();if(S.nav==='trade')renderTrade();$('last-update').textContent=`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`;
 }
 async function loadWorld(){acceptWorld(await api(`world${S.selected?`?account=${encodeURIComponent(S.selected)}`:''}`));}
 async function enter(){await refreshMeta();S.loggedIn=true;$('login-view').hidden=true;$('app-view').hidden=false;await loadWorld();connectSocket();}
@@ -275,7 +276,117 @@ $('filters').addEventListener('click',event=>{const button=event.target.closest(
 $('check-all').addEventListener('change',event=>{for(const account of visibleAccounts(S.accounts,S.filter,S.search))event.target.checked?S.checked.add(account.id):S.checked.delete(account.id);renderRows();});
 $('detail-tabs').addEventListener('click',event=>{const button=event.target.closest('[data-tab]');if(button)changeTab(button.dataset.tab);});
 document.querySelectorAll('[data-bulk]').forEach(button=>button.addEventListener('click',()=>perform(async()=>{const ids=[...S.checked],action=button.dataset.bulk;if(action==='delete')await removeAccounts(ids);else{await send(action,ids,action==='start'?{kind:$('bulk-auto').value}:{});toast(`Đã gửi lệnh cho ${ids.length} acc`);}})));
-document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>{({presets:presetsDialog,servers:serversDialog,guide:guideDialog,dashboard:()=>{}})[button.dataset.nav]();}));
+const TRADE_ITEMS=[[1581,'Hộp HN SS (1581)'],[1337,'Bánh Thập Cẩm (1337)'],[459,'Phiếu Giảm Giá (459)'],[1583,'Vé Zeno (1583)']];
+const TRADE_MAPS=['Làng Mori','Đảo Kamê','Làng Aru','Làng Kakarot','Siêu thị'];
+function setNav(target){
+  S.nav=target;
+  document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===target));
+  $('dashboard-view').hidden=target!=='dashboard';
+  $('trade-view').hidden=target!=='trade';
+  if(target==='trade')renderTrade(true);
+}
+async function saveTradeConfig(){
+  if(!S.tradeDraft)return;
+  const res=await api('trade/config',{method:'PUT',body:S.tradeDraft});
+  S.trade=res.trade;S.tradeDraft=clone(res.trade.config);S.tradeDirty=false;
+  renderTrade(true);
+}
+function pickSendersDialog(){
+  const cfg=S.tradeDraft;if(!cfg)return;
+  const chosen=new Set(cfg.sender_ids);
+  const list=E('div',{class:'dialog-form'});
+  for(const acc of S.accounts){
+    if(acc.id===cfg.receiver_id)continue;
+    const cb=E('input',{type:'checkbox',checked:chosen.has(acc.id),onChange:e=>{e.target.checked?chosen.add(acc.id):chosen.delete(acc.id);}});
+    list.append(E('label',{class:'check'},cb,`${acc.id} · ${acc.name} (${acc.online?'Online':'Offline'} · 1581: ${fmt(acc.ruby)})`));
+  }
+  const ordered=()=>[...cfg.sender_ids.filter(id=>chosen.has(id)),...[...chosen].filter(id=>!cfg.sender_ids.includes(id))];
+  list.append(E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'button',class:'primary',onClick:()=>perform(async()=>{cfg.sender_ids=ordered();S.tradeDirty=true;await saveTradeConfig();$('dialog').close();toast(`Đã chọn ${cfg.sender_ids.length} acc gửi vào hàng chờ`);})},'Lưu hàng chờ')));
+  openDialog('Chọn các Acc giao dịch (Hàng chờ)',list);
+}
+function pickReceiverDialog(){
+  const cfg=S.tradeDraft;if(!cfg)return;
+  const list=E('div',{class:'dialog-form'});
+  for(const acc of S.accounts){
+    list.append(E('div',{class:'list-item'},E('div',{},E('p',{},`${acc.id} · ${acc.name}`),E('small',{},`${acc.online?'Online':'Offline'} · ${acc.map} · 1581: ${fmt(acc.ruby)}`)),E('button',{class:cfg.receiver_id===acc.id?'primary':'',onClick:()=>perform(async()=>{cfg.receiver_id=acc.id;cfg.sender_ids=cfg.sender_ids.filter(id=>id!==acc.id);S.tradeDirty=true;await saveTradeConfig();$('dialog').close();toast(`Đã chọn Acc nhận: ${acc.id}`);})},cfg.receiver_id===acc.id?'Đang chọn':'Chọn')));
+  }
+  openDialog('Chọn 1 Acc nhận giao dịch',list);
+}
+function renderTrade(force=false){
+  const root=$('trade-view');if(!root||root.hidden)return;
+  if(!force && root.contains(document.activeElement) && ['INPUT','SELECT'].includes(document.activeElement.tagName))return;
+  const t=S.trade||{running:false,status:'Chưa chạy',queue_items:[],receiver_info:null,total_trades_done:0,total_items_traded:0,logs:[]};
+  const cfg=S.tradeDraft||(t.config?clone(t.config):{sender_ids:[],receiver_id:null,item_id:1581,keep_qty:400000,qty_per_trade:200000,delay_between_trades_ms:5500,delay_lock_accept_ms:300,map_name:'Làng Mori',zone_id:5,resume_auto:true});
+  S.tradeDraft=cfg;
+  const locked=Boolean(t.running);
+
+  // Khối trên: 2 cột (Acc giao dịch | Acc nhận GD)
+  const queueRows=cfg.sender_ids.map((id,idx)=>{
+    const live=t.queue_items?.find(r=>r.account_id===id);
+    const acc=S.accounts.find(a=>a.id===id);
+    const qty=live?live.item_qty:(cfg.item_id===1581?(acc?.ruby||0):cfg.item_id===459?(acc?.coupon||0):0);
+    const turns=live&&!S.tradeDirty?live.turns:computeTradeTurns(qty,cfg.keep_qty,cfg.qty_per_trade);
+    const move=dir=>perform(async()=>{const ni=idx+dir;if(ni<0||ni>=cfg.sender_ids.length)return;[cfg.sender_ids[idx],cfg.sender_ids[ni]]=[cfg.sender_ids[ni],cfg.sender_ids[idx]];S.tradeDirty=true;await saveTradeConfig();});
+    const remove=()=>perform(async()=>{cfg.sender_ids.splice(idx,1);S.tradeDirty=true;await saveTradeConfig();});
+    return E('div',{class:`trade-queue-row${live?.active?' active':''}`},
+      E('div',{},E('strong',{},`${idx+1}. ${id}`),E('span',{class:'muted'},` (${live?.char_name||acc?.name||id}) — `),E('strong',{},`Số lượt: ${turns}`),E('small',{class:'muted'},` · Túi: ${fmt(qty)}`)),
+      E('div',{class:'action-row'},E('button',{disabled:locked||idx===0,onClick:()=>move(-1)},'▲'),E('button',{disabled:locked||idx===cfg.sender_ids.length-1,onClick:()=>move(1)},'▼'),E('button',{class:'danger-text',disabled:locked,onClick:remove},'✕')));
+  });
+  const leftCol=E('div',{class:'trade-col'},
+    E('div',{class:'trade-col-head'},E('h3',{},`Acc giao dịch (Hàng chờ: ${cfg.sender_ids.length})`),E('div',{class:'action-row'},
+      E('button',{disabled:locked||!S.checked.size,onClick:()=>perform(async()=>{const ids=[...S.checked].filter(id=>id!==cfg.receiver_id);cfg.sender_ids=[...new Set([...cfg.sender_ids,...ids])];S.tradeDirty=true;await saveTradeConfig();toast(`Đã thêm ${ids.length} acc tick vào hàng chờ`);})},'Lấy các acc đã tick'),
+      E('button',{disabled:locked,onClick:()=>pickSendersDialog()},'Chọn từ DS'))),
+    E('div',{class:'trade-queue-list'},...(queueRows.length?queueRows:[E('p',{class:'subtle-note'},'Chưa chọn acc giao dịch nào. Bấm "Chọn từ DS" hoặc tick acc ở tab Tài khoản rồi bấm "Lấy các acc đã tick".')])));
+
+  const recv=t.receiver_info;
+  const rightCol=E('div',{class:'trade-col'},
+    E('div',{class:'trade-col-head'},E('h3',{},'Acc nhận GD'),E('button',{disabled:locked,onClick:()=>pickReceiverDialog()},'Chọn acc')),
+    recv?E('div',{class:'trade-queue-row active'},E('div',{},E('strong',{},`1. ${recv.account_id}`),E('span',{class:'muted'},` (${recv.char_name})`),E('div',{class:'muted'},`${recv.online?'Online':'Offline'} · ${recv.map_zone} · Item ${cfg.item_id}: ${fmt(recv.item_qty)}`))):E('p',{class:'subtle-note'},'Chưa chọn Acc nhận giao dịch (chỉ chọn 1 acc).'));
+
+  // Khối giữa: Cấu hình
+  const itemSelect=E('select',{disabled:locked,onChange:e=>{const v=Number(e.target.value);if(v>=0){cfg.item_id=v;S.tradeDirty=true;renderTrade(true);}}},
+    ...TRADE_ITEMS.map(([id,label])=>E('option',{value:String(id),selected:cfg.item_id===id},label)),
+    E('option',{value:'-1',selected:!TRADE_ITEMS.some(([id])=>id===cfg.item_id)},'ID tùy chỉnh…'));
+  const numInput=(key,min,max)=>E('input',{type:'number',min,max,step:1,disabled:locked,value:cfg[key],onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){cfg[key]=Math.trunc(v);S.tradeDirty=true;}}});
+  const mapInput=E('input',{type:'text',list:'trade-map-list',disabled:locked,value:cfg.map_name,onInput:e=>{cfg.map_name=e.target.value;S.tradeDirty=true;}});
+  const mapList=E('datalist',{id:'trade-map-list'},...TRADE_MAPS.map(m=>E('option',{value:m})));
+  const resumeCheck=E('input',{type:'checkbox',disabled:locked,checked:cfg.resume_auto,onChange:e=>{cfg.resume_auto=e.target.checked;S.tradeDirty=true;}});
+
+  const formGrid=E('div',{class:'trade-form-grid'},
+    E('label',{class:'field'},E('span',{},'Chọn Items nhanh'),itemSelect),
+    E('label',{class:'field'},E('span',{},'Hoặc nhập ID Item'),numInput('item_id',0,32767)),
+    E('label',{class:'field'},E('span',{},'Nhập số giữ lại trong túi'),numInput('keep_qty',0,2000000000),E('small',{},'Số lượt = floor((Túi - Giữ lại) / SL mỗi lần)')),
+    E('label',{class:'field'},E('span',{},'Số lượng / lần GD'),numInput('qty_per_trade',1,2000000000)),
+    E('label',{class:'field'},E('span',{},'Delay mỗi lượt (ms)'),numInput('delay_between_trades_ms',200,60000)),
+    E('label',{class:'field'},E('span',{},'Delay Khóa & XN (ms)'),numInput('delay_lock_accept_ms',50,10000)),
+    E('label',{class:'field'},E('span',{},'Map giao dịch (Capsule VIP 194)'),mapInput,mapList),
+    E('label',{class:'field'},E('span',{},'Khu'),numInput('zone_id',0,99)),
+    E('label',{class:'field checkbox'},resumeCheck,E('span',{},'Quay lại Auto cũ sau khi GD xong')));
+
+  // Khối dưới: 3 cột (Chạy/Dừng | Log GD | Thống kê Nhận GD)
+  const runBox=E('div',{class:'trade-run-box'},
+    E('button',{class:`trade-run-btn ${locked?'danger':'primary'}`,onClick:()=>perform(async()=>{
+      if(locked){const res=await api('trade/stop',{method:'POST'});S.trade=res.trade;toast('Đã dừng Auto Giao Dịch');}
+      else{await saveTradeConfig();const res=await api('trade/start',{method:'POST'});S.trade=res.trade;toast('Đã bắt đầu Auto Giao Dịch');}
+      renderTrade(true);
+    })},locked?'Dừng Auto GD':'Chạy Auto GD'),
+    E('button',{disabled:locked||!S.tradeDirty,onClick:()=>perform(async()=>{await saveTradeConfig();toast('Đã lưu cấu hình Auto Giao Dịch');})},'Lưu cấu hình'),
+    E('p',{class:'subtle-note'},t.status||'Chưa chạy'));
+
+  const logBox=E('div',{class:'trade-log-box'},E('strong',{},'Log GD'),...(t.logs?.length?t.logs.slice().reverse().map(l=>E('div',{class:`log-entry ${l.level}`},E('time',{},l.time),l.message)):[E('p',{class:'subtle-note'},'Log giao dịch sẽ hiện tại đây khi chạy.')]));
+
+  const statBox=E('div',{class:'trade-stat-box'},
+    E('h3',{style:'margin:0;font-size:.95rem'},'Nhận GD'),
+    E('div',{class:'trade-stat-big'},`Đã GD ${fmt(t.total_trades_done)} lần`),
+    E('p',{class:'subtle-note'},`Tổng item ${cfg.item_id}: ${fmt(t.total_items_traded)}`),
+    t.active_sender_id?E('p',{class:'subtle-note'},`Đang xử lý: ${t.active_sender_id} (${t.active_sender_turn}/${t.active_sender_target})`):null);
+
+  root.replaceChildren(
+    E('div',{class:'trade-top'},leftCol,rightCol),
+    formGrid,
+    E('div',{class:'trade-bottom'},runBox,logBox,statBox));
+}
+document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>{({presets:presetsDialog,servers:serversDialog,guide:guideDialog,dashboard:()=>setNav('dashboard'),trade:()=>setNav('trade')})[button.dataset.nav]();}));
 try{S.schema=await fetch('./schema.json').then(response=>{if(!response.ok)throw new Error('Không tải được cấu hình giao diện');return response.json();});const user=await api('session',{silent:true});S.csrf=user.csrf;$('owner-name').textContent=user.username;await enter();}catch(error){showLogin();if(!S.schema.length)$('login-error').textContent=error.message;}
 
 document.querySelector('.bulk-toolbar').append(E('button',{onClick:transferDialog},'Import / Export JSON'));

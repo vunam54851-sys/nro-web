@@ -74,3 +74,9 @@ export function applyFastGopBuy(draft) {
   draft.auto_gop.pipeline_buy_banh_hn = true;
   return draft;
 }
+export function computeTradeTurns(bagQty, keepQty, qtyPerTrade) {
+  const q = Number(qtyPerTrade);
+  if (!Number.isFinite(q) || q <= 0) return 0;
+  const excess = Number(bagQty || 0) - Math.max(0, Number(keepQty || 0));
+  return excess <= 0 ? 0 : Math.floor(excess / q);
+}

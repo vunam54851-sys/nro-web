@@ -41,6 +41,17 @@ pub enum AccountCommand {
         values: Vec<String>,
         revision: u64,
     },
+    SendTrade {
+        action: i8,
+        player_id: i32,
+        index: i8,
+        num: i32,
+    },
+    MoveTo {
+        x: i16,
+        y: i16,
+    },
+    SelectCapsule(u8),
 }
 
 struct WorkerHandle {

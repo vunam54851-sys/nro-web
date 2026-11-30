@@ -14,7 +14,10 @@ use axum::{
     Json, Router,
 };
 use nro_autos::{AutoKind, ToolSettings};
-use nro_core::{AccountCommand, AccountConfig, AccountManager, PresetConfig, ServerEndpoint};
+use nro_core::{
+    AccountCommand, AccountConfig, AccountManager, PresetConfig, ServerEndpoint, TradeCoordinator,
+    TradeQueueConfig,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -66,6 +69,7 @@ impl WebConfig {
 pub struct World {
     pub stored: Stored,
     pub manager: AccountManager,
+    pub trade: TradeCoordinator,
 }
 
 #[derive(Clone)]
@@ -77,11 +81,40 @@ pub struct AppState {
     login_gate: Arc<Semaphore>,
 }
 
+fn trade_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 impl AppState {
     pub fn new(vault: Vault, stored: Stored, config: WebConfig) -> Self {
         let manager = AccountManager::from_store(&stored.core());
+        let world = Arc::new(Mutex::new(World {
+            stored,
+            manager,
+            trade: TradeCoordinator::default(),
+        }));
+        let tick_world = Arc::clone(&world);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(50));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let mut w = tick_world.lock().await;
+                    if w.trade.is_running() {
+                        let World {
+                            ref mut trade,
+                            ref manager,
+                            ..
+                        } = *w;
+                        trade.step(trade_now_ms(), manager);
+                    }
+                }
+            });
+        }
         Self {
-            world: Arc::new(Mutex::new(World { stored, manager })),
+            world,
             auth: Arc::new(Mutex::new(Auth::new())),
             vault: Arc::new(vault),
             config,
@@ -290,6 +323,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/presets/{name}", put(preset).delete(delete_preset))
         .route("/api/apply-preset", post(apply_preset))
         .route("/api/servers/{name}", put(server).delete(delete_server))
+        .route("/api/trade/config", put(trade_config))
+        .route("/api/trade/start", post(trade_start))
+        .route("/api/trade/stop", post(trade_stop))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), protect))
         .with_state(state)
@@ -431,7 +467,42 @@ fn public_world(world: &World, selected: Option<&str>) -> Value {
             clean(&mut value, &passwords);
             value
         });
-    json!({"accounts":rows,"detail":detail})
+    let trade = serde_json::to_value(world.trade.snapshot(&world.manager)).unwrap_or(Value::Null);
+    json!({"accounts":rows,"detail":detail,"trade":trade})
+}
+
+async fn trade_config(
+    State(state): State<AppState>,
+    Json(cfg): Json<TradeQueueConfig>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    world.trade.update_config(cfg).map_err(|e| bad(&e))?;
+    let snap = world.trade.snapshot(&world.manager);
+    Ok(Json(json!({"trade": snap})))
+}
+
+async fn trade_start(State(state): State<AppState>) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    let World {
+        ref mut trade,
+        ref manager,
+        ..
+    } = *world;
+    trade.start(trade_now_ms(), manager).map_err(|e| bad(&e))?;
+    let snap = trade.snapshot(manager);
+    Ok(Json(json!({"trade": snap})))
+}
+
+async fn trade_stop(State(state): State<AppState>) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    let World {
+        ref mut trade,
+        ref manager,
+        ..
+    } = *world;
+    trade.stop(manager, "Người dùng bấm Dừng");
+    let snap = trade.snapshot(manager);
+    Ok(Json(json!({"trade": snap})))
 }
 #[derive(Deserialize, Default)]
 struct Selection {

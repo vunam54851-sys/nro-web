@@ -6,12 +6,12 @@ use std::time::{Duration, Instant as StdInstant};
 
 use nro_autos::{AutoContext, AutoEvent, AutoKind, AutoRunStatus, AutoRunner, ToolSettings};
 use nro_protocol::{
-    build_chat, build_client_ok, build_finish_load_map, build_finish_update, build_get_key,
-    build_login, build_request_change_zone, build_return_town_from_dead, build_set_client_type,
-    build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
-    parse_char_died, parse_char_stats, parse_item_dropped_slot, parse_key_packet, parse_map_info,
-    parse_sub_command_char_info, parse_utf_message, read_frame_async, BagUpdate, Message,
-    SessionCipher,
+    build_capsule_select, build_char_move, build_chat, build_client_ok, build_finish_load_map,
+    build_finish_update, build_get_key, build_giaodich, build_login, build_request_change_zone,
+    build_return_town_from_dead, build_set_client_type, build_update_caption, build_use_item,
+    build_wake_up_from_dead, encode_frame, parse_bag_update, parse_char_died, parse_char_stats,
+    parse_item_dropped_slot, parse_key_packet, parse_map_info, parse_sub_command_char_info,
+    parse_trade_event, parse_utf_message, read_frame_async, BagUpdate, Message, SessionCipher,
 };
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -366,7 +366,10 @@ pub fn spawn_account_worker(
                                 if !was_ready
                                     || !session_ready(&snap)
                                     || !session_alive
-                                    || matches!(msg.cmd, 32 | 33 | -44 | -125 | -17 | -16 | -24 | -26)
+                                    || matches!(
+                                        msg.cmd,
+                                        32 | 33 | -44 | -125 | -17 | -16 | -24 | -26 | -86 | -91
+                                    )
                                 {
                                     let _ = state_tx.send(snap.clone());
                                 }
@@ -978,6 +981,22 @@ fn handle_online_command(
                 );
             }
         }
+        AccountCommand::SendTrade {
+            action,
+            player_id,
+            index,
+            num,
+        } => {
+            out.push(build_giaodich(action, player_id, index, num));
+        }
+        AccountCommand::MoveTo { x, y } => {
+            out.push(build_char_move(x, y, false));
+            snap.x = x;
+            snap.y = y;
+        }
+        AccountCommand::SelectCapsule(index) => {
+            out.push(build_capsule_select(index));
+        }
         AccountCommand::Connect | AccountCommand::Disconnect | AccountCommand::Shutdown => {}
         AccountCommand::RetryTravel => {
             if auto_runner
@@ -1018,8 +1037,16 @@ fn handle_server_message(
                 }
             }
         }
+        -86 => {
+            if let Ok(ev) = parse_trade_event(msg) {
+                snap.last_trade_event = Some(ev);
+                snap.trade_event_seq = snap.trade_event_seq.wrapping_add(1);
+            }
+        }
         -91 => match nro_protocol::parse_capsule_destinations(msg) {
             Ok(maps) => {
+                snap.last_capsule_maps = maps.clone();
+                snap.capsule_seq = snap.capsule_seq.wrapping_add(1);
                 if session_ready(snap) && !snap.death_recovery.is_blocking() {
                     if let Some(runner) = auto_runner.as_mut() {
                         let result = runner.on_event(
@@ -1216,9 +1243,11 @@ fn handle_server_message(
         -36 => match parse_bag_update(msg) {
             Ok(BagUpdate::Full(slots)) => {
                 snap.bag.set_full_bag(slots);
+                snap.bag_seq = snap.bag_seq.wrapping_add(1);
             }
             Ok(BagUpdate::UpdateQuantity { slot, quantity }) => {
                 snap.bag.update_quantity(slot, quantity);
+                snap.bag_seq = snap.bag_seq.wrapping_add(1);
             }
             Ok(BagUpdate::Ignored(_)) => {}
             Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi đọc gói hành trang -36: {e}")),
@@ -1291,6 +1320,7 @@ fn handle_server_message(
                     snap.bulk_buy_enabled = false;
                 }
                 snap.last_server_info = text.clone();
+                snap.info_seq = snap.info_seq.wrapping_add(1);
                 snap.push_log(LogLevel::Server, text.clone());
             }
         }

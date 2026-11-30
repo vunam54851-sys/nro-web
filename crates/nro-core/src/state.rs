@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use chrono::{DateTime, Local};
 use nro_autos::{AutoRunStatus, ToolSettings};
 use nro_protocol::{
-    BagItem, ClientInputPacket, NpcEntry, NpcMenuPacket, ShopPacket, ITEM_ID_PHIEU_GIAM_GIA,
-    ITEM_ID_RUONG_HONG_NGOC,
+    BagItem, CapsuleDestination, ClientInputPacket, NpcEntry, NpcMenuPacket, ShopPacket,
+    TradeEvent, ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC,
 };
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +199,18 @@ pub struct AccountSnapshot {
     pub(crate) auto_recovery: crate::auto_recovery::AutoRecovery,
     #[serde(skip)]
     pub(crate) death_recovery: crate::death_recovery::DeathRecovery,
+    #[serde(skip)]
+    pub trade_event_seq: u64,
+    #[serde(skip)]
+    pub last_trade_event: Option<TradeEvent>,
+    #[serde(skip)]
+    pub info_seq: u64,
+    #[serde(skip)]
+    pub capsule_seq: u64,
+    #[serde(skip)]
+    pub last_capsule_maps: Vec<CapsuleDestination>,
+    #[serde(skip)]
+    pub bag_seq: u64,
 }
 
 impl AccountSnapshot {
@@ -248,6 +260,19 @@ impl AccountSnapshot {
             death_recovery: Default::default(),
             auto_recovery: Default::default(),
             coupon_refill_retry_at: 0,
+            trade_event_seq: 0,
+            last_trade_event: None,
+            info_seq: 0,
+            capsule_seq: 0,
+            last_capsule_maps: Vec::new(),
+            bag_seq: 0,
+        }
+    }
+
+    pub fn active_auto_kind(&self) -> nro_autos::AutoKind {
+        match self.auto_status {
+            AutoRunStatus::Running { kind, .. } | AutoRunStatus::Paused { kind, .. } => kind,
+            _ => nro_autos::AutoKind::None,
         }
     }
 

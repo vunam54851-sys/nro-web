@@ -609,10 +609,76 @@ pub fn parse_client_input(msg: &Message) -> Result<ClientInputPacket, ProtocolEr
     Ok(ClientInputPacket { title, field_names })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TradeEvent {
+    Invite { player_id: i32 },
+    Opened { player_id: i32 },
+    ItemRemoved { slot: i8 },
+    PartnerLocked,
+    Closed,
+    Other(i8),
+}
+
+/// Giải mã gói giao dịch từ server (`cmd = -86`, đối chiếu `Controller.cs`).
+pub fn parse_trade_event(msg: &Message) -> Result<TradeEvent, ProtocolError> {
+    let mut r = msg.reader();
+    let action = r.read_i8()?;
+    match action {
+        0 => Ok(TradeEvent::Invite {
+            player_id: r.read_i32()?,
+        }),
+        1 => Ok(TradeEvent::Opened {
+            player_id: r.read_i32()?,
+        }),
+        2 => Ok(TradeEvent::ItemRemoved { slot: r.read_i8()? }),
+        6 => Ok(TradeEvent::PartnerLocked),
+        7 => Ok(TradeEvent::Closed),
+        other => Ok(TradeEvent::Other(other)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC};
+
+    #[test]
+    fn parse_trade_events_match_controller() {
+        let mut w0 = MsgWriter::new();
+        w0.write_i8(0).write_i32(12345);
+        assert_eq!(
+            parse_trade_event(&Message::from_writer(-86, w0)).unwrap(),
+            TradeEvent::Invite { player_id: 12345 }
+        );
+
+        let mut w1 = MsgWriter::new();
+        w1.write_i8(1).write_i32(67890);
+        assert_eq!(
+            parse_trade_event(&Message::from_writer(-86, w1)).unwrap(),
+            TradeEvent::Opened { player_id: 67890 }
+        );
+
+        let mut w2 = MsgWriter::new();
+        w2.write_i8(2).write_i8(4);
+        assert_eq!(
+            parse_trade_event(&Message::from_writer(-86, w2)).unwrap(),
+            TradeEvent::ItemRemoved { slot: 4 }
+        );
+
+        let mut w6 = MsgWriter::new();
+        w6.write_i8(6).write_i32(0).write_i8(0);
+        assert_eq!(
+            parse_trade_event(&Message::from_writer(-86, w6)).unwrap(),
+            TradeEvent::PartnerLocked
+        );
+
+        let mut w7 = MsgWriter::new();
+        w7.write_i8(7);
+        assert_eq!(
+            parse_trade_event(&Message::from_writer(-86, w7)).unwrap(),
+            TradeEvent::Closed
+        );
+    }
 
     #[test]
     fn parse_bag_update_full_and_quantity_for_1581_and_459() {
