@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 
 use chrono::{DateTime, Local};
-use nro_autos::{AutoRunStatus, ToolSettings};
+use nro_autos::{AutoRunStatus, SanBossTelemetry, ToolSettings};
 use nro_protocol::{
-    BagItem, CapsuleDestination, ClientInputPacket, NpcEntry, NpcMenuPacket, ShopPacket,
-    TradeEvent, ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC,
+    BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry, NpcEntry,
+    NpcMenuPacket, ShopPacket, SkillInfo, TopBossEntry, TradeEvent, ITEM_ID_PHIEU_GIAM_GIA,
+    ITEM_ID_RUONG_HONG_NGOC,
 };
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +186,22 @@ pub struct AccountSnapshot {
     pub bag: BagState,
     pub auto_status: AutoRunStatus,
     #[serde(default)]
+    pub gender: i8,
+    #[serde(default)]
+    pub owned_skill_ids: Vec<i16>,
+    #[serde(default)]
+    pub skills: Vec<SkillInfo>,
+    #[serde(default)]
+    pub boss_list_normal: Vec<TopBossEntry>,
+    #[serde(default)]
+    pub boss_list_vip: Vec<TopBossEntry>,
+    #[serde(default)]
+    pub san_boss_stats: SanBossTelemetry,
+    #[serde(skip)]
+    pub map_chars: Vec<MapCharEntry>,
+    #[serde(skip)]
+    pub item_maps: Vec<MapItemEntry>,
+    #[serde(default)]
     pub travel_retry_available: bool,
     #[serde(default)]
     pub auto_restart_remaining_secs: Option<u64>,
@@ -251,6 +268,14 @@ impl AccountSnapshot {
             luong_khoa: 0,
             bag: BagState::default(),
             auto_status: AutoRunStatus::Idle,
+            gender: 0,
+            owned_skill_ids: Vec::new(),
+            skills: Vec::new(),
+            boss_list_normal: Vec::new(),
+            boss_list_vip: Vec::new(),
+            san_boss_stats: SanBossTelemetry::default(),
+            map_chars: Vec::new(),
+            item_maps: Vec::new(),
             travel_retry_available: false,
             auto_restart_remaining_secs: None,
             auto_restart_attempts: 0,

@@ -456,7 +456,7 @@ fn public_world(world: &World, selected: Option<&str>) -> Value {
         .map(|a| a.password.as_str())
         .collect();
     let rows: Vec<Value> = world.manager.snapshots().iter().map(|snap| {
-        let mut value = json!({"id":snap.account_id,"server":snap.server,"username":snap.username,"name":snap.display_name(),"connection":snap.connection,"connection_label":snap.connection.label(),"online":snap.connection.is_online(),"auto_status":snap.auto_status,"hp":snap.hp,"hp_full":snap.hp_full,"mp":snap.mp,"mp_full":snap.mp_full,"is_dead":snap.is_dead,"map":snap.map_zone_label(),"bag_used":snap.bag.used_slots(),"bag_total":snap.bag.total_slots(),"ruby":snap.bag.ruong_hong_ngoc_count(),"coupon":snap.bag.phieu_giam_gia_count()});
+        let mut value = json!({"id":snap.account_id,"server":snap.server,"username":snap.username,"name":snap.display_name(),"connection":snap.connection,"connection_label":snap.connection.label(),"online":snap.connection.is_online(),"auto_status":snap.auto_status,"hp":snap.hp,"hp_full":snap.hp_full,"mp":snap.mp,"mp_full":snap.mp_full,"is_dead":snap.is_dead,"map":snap.map_zone_label(),"bag_used":snap.bag.used_slots(),"bag_total":snap.bag.total_slots(),"ruby":snap.bag.ruong_hong_ngoc_count(),"coupon":snap.bag.phieu_giam_gia_count(),"san_boss_killed":snap.san_boss_stats.killed_count,"san_boss_skipped":snap.san_boss_stats.skipped_count,"san_boss_target":snap.san_boss_stats.active_boss_name});
         clean(&mut value, &passwords);
         value
     }).collect();
@@ -519,7 +519,7 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
     let mut fast = ToolSettings::default();
     fast.apply_fast_auto_delays();
     Json(
-        json!({"accounts":world.stored.accounts.accounts.iter().map(account_meta).collect::<Vec<_>>(),"presets":world.stored.presets,"servers":world.stored.accounts.servers,"defaults":ToolSettings::default(),"fast":fast,"supported_autos":["AutoDungNhanh","AutoMuaNhieu","AutoGop","NpcMenuHelper"]}),
+        json!({"accounts":world.stored.accounts.accounts.iter().map(account_meta).collect::<Vec<_>>(),"presets":world.stored.presets,"servers":world.stored.accounts.servers,"defaults":ToolSettings::default(),"fast":fast,"supported_autos":["AutoDungNhanh","AutoMuaNhieu","AutoGop","NpcMenuHelper","AutoSanBoss"]}),
     )
 }
 #[derive(Deserialize)]
@@ -635,6 +635,32 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
                 }
             }
         }
+    }
+    let sb = &settings.auto_san_boss;
+    if !(50..=30_000).contains(&sb.delay_switch_boss_ms) {
+        return Err(bad("Invalid setting: auto_san_boss.delay_switch_boss_ms"));
+    }
+    if !(1..=120).contains(&sb.boss_damage_timeout_sec) {
+        return Err(bad("Invalid setting: auto_san_boss.boss_damage_timeout_sec"));
+    }
+    if !(200..=60_000).contains(&sb.home_rescan_delay_ms) {
+        return Err(bad("Invalid setting: auto_san_boss.home_rescan_delay_ms"));
+    }
+    if !(5..=95).contains(&sb.eat_pean_percent) {
+        return Err(bad("Invalid setting: auto_san_boss.eat_pean_percent"));
+    }
+    if sb.selected_bosses_normal.len() > 256
+        || sb.selected_bosses_normal.iter().any(|s| s.len() > 128)
+    {
+        return Err(bad("Invalid setting: auto_san_boss.selected_bosses_normal"));
+    }
+    if sb.selected_bosses_vip.len() > 256
+        || sb.selected_bosses_vip.iter().any(|s| s.len() > 128)
+    {
+        return Err(bad("Invalid setting: auto_san_boss.selected_bosses_vip"));
+    }
+    if sb.selected_skill_ids.len() > 256 || sb.selected_skill_ids.iter().any(|&id| id < 0) {
+        return Err(bad("Invalid setting: auto_san_boss.selected_skill_ids"));
     }
     Ok(())
 }
@@ -981,6 +1007,11 @@ enum Action {
         values: Vec<String>,
         revision: u64,
     },
+    ScanBossList {
+        vip: bool,
+    },
+    ResetSanBossStats,
+    RefreshSkills,
 }
 async fn command(
     State(state): State<AppState>,
@@ -996,6 +1027,7 @@ async fn command(
                     | AutoKind::AutoMuaNhieu
                     | AutoKind::AutoGop
                     | AutoKind::NpcMenuHelper
+                    | AutoKind::AutoSanBoss
             ) {
                 return Err(bad("Auto này chưa được triển khai"));
             }
@@ -1024,6 +1056,9 @@ async fn command(
         {
             AccountCommand::SubmitClientInput { values, revision }
         }
+        Action::ScanBossList { vip } => AccountCommand::ScanBossList { vip },
+        Action::ResetSanBossStats => AccountCommand::ResetSanBossStats,
+        Action::RefreshSkills => AccountCommand::RefreshSkills,
         _ => return Err(bad("Thông số lệnh không hợp lệ")),
     };
     let world = state.world.lock().await;

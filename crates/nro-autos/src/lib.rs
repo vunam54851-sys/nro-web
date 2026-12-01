@@ -6,8 +6,11 @@ pub mod config;
 pub mod dung_nhanh;
 pub mod gop;
 pub mod npc_exchange;
+pub mod san_boss;
 mod travel;
 
+#[cfg(test)]
+mod san_boss_tests;
 #[cfg(test)]
 mod travel_tests;
 

@@ -2,16 +2,18 @@
 //! (`Session_ME.cs`, `Message.cs`, `myReader.cs`, `myWriter.cs`, `Service.cs`, `Controller.cs`).
 
 pub mod cipher;
-pub mod interactions;
+pub mod combat;
 pub mod io;
+pub mod interactions;
 pub mod message;
 pub mod packets;
 
 pub use cipher::SessionCipher;
-pub use interactions::*;
+pub use combat::*;
 pub use io::{MsgReader, MsgWriter};
 pub use message::{encode_frame, is_big_command, read_frame_async, Message};
 pub use packets::*;
+pub use interactions::*;
 
 /// ID vật phẩm mặc định cần theo dõi nổi bật trong hành trang (`arrItemBag`).
 pub const ITEM_ID_RUONG_HONG_NGOC: i16 = 1581;

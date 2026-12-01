@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField} from './model.mjs';
+import {AUTO_NAMES,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses} from './model.mjs';
 const rows=[{id:'acc_01',name:'Alpha',username:'a',server:'PROJ1',online:true,ruby:10,coupon:2,auto_status:{Running:{step:'Dùng'}}},{id:'acc_03',name:'Beta',username:'b',server:'PROJ2',online:false,ruby:3,coupon:4,auto_status:{Paused:{reason:'Chờ'}}}];
 test('account filters, totals and selection reflect real snapshots',()=>{assert.equal(visibleAccounts(rows,'running','').length,1);assert.equal(visibleAccounts(rows,'offline','proj2')[0].id,'acc_03');assert.deepEqual(totals(rows),{online:1,running:1,paused:1,ruby:13,coupon:6});assert.equal(nextId(rows),'acc_02');assert.deepEqual([...cleanSelection(new Set(['acc_01','gone']),rows)],['acc_01']);});
 test('manual interaction is blocked for running and paused autos',()=>{assert.equal(manualAllowed({connection:'Online',auto_status:{Running:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Paused:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Stopped:{}}}),true);assert.equal(manualAllowed({connection:'Offline',auto_status:'Idle'}),false);});
@@ -13,3 +13,28 @@ test('editing a draft never changes another account settings object',()=>{const 
 test('fast button only caps delay fields and preserves quotas and fast settings',()=>{const gop={delay_buy_banh_ms:600,delay_buy_hn_ms:600,delay_use_banh_ms:200,delay_diem_ms:350,delay_zeno_ms:350,delay_between_tabs_ms:500,route_delay_hn_ms:0,route_delay_zeno_ms:500,target_batches_banh:50};const draft={auto_gop:gop,auto_mua_nhieu:{delay_ms:50,batch_quantity:17},auto_dung_nhanh:{delay_ms:600,item_ids:[1581]}};const fast={auto_gop:Object.fromEntries(Object.keys(gop).map(k=>[k,150])),auto_mua_nhieu:{delay_ms:100},auto_dung_nhanh:{delay_ms:100}};applyFastDelays(draft,fast);assert.equal(draft.auto_gop.route_delay_hn_ms,0);assert.equal(draft.auto_gop.target_batches_banh,50);assert.equal(draft.auto_mua_nhieu.delay_ms,50);assert.equal(draft.auto_mua_nhieu.batch_quantity,17);assert.equal(draft.auto_dung_nhanh.delay_ms,100);});
 test('use speed level buttons set 5ms and batch 1 or 2 only for selected section',()=>{const draft={auto_dung_nhanh:{delay_ms:200,batch_size:1},auto_gop:{delay_use_banh_ms:200,use_banh_batch_size:1,delay_buy_banh_ms:600,delay_buy_hn_ms:600,pipeline_buy_banh_hn:false}};applyUseSpeedLevel(draft,'auto_dung_nhanh',1);assert.deepEqual(draft.auto_dung_nhanh,{delay_ms:5,batch_size:1});assert.equal(draft.auto_gop.delay_use_banh_ms,200);applyUseSpeedLevel(draft,'auto_dung_nhanh',2);assert.deepEqual(draft.auto_dung_nhanh,{delay_ms:5,batch_size:2});applyUseSpeedLevel(draft,'auto_gop',2);assert.equal(draft.auto_gop.delay_use_banh_ms,5);assert.equal(draft.auto_gop.use_banh_batch_size,2);assert.equal(draft.auto_gop.delay_buy_banh_ms,600);applyFastGopBuy(draft);assert.equal(draft.auto_gop.delay_buy_banh_ms,520);assert.equal(draft.auto_gop.delay_buy_hn_ms,520);assert.equal(draft.auto_gop.pipeline_buy_banh_hn,true);});
 test('computeTradeTurns uses floor((bag - keep) / perTrade)',()=>{assert.equal(computeTradeTurns(1300000,400000,200000),4);assert.equal(computeTradeTurns(600000,400000,200000),1);assert.equal(computeTradeTurns(599999,400000,200000),0);assert.equal(computeTradeTurns(300000,400000,200000),0);assert.equal(computeTradeTurns(1300000,400000,0),0);});
+test('san boss helpers classify status, bags, live/saved boss merge and toggles',()=>{
+  assert.equal(AUTO_NAMES.AutoSanBoss,'Săn Boss');
+  assert.equal(isSanBossActive({Running:{kind:'AutoSanBoss',step:'Săn'}}),true);
+  assert.equal(isSanBossActive({Paused:{kind:'AutoSanBoss',reason:'Kẹt'}}),true);
+  assert.equal(isSanBossActive({Running:{kind:'AutoGop',step:'Gộp'}}),false);
+  assert.equal(isSanBossActive({Stopped:{kind:'AutoSanBoss',reason:'Dừng'}}),false);
+  assert.equal(bagItemCount({bag:{slots:[{template_id:1296,quantity:1},null,{template_id:1296,quantity:2},{template_id:1728,quantity:5}]}},1296),3);
+  assert.equal(isBossAlive({info:'HP: 50.000.000 - Đảo Kamê'}),true);
+  assert.equal(isBossAlive({info:'Đã chết'}),false);
+  assert.equal(isAttackSkill({skill_type:1}),true);
+  assert.equal(isAttackSkill({skill_type:2}),false);
+  const live=[{name:'Fide Đại Đế',info:'HP: 1000',info2:'Khu 3'},{name:'fide đại đế',info:'Chết',info2:''},{name:'Xen Bọ Hung',info:'Chết',info2:'0m'}];
+  const merged=mergeBossRows(live,['FIDE ĐẠI ĐẾ','Super Broly'],'');
+  assert.equal(merged.length,3);
+  assert.equal(merged[0].selected,true);
+  assert.equal(merged[0].alive,true);
+  assert.equal(merged[1].alive,false);
+  assert.equal(merged[2].live,false);
+  assert.equal(mergeBossRows(live,['Super Broly'],'broly').length,1);
+  assert.deepEqual(toggleBossName(['Fide'],'fide',false),[]);
+  assert.deepEqual(toggleBossName(['Fide'],'Xen',true),['Fide','Xen']);
+  assert.deepEqual(selectAllLiveBosses(['Super Broly'],live),['Super Broly','Fide Đại Đế','Xen Bọ Hung']);
+  assert.deepEqual(toggleSkillId([0,4],4,false),[0]);
+  assert.deepEqual(toggleSkillId([0],7,true),[0,7]);
+});

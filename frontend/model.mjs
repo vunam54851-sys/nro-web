@@ -1,4 +1,6 @@
-export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu' };
+export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss' };
+export const ITEM_BOSS_DETECTOR_NORMAL = 1296;
+export const ITEM_BOSS_DETECTOR_VIP = 1728;
 export const clone = value => structuredClone(value);
 export function stateTag(value) { return typeof value === 'string' ? value : Object.keys(value || {})[0] || 'Offline'; }
 export function autoLabel(value) {
@@ -79,4 +81,75 @@ export function computeTradeTurns(bagQty, keepQty, qtyPerTrade) {
   if (!Number.isFinite(q) || q <= 0) return 0;
   const excess = Number(bagQty || 0) - Math.max(0, Number(keepQty || 0));
   return excess <= 0 ? 0 : Math.floor(excess / q);
+}
+export function isSanBossActive(autoStatus) {
+  const tag = autoTag(autoStatus);
+  return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoSanBoss';
+}
+export function bagItemCount(detail, templateId) {
+  let total = 0;
+  for (const slot of detail?.bag?.slots || []) {
+    if (slot && slot.template_id === templateId) total += Number(slot.quantity || 0);
+  }
+  return total;
+}
+export function isBossAlive(entry) {
+  const info = String(entry?.info || '').toLocaleLowerCase('vi');
+  return !info.includes('chết') && !info.includes('dead') && info.includes('hp:');
+}
+export function isAttackSkill(skill) {
+  return Number(skill?.skill_type) === 1;
+}
+export function mergeBossRows(liveEntries = [], selectedNames = [], search = '') {
+  const selectedLower = new Set(
+    (selectedNames || []).map(s => String(s).trim().toLocaleLowerCase('vi')).filter(Boolean),
+  );
+  const needle = String(search || '').trim().toLocaleLowerCase('vi');
+  const seen = new Set();
+  const rows = [];
+  for (const entry of liveEntries || []) {
+    const name = String(entry?.name || '').trim();
+    if (!name) continue;
+    const lower = name.toLocaleLowerCase('vi');
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    rows.push({
+      name,
+      live: true,
+      alive: isBossAlive(entry),
+      info: String(entry?.info || ''),
+      info2: String(entry?.info2 || ''),
+      selected: selectedLower.has(lower),
+    });
+  }
+  for (const raw of selectedNames || []) {
+    const name = String(raw || '').trim();
+    if (!name) continue;
+    const lower = name.toLocaleLowerCase('vi');
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    rows.push({ name, live: false, alive: false, info: '', info2: '', selected: true });
+  }
+  return needle ? rows.filter(r => r.name.toLocaleLowerCase('vi').includes(needle)) : rows;
+}
+export function toggleBossName(list = [], name, checked) {
+  const clean = String(name || '').trim();
+  if (!clean) return [...(list || [])];
+  const lower = clean.toLocaleLowerCase('vi');
+  const exists = (list || []).some(s => String(s).trim().toLocaleLowerCase('vi') === lower);
+  if (checked) return exists ? [...(list || [])] : [...(list || []), clean];
+  return (list || []).filter(s => String(s).trim().toLocaleLowerCase('vi') !== lower);
+}
+export function toggleSkillId(list = [], skillId, checked) {
+  const id = Number(skillId);
+  if (!Number.isInteger(id) || id < 0) return [...(list || [])];
+  const rest = (list || []).filter(v => Number(v) !== id);
+  return checked ? [...rest, id] : rest;
+}
+export function selectAllLiveBosses(list = [], liveEntries = []) {
+  let next = [...(list || [])];
+  for (const entry of liveEntries || []) {
+    next = toggleBossName(next, entry?.name, true);
+  }
+  return next;
 }

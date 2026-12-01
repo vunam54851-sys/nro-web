@@ -2,7 +2,7 @@
 
 use nro_protocol::{build_use_item, BagItem, Message};
 
-use crate::{AutoDungNhanhConfig, AutoKind, AutoRunStatus};
+use crate::{AutoDungNhanhConfig, AutoKind, AutoRunStatus, SanBossTelemetry};
 
 #[derive(Debug, Default)]
 pub struct AutoTickOutput {
@@ -10,6 +10,8 @@ pub struct AutoTickOutput {
     pub status: AutoRunStatus,
     pub stopped: bool,
     pub log: Option<String>,
+    pub logs: Vec<String>,
+    pub san_boss_stats: Option<SanBossTelemetry>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +75,7 @@ impl AutoDungNhanhRunner {
                 },
                 stopped: false,
                 log: None,
+                ..Default::default()
             };
         }
 
@@ -85,6 +88,7 @@ impl AutoDungNhanhRunner {
                 },
                 stopped: true,
                 log: Some("Auto Dùng Nhanh dừng: chưa cấu hình ID vật phẩm.".to_string()),
+                ..Default::default()
             };
         }
 
@@ -103,6 +107,7 @@ impl AutoDungNhanhRunner {
                 },
                 stopped: false,
                 log: None,
+                ..Default::default()
             };
         }
 
@@ -154,6 +159,7 @@ impl AutoDungNhanhRunner {
                 },
                 stopped: false,
                 log: None,
+                ..Default::default()
             };
         }
 
@@ -166,6 +172,7 @@ impl AutoDungNhanhRunner {
                 },
                 stopped: false,
                 log: None,
+                ..Default::default()
             }
         } else {
             AutoTickOutput {
@@ -179,6 +186,7 @@ impl AutoDungNhanhRunner {
                     "Auto Dùng Nhanh hoàn tất (tổng đã dùng: {}).",
                     self.used_count
                 )),
+                ..Default::default()
             }
         }
     }

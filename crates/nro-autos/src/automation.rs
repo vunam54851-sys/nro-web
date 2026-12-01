@@ -1,4 +1,7 @@
-use crate::{buy_many::BuyManyRunner, gop::GopRunner, npc_exchange::NpcExchangeRunner};
+use crate::{
+    buy_many::BuyManyRunner, gop::GopRunner, npc_exchange::NpcExchangeRunner,
+    san_boss::SanBossRunner,
+};
 use crate::{AutoDungNhanhRunner, AutoKind, AutoRunStatus, AutoTickOutput, ToolSettings};
 use nro_protocol::*;
 
@@ -11,6 +14,16 @@ pub struct AutoContext<'a> {
     pub is_dead: bool,
     pub bulk_buy_enabled: bool,
     pub focused_npc: Option<i16>,
+    pub char_id: i32,
+    pub gender: i8,
+    pub zone_id: i8,
+    pub hp: i32,
+    pub hp_full: i32,
+    pub mp: i32,
+    pub mp_full: i32,
+    pub map_chars: &'a [MapCharEntry],
+    pub item_maps: &'a [MapItemEntry],
+    pub skills: &'a [SkillInfo],
 }
 
 impl AutoContext<'_> {
@@ -57,6 +70,8 @@ impl AutoContext<'_> {
 pub enum AutoEvent<'a> {
     ItemAction(&'a ItemActionRequest),
     CapsuleMaps(&'a [CapsuleDestination]),
+    TopList(&'a TopListPacket),
+    ItemRemoved { item_map_id: i16, by_me: bool },
     Menu(&'a NpcMenuPacket),
     Shop(&'a ShopPacket),
     Input(&'a ClientInputPacket),
@@ -120,6 +135,7 @@ enum AutoEngine {
     MuaNhieu(BuyManyRunner),
     Npc(NpcExchangeRunner),
     Gop(GopRunner),
+    SanBoss(SanBossRunner),
 }
 
 pub struct AutoRunner {
@@ -156,6 +172,9 @@ impl AutoRunner {
                 settings.auto_gop.clone(),
                 settings.auto_dung_nhanh.follow_banh,
             )),
+            AutoKind::AutoSanBoss => {
+                AutoEngine::SanBoss(SanBossRunner::new(settings.auto_san_boss.clone()))
+            }
             _ => return None,
         };
         Some(Self {
@@ -180,8 +199,16 @@ impl AutoRunner {
     pub fn sync_config(&mut self, settings: &ToolSettings) {
         // Event-driven runs retain their validated settings until the next start,
         // so an edit cannot redirect an already pending purchase/input.
-        if let AutoEngine::DungNhanh(runner) = &mut self.engine {
-            runner.sync_config(&settings.auto_dung_nhanh);
+        match &mut self.engine {
+            AutoEngine::DungNhanh(runner) => runner.sync_config(&settings.auto_dung_nhanh),
+            AutoEngine::SanBoss(runner) => runner.sync_config(&settings.auto_san_boss),
+            _ => {}
+        }
+    }
+
+    pub fn reset_san_boss_stats(&mut self) {
+        if let AutoEngine::SanBoss(runner) = &mut self.engine {
+            runner.reset_stats();
         }
     }
 
@@ -196,6 +223,7 @@ impl AutoRunner {
                 AutoEngine::MuaNhieu(r) => r.prepare_reconnect(ctx),
                 AutoEngine::Npc(r) => r.prepare_reconnect(),
                 AutoEngine::Gop(r) => r.prepare_reconnect(),
+                AutoEngine::SanBoss(r) => r.prepare_reconnect(),
                 AutoEngine::DungNhanh(_) => {}
             }
         }
@@ -209,6 +237,10 @@ impl AutoRunner {
     }
 
     pub fn prepare_map_change(&mut self, ctx: &AutoContext<'_>) {
+        if let AutoEngine::SanBoss(r) = &mut self.engine {
+            r.on_map_changed();
+            return;
+        }
         if !self.reconnecting {
             self.prepare_reconnect(ctx);
         }
@@ -259,6 +291,7 @@ impl AutoRunner {
             AutoEngine::MuaNhieu(r) => r.prepare_reconnect(ctx),
             AutoEngine::Gop(r) => r.prepare_reconnect(),
             AutoEngine::Npc(r) => r.prepare_reconnect(),
+            AutoEngine::SanBoss(r) => r.prepare_reconnect(),
             AutoEngine::DungNhanh(_) => {}
         }
     }
@@ -334,7 +367,7 @@ impl AutoRunner {
                     AutoEngine::MuaNhieu(r) => r.resume_npc(),
                     AutoEngine::Gop(r) => r.resume_npc(),
                     AutoEngine::Npc(r) => Some(r.resume_npc()),
-                    AutoEngine::DungNhanh(_) => None,
+                    AutoEngine::DungNhanh(_) | AutoEngine::SanBoss(_) => None,
                 }
             };
             if let Some(id) = required_npc.filter(|_| self.wait_for_recovery_npc) {
@@ -369,6 +402,7 @@ impl AutoRunner {
                 AutoEngine::MuaNhieu(r) => r.resume(now, ctx),
                 AutoEngine::Npc(r) => r.resume(now, ctx),
                 AutoEngine::Gop(r) => r.resume(now, ctx),
+                AutoEngine::SanBoss(r) => r.tick(now, ctx),
             };
             if !out.stopped {
                 out.log =
@@ -387,6 +421,7 @@ impl AutoRunner {
             AutoEngine::MuaNhieu(r) => r.tick(now, ctx),
             AutoEngine::Npc(r) => r.tick(now, ctx),
             AutoEngine::Gop(r) => r.tick(now, ctx),
+            AutoEngine::SanBoss(r) => r.tick(now, ctx),
         }
     }
 
@@ -455,6 +490,7 @@ impl AutoRunner {
             AutoEngine::MuaNhieu(r) => r.on_event(now, ctx, event),
             AutoEngine::Npc(r) => r.on_event(now, ctx, event),
             AutoEngine::Gop(r) => r.on_event(now, ctx, event),
+            AutoEngine::SanBoss(r) => r.on_event(now, ctx, event),
         }
     }
 
@@ -464,6 +500,7 @@ impl AutoRunner {
             AutoEngine::MuaNhieu(_) => AutoKind::AutoMuaNhieu,
             AutoEngine::Npc(_) => AutoKind::NpcMenuHelper,
             AutoEngine::Gop(_) => AutoKind::AutoGop,
+            AutoEngine::SanBoss(_) => AutoKind::AutoSanBoss,
         }
     }
 }

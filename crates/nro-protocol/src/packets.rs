@@ -37,6 +37,7 @@ pub struct CharLoginInfo {
     pub xu: i64,
     pub luong_khoa: i32,
     pub luong: i32,
+    pub skill_ids: Vec<i16>,
     pub bag: Vec<Option<BagItem>>,
     pub box_items: Vec<Option<BagItem>>,
 }
@@ -94,6 +95,7 @@ pub struct MapInfo {
     pub x: Option<i16>,
     pub y: Option<i16>,
     pub npcs: Vec<NpcEntry>,
+    pub items: Vec<crate::MapItemEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,8 +347,9 @@ pub fn parse_sub_command_char_info(msg: &Message) -> Result<Option<CharLoginInfo
     let _nclass = r.read_i8()?;
 
     let skill_count = r.read_u8()? as usize;
+    let mut skill_ids = Vec::with_capacity(skill_count);
     for _ in 0..skill_count {
-        let _skill_id = r.read_i16()?;
+        skill_ids.push(r.read_i16()?);
     }
 
     let xu = r.read_i64()?;
@@ -374,6 +377,7 @@ pub fn parse_sub_command_char_info(msg: &Message) -> Result<Option<CharLoginInfo
         xu,
         luong_khoa,
         luong,
+        skill_ids,
         bag,
         box_items,
     }))
@@ -501,6 +505,7 @@ pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
     let mut x = None;
     let mut y = None;
     let mut npcs = Vec::new();
+    let mut items = Vec::new();
 
     if let (Ok(cx), Ok(cy)) = (r.read_i16(), r.read_i16()) {
         x = Some(cx);
@@ -571,6 +576,36 @@ pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
                                 avatar,
                             });
                         } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            // Đọc vật phẩm rơi trên map sau danh sách NPC (`Controller.cs:4967-4997`)
+            if ok {
+                if let Ok(item_count) = r.read_u8() {
+                    for _ in 0..item_count {
+                        if let (Ok(item_map_id), Ok(template_id), Ok(ix), Ok(iy), Ok(player_id)) = (
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_i32(),
+                        ) {
+                            if player_id == -2 && r.read_i16().is_err() {
+                                break;
+                            }
+                            items.push(crate::MapItemEntry {
+                                item_map_id,
+                                template_id,
+                                x: ix,
+                                y: iy,
+                                player_id,
+                            });
+                        } else {
                             break;
                         }
                     }
@@ -590,6 +625,7 @@ pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
         x,
         y,
         npcs,
+        items,
     })
 }
 

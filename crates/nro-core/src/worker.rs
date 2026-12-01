@@ -1,17 +1,22 @@
 //! Worker bất đồng bộ (`tokio`) cho từng tài khoản: TCP, XOR `-27`, đăng nhập,
 //! đồng bộ `AccountSnapshot` (sống/chết, hành trang `1581`/`459`), reconnect và chạy Auto.
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant as StdInstant};
 
 use nro_autos::{AutoContext, AutoEvent, AutoKind, AutoRunStatus, AutoRunner, ToolSettings};
 use nro_protocol::{
     build_capsule_select, build_char_move, build_chat, build_client_ok, build_finish_load_map,
     build_finish_update, build_get_key, build_giaodich, build_login, build_request_change_zone,
-    build_return_town_from_dead, build_set_client_type, build_update_caption, build_use_item,
-    build_wake_up_from_dead, encode_frame, parse_bag_update, parse_char_died, parse_char_stats,
-    parse_item_dropped_slot, parse_key_packet, parse_map_info, parse_sub_command_char_info,
-    parse_trade_event, parse_utf_message, read_frame_async, BagUpdate, Message, SessionCipher,
+    build_request_update_skill, build_return_town_from_dead, build_set_client_type,
+    build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
+    parse_char_died, parse_char_stats, parse_item_dropped_slot, parse_item_map_add,
+    parse_item_map_drop_from_char, parse_item_map_id, parse_key_packet, parse_map_info,
+    parse_player_add, parse_player_attack_damage, parse_player_move, parse_player_remove,
+    parse_skill_catalog, parse_sub_command_char_info, parse_sub_command_me_load_skill,
+    parse_sub_command_me_vitals, parse_sub_command_mp, parse_sub_command_other_char_hp,
+    parse_top_list, parse_trade_event, parse_utf_message, read_frame_async, BagUpdate, Message,
+    SessionCipher, SkillInfo, ITEM_ID_BOSS_DETECTOR_NORMAL, ITEM_ID_BOSS_DETECTOR_VIP,
 };
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -26,6 +31,41 @@ use crate::state::{AccountSnapshot, ConnectionStatus, LogLevel};
 fn now_millis() -> u64 {
     static START: OnceLock<StdInstant> = OnceLock::new();
     START.get_or_init(StdInstant::now).elapsed().as_millis() as u64
+}
+
+fn shared_skill_catalog() -> &'static RwLock<Vec<SkillInfo>> {
+    static CATALOG: OnceLock<RwLock<Vec<SkillInfo>>> = OnceLock::new();
+    CATALOG.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn store_skill_catalog(skills: Vec<SkillInfo>) {
+    if let Ok(mut guard) = shared_skill_catalog().write() {
+        *guard = skills;
+    }
+}
+
+fn resolve_skills_for_snapshot(snap: &mut AccountSnapshot) {
+    let Ok(guard) = shared_skill_catalog().read() else {
+        return;
+    };
+    if guard.is_empty() || snap.owned_skill_ids.is_empty() {
+        return;
+    }
+    let resolved: Vec<SkillInfo> = snap
+        .owned_skill_ids
+        .iter()
+        .filter_map(|&sid| guard.iter().find(|s| s.skill_id == sid).cloned())
+        .collect();
+    if !resolved.is_empty() {
+        snap.skills = resolved;
+    }
+}
+
+fn death_recovery_enabled(snap: &AccountSnapshot, active: AutoKind) -> bool {
+    snap.settings.auto_recover_stuck_dead
+        || (active == AutoKind::AutoSanBoss
+            && (snap.settings.auto_san_boss.return_home_on_dead
+                || snap.settings.auto_san_boss.revive_in_place_on_dead))
 }
 
 fn record_menu_spy(snap: &mut AccountSnapshot, menu: &nro_protocol::NpcMenuPacket) {
@@ -368,7 +408,7 @@ pub fn spawn_account_worker(
                                     || !session_alive
                                     || matches!(
                                         msg.cmd,
-                                        32 | 33 | -44 | -125 | -17 | -16 | -24 | -26 | -86 | -91
+                                        32 | 33 | -44 | -125 | -17 | -16 | -24 | -26 | -86 | -91 | -96
                                     )
                                 {
                                     let _ = state_tx.send(snap.clone());
@@ -576,6 +616,8 @@ async fn schedule_reconnect(
     snap.client_input = None;
     snap.shop = None;
     snap.focused_npc = None;
+    snap.map_chars.clear();
+    snap.item_maps.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
 
     let started = Instant::now();
@@ -712,6 +754,8 @@ fn handle_offline_command(
             clear_auto_recovery(snap);
             *should_stay_connected = false;
             cancel_auto(snap, active_auto, auto_runner, "Người dùng ngắt kết nối");
+            snap.map_chars.clear();
+            snap.item_maps.clear();
             snap.connection = ConnectionStatus::Offline;
         }
         AccountCommand::UpdateSettings {
@@ -839,6 +883,9 @@ fn handle_online_command(
                         kind.display_name()
                     ),
                 );
+                if kind == AutoKind::AutoSanBoss && snap.skills.is_empty() {
+                    out.push(build_request_update_skill());
+                }
                 if snap.death_recovery.is_blocking() {
                     pause_auto_for_death_recovery(
                         snap,
@@ -866,8 +913,41 @@ fn handle_online_command(
             };
             snap.push_log(LogLevel::Info, format!("Dừng auto: {reason}"));
         }
+        AccountCommand::ScanBossList { vip } => {
+            let item_id = if vip {
+                ITEM_ID_BOSS_DETECTOR_VIP
+            } else {
+                ITEM_ID_BOSS_DETECTOR_NORMAL
+            };
+            if let Some(slot) = snap.bag.find_first_slot(item_id) {
+                out.push(build_use_item(0, 1, slot as i8, -1));
+                snap.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Đang dùng máy dò {} (ID {item_id}) để tải danh sách Boss...",
+                        if vip { "VIP" } else { "thường" }
+                    ),
+                );
+            } else {
+                snap.push_log(
+                    LogLevel::Warn,
+                    format!("Không tìm thấy máy dò ID {item_id} trong hành trang."),
+                );
+            }
+        }
+        AccountCommand::ResetSanBossStats => {
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.reset_san_boss_stats();
+            }
+            snap.san_boss_stats = Default::default();
+            snap.push_log(LogLevel::Info, "Đã xóa skip & đặt lại thống kê Săn Boss.");
+        }
+        AccountCommand::RefreshSkills => {
+            out.push(build_request_update_skill());
+            snap.push_log(LogLevel::Info, "Đang gửi yêu cầu tải bảng Skill từ server...");
+        }
         AccountCommand::ReviveOnSpot => {
-            if snap.is_dead && snap.settings.auto_recover_stuck_dead {
+            if snap.is_dead && death_recovery_enabled(snap, *active_auto) {
                 pause_auto_for_death_recovery(
                     snap,
                     active_auto,
@@ -880,7 +960,7 @@ fn handle_online_command(
         }
         AccountCommand::ReturnTown => {
             if (snap.is_dead || snap.death_recovery.is_blocking())
-                && snap.settings.auto_recover_stuck_dead
+                && death_recovery_enabled(snap, *active_auto)
             {
                 pause_auto_for_death_recovery(
                     snap,
@@ -1135,6 +1215,7 @@ fn handle_server_message(
         },
 
         // messageNotMap (-28): sub = 4 là đăng nhập thành công -> gửi clientOk (-28/13) + finishUpdate (-38)
+        // sub = 7 là bảng skill template từ server
         -28 => {
             if let Ok(sub) = msg.reader().read_i8() {
                 if sub == 4 {
@@ -1144,6 +1225,20 @@ fn handle_server_message(
                     );
                     out.push(build_client_ok());
                     out.push(build_finish_update());
+                } else if sub == 7 {
+                    match parse_skill_catalog(msg) {
+                        Ok(Some(skills)) => {
+                            let count = skills.len();
+                            store_skill_catalog(skills);
+                            resolve_skills_for_snapshot(snap);
+                            snap.push_log(
+                                LogLevel::Info,
+                                format!("Đã nạp bảng Skill ({count} cấp độ; acc sở hữu {} skill).", snap.skills.len()),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi đọc bảng Skill (-28/7): {e}")),
+                    }
                 } else if !snap.connection.is_online() {
                     snap.push_log(
                         LogLevel::Info,
@@ -1157,10 +1252,13 @@ fn handle_server_message(
         -30 => match parse_sub_command_char_info(msg) {
             Ok(Some(info)) => {
                 snap.char_id = info.char_id;
+                snap.gender = info.gender;
                 snap.char_name = info.name.clone();
                 snap.xu = info.xu;
                 snap.luong = info.luong;
                 snap.luong_khoa = info.luong_khoa;
+                snap.owned_skill_ids = info.skill_ids;
+                resolve_skills_for_snapshot(snap);
                 snap.bag.set_full_bag(info.bag);
                 snap.bag.set_full_box(info.box_items);
                 snap.connection = if snap.map_name.is_empty() {
@@ -1179,15 +1277,46 @@ fn handle_server_message(
                     ),
                 );
             }
-            Ok(None) => match nro_protocol::parse_sub_command_hp(msg) {
-                Ok(Some(hp)) => {
+            Ok(None) => {
+                if let Ok(Some(ids)) = parse_sub_command_me_load_skill(msg) {
+                    snap.owned_skill_ids = ids;
+                    resolve_skills_for_snapshot(snap);
+                } else if let Ok(Some((xu, luong, hp, mp, luong_khoa))) =
+                    parse_sub_command_me_vitals(msg)
+                {
+                    snap.xu = xu;
+                    snap.luong = luong;
                     snap.hp = hp;
+                    snap.mp = mp;
+                    snap.luong_khoa = luong_khoa;
                     snap.is_dead = hp <= 0;
                     snap.death_recovery.note_life(hp > 0);
+                } else if let Ok(Some(mp)) = parse_sub_command_mp(msg) {
+                    snap.mp = mp;
+                } else if let Ok(Some(sync)) = parse_sub_command_other_char_hp(msg) {
+                    if let Some(ch) = snap.map_chars.iter_mut().find(|c| c.char_id == sync.char_id) {
+                        ch.hp = sync.hp;
+                        ch.is_dead = sync.hp <= 0;
+                        if let Some(full) = sync.hp_full {
+                            ch.hp_full = full;
+                        }
+                        if let (Some(x), Some(y)) = (sync.x, sync.y) {
+                            ch.x = x;
+                            ch.y = y;
+                        }
+                    }
+                } else {
+                    match nro_protocol::parse_sub_command_hp(msg) {
+                        Ok(Some(hp)) => {
+                            snap.hp = hp;
+                            snap.is_dead = hp <= 0;
+                            snap.death_recovery.note_life(hp > 0);
+                        }
+                        Ok(None) => {}
+                        Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi cập nhật HP -30/5: {e}")),
+                    }
                 }
-                Ok(None) => {}
-                Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi cập nhật HP -30/5: {e}")),
-            },
+            }
             Err(e) => {
                 snap.push_log(
                     LogLevel::Error,
@@ -1210,6 +1339,8 @@ fn handle_server_message(
                 snap.npc_menu = None;
                 snap.client_input = None;
                 snap.shop = None;
+                snap.map_chars.clear();
+                snap.item_maps = map.items;
                 snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
                 snap.map_id = map.map_id;
                 snap.map_name = map.map_name;
@@ -1238,6 +1369,131 @@ fn handle_server_message(
                 );
             }
         },
+
+        // Danh sách TOP / Boss (-96)
+        -96 => match parse_top_list(msg) {
+            Ok(top) => {
+                let name_trimmed = top.top_name.trim();
+                let alive_count = top.entries.iter().filter(|e| e.is_alive()).count();
+                if name_trimmed.eq_ignore_ascii_case("Boss VIP") {
+                    snap.boss_list_vip = top.entries.clone();
+                } else if name_trimmed.eq_ignore_ascii_case("Boss") {
+                    snap.boss_list_normal = top.entries.clone();
+                }
+                if *active_auto == AutoKind::None {
+                    snap.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Đã tải DS {}: {} boss ({} đang sống).",
+                            top.top_name,
+                            top.entries.len(),
+                            alive_count
+                        ),
+                    );
+                }
+                if session_ready(snap) && !snap.death_recovery.is_blocking() {
+                    if let Some(runner) = auto_runner.as_mut() {
+                        let res = runner.on_event(
+                            now_millis(),
+                            &auto_context(snap),
+                            AutoEvent::TopList(&top),
+                            &snap.settings,
+                        );
+                        out.extend(apply_auto_output(res, snap, active_auto, auto_runner));
+                    }
+                }
+            }
+            Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi giải mã DS Boss (-96): {e}")),
+        },
+
+        // Nhân vật / Boss xuất hiện trên map (-5)
+        -5 => {
+            if let Ok(ch) = parse_player_add(msg) {
+                if let Some(existing) = snap.map_chars.iter_mut().find(|c| c.char_id == ch.char_id) {
+                    *existing = ch;
+                } else {
+                    snap.map_chars.push(ch);
+                }
+            }
+        }
+
+        // Nhân vật / Boss rời map (-6)
+        -6 => {
+            if let Ok(cid) = parse_player_remove(msg) {
+                snap.map_chars.retain(|c| c.char_id != cid);
+            }
+        }
+
+        // Nhân vật / Boss di chuyển (-7)
+        -7 => {
+            if let Ok(mv) = parse_player_move(msg) {
+                if let Some(ch) = snap.map_chars.iter_mut().find(|c| c.char_id == mv.char_id) {
+                    ch.x = mv.x;
+                    ch.y = mv.y;
+                }
+            }
+        }
+
+        // Đòn đánh giữa nhân vật / Boss (-60)
+        -60 => {
+            if let Ok(Some(dmg)) = parse_player_attack_damage(msg, snap.char_id) {
+                if dmg.target_char_id == snap.char_id {
+                    snap.hp = (snap.hp - dmg.damage as i32).max(0);
+                    if dmg.is_die {
+                        snap.hp = 0;
+                        snap.is_dead = true;
+                        snap.death_recovery.note_life(false);
+                    }
+                } else if let Some(ch) = snap
+                    .map_chars
+                    .iter_mut()
+                    .find(|c| c.char_id == dmg.target_char_id)
+                {
+                    ch.hp = (ch.hp - dmg.damage).max(0);
+                    if dmg.is_die || ch.hp == 0 {
+                        ch.hp = 0;
+                        ch.is_dead = true;
+                    }
+                }
+            }
+        }
+
+        // Vật phẩm mới rơi trên map (68 & -14)
+        68 => {
+            if let Ok(item) = parse_item_map_add(msg) {
+                if !snap.item_maps.iter().any(|i| i.item_map_id == item.item_map_id) {
+                    snap.item_maps.push(item);
+                }
+            }
+        }
+        -14 => {
+            if let Ok(item) = parse_item_map_drop_from_char(msg) {
+                if !snap.item_maps.iter().any(|i| i.item_map_id == item.item_map_id) {
+                    snap.item_maps.push(item);
+                }
+            }
+        }
+
+        // Vật phẩm trên map biến mất / được nhặt (-21, -20, -19)
+        -21 | -20 | -19 => {
+            if let Ok(item_map_id) = parse_item_map_id(msg) {
+                snap.item_maps.retain(|i| i.item_map_id != item_map_id);
+                if session_ready(snap) && !snap.death_recovery.is_blocking() {
+                    if let Some(runner) = auto_runner.as_mut() {
+                        let res = runner.on_event(
+                            now_millis(),
+                            &auto_context(snap),
+                            AutoEvent::ItemRemoved {
+                                item_map_id,
+                                by_me: msg.cmd == -20,
+                            },
+                            &snap.settings,
+                        );
+                        out.extend(apply_auto_output(res, snap, active_auto, auto_runner));
+                    }
+                }
+            }
+        }
 
         // Cập nhật hành trang (-36): tự động cập nhật số 1581 & 459
         -36 => match parse_bag_update(msg) {
@@ -1289,7 +1545,7 @@ fn handle_server_message(
                         died.y
                     ),
                 );
-                if snap.settings.auto_recover_stuck_dead {
+                if death_recovery_enabled(snap, *active_auto) {
                     // The timed recovery loop sends exactly one command per
                     // stage, including when repeated -17 packets arrive.
                 } else if snap.settings.auto_revive_on_dead {
@@ -1403,6 +1659,16 @@ fn auto_context(snap: &AccountSnapshot) -> AutoContext<'_> {
         is_dead: snap.is_dead,
         bulk_buy_enabled: snap.bulk_buy_enabled,
         focused_npc: snap.focused_npc,
+        char_id: snap.char_id,
+        gender: snap.gender,
+        zone_id: snap.zone_id,
+        hp: snap.hp,
+        hp_full: snap.hp_full,
+        mp: snap.mp,
+        mp_full: snap.mp_full,
+        map_chars: &snap.map_chars,
+        item_maps: &snap.item_maps,
+        skills: &snap.skills,
     }
 }
 
@@ -1444,6 +1710,8 @@ fn pause_auto_for_death_recovery(
     snap.client_input = None;
     snap.shop = None;
     snap.focused_npc = None;
+    snap.map_chars.clear();
+    snap.item_maps.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
 }
 
@@ -1453,25 +1721,40 @@ fn death_recovery_tick(
     active: &mut AutoKind,
     runner: &mut Option<AutoRunner>,
 ) -> (Vec<Message>, bool) {
-    let action = snap.death_recovery.action(
-        now,
-        snap.is_dead,
-        session_ready(snap),
-        snap.settings.auto_recover_stuck_dead,
-    );
+    let enabled = death_recovery_enabled(snap, *active);
+    let action = snap
+        .death_recovery
+        .action(now, snap.is_dead, session_ready(snap), enabled);
     match action {
         RecoveryAction::Revive => {
-            pause_auto_for_death_recovery(
-                snap,
-                active,
-                runner,
-                "Đang thử hồi sinh tại chỗ; chờ xác nhận server",
-            );
-            snap.push_log(
-                LogLevel::Info,
-                "Cứu kẹt chết: gửi hồi sinh. Mốc 2s/5s tính từ khi gửi thành công lệnh đầu.",
-            );
-            (vec![build_wake_up_from_dead()], false)
+            if *active == AutoKind::AutoSanBoss
+                && snap.settings.auto_san_boss.return_home_on_dead
+                && !snap.settings.auto_san_boss.revive_in_place_on_dead
+            {
+                pause_auto_for_death_recovery(
+                    snap,
+                    active,
+                    runner,
+                    "Nhân vật chết -> Đang về nhà...",
+                );
+                snap.push_log(
+                    LogLevel::Info,
+                    "Auto Săn Boss: gửi về nhà khi chết (quá 5s sẽ tự kết nối lại).",
+                );
+                (vec![build_return_town_from_dead()], false)
+            } else {
+                pause_auto_for_death_recovery(
+                    snap,
+                    active,
+                    runner,
+                    "Đang thử hồi sinh tại chỗ; chờ xác nhận server",
+                );
+                snap.push_log(
+                    LogLevel::Info,
+                    "Cứu kẹt chết: gửi hồi sinh. Mốc 2s/5s tính từ khi gửi thành công lệnh đầu.",
+                );
+                (vec![build_wake_up_from_dead()], false)
+            }
         }
         RecoveryAction::ReturnHome => {
             pause_auto_for_death_recovery(
@@ -1545,6 +1828,8 @@ fn auto_recovery_tick(
     snap.client_input = None;
     snap.shop = None;
     snap.focused_npc = None;
+    snap.map_chars.clear();
+    snap.item_maps.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
     snap.auto_status = AutoRunStatus::Paused {
         kind,
@@ -1571,7 +1856,7 @@ fn auto_recovery_tick(
 }
 
 fn record_sent_packet(packet: &Message, snap: &mut AccountSnapshot) {
-    if snap.settings.auto_recover_stuck_dead {
+    if death_recovery_enabled(snap, snap.active_auto_kind()) {
         match packet.cmd {
             -16 if snap.is_dead => snap.death_recovery.sent_revive(Instant::now()),
             -15 if snap.is_dead || snap.death_recovery.is_blocking() => {
@@ -1598,6 +1883,12 @@ fn apply_auto_output(
     snap.auto_status = out.status;
     if let Some(log) = out.log {
         snap.push_log(LogLevel::Info, log);
+    }
+    for log in out.logs {
+        snap.push_log(LogLevel::Info, log);
+    }
+    if let Some(stats) = out.san_boss_stats {
+        snap.san_boss_stats = stats;
     }
     if out.stopped {
         if let Some(auto) = runner.as_ref() {

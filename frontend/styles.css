@@ -20,3 +20,40 @@
 .trade-log-box{background:rgba(0,0,0,.22);border:1px solid var(--line);border-radius:10px;padding:.75rem;max-height:220px;overflow:auto;display:flex;flex-direction:column;gap:.35rem;font-size:.8rem}
 .trade-stat-big{font-size:1.7rem;font-weight:700;margin:.2rem 0}
 @media(max-width:900px){.trade-top,.trade-form-grid,.trade-bottom{grid-template-columns:1fr}}
+.sanboss-shell{padding:1.25rem;display:flex;flex-direction:column;gap:1.1rem}
+.sanboss-top{display:flex;align-items:center;justify-content:space-between;gap:.9rem;flex-wrap:wrap;padding-bottom:1rem;border-bottom:1px solid var(--line)}
+.sanboss-account-bar{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;flex:1;min-width:260px}
+.sanboss-account-bar select{min-width:250px;max-width:380px}
+.sanboss-live-meta{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;font-size:.82rem;color:#b2c4d6}
+.sanboss-mid{display:grid;grid-template-columns:1.05fr 1fr;gap:1rem;border-bottom:1px solid var(--line);padding-bottom:1rem;align-items:start}
+.sanboss-col{background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:10px;padding:.95rem;display:flex;flex-direction:column;gap:.75rem;min-width:0}
+.sanboss-col-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+.sanboss-col-head h3{margin:0;font-size:.95rem}
+.sanboss-num-grid{display:grid;grid-template-columns:1fr 1fr;gap:.65rem}
+.sanboss-num-grid .field{margin:0}
+.sanboss-check-grid{display:grid;grid-template-columns:1fr 1fr;gap:.45rem .8rem}
+.sanboss-check-grid .field.checkbox{margin:0;padding:.25rem 0}
+.sanboss-picker-bar{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
+.sanboss-picker-bar input{flex:1;min-width:130px;padding:.45rem .6rem;font-size:.82rem}
+.sanboss-picker-list{background:#101822;border:1px solid var(--line);border-radius:8px;padding:.45rem;height:255px;overflow-y:auto;display:flex;flex-direction:column;gap:.25rem}
+.sanboss-picker-row{display:flex;align-items:center;justify-content:space-between;gap:.55rem;padding:.38rem .5rem;border-radius:6px;border:1px solid transparent;font-size:.82rem}
+.sanboss-picker-row:hover{background:#182433;border-color:#263749}
+.sanboss-picker-row label{display:flex;align-items:center;gap:.55rem;cursor:pointer;flex:1;min-width:0}
+.sanboss-picker-row label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sanboss-boss-live{color:var(--green);font-size:.73rem;white-space:nowrap}
+.sanboss-boss-dead{color:#8195a9;font-size:.73rem;white-space:nowrap}
+.sanboss-boss-saved{color:#e7c67e;font-size:.73rem;white-space:nowrap}
+.sanboss-bottom{display:grid;grid-template-columns:225px minmax(0,1fr) 265px;gap:1rem;align-items:stretch}
+.sanboss-run-box,.sanboss-stat-box{background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:10px;padding:.9rem;display:flex;flex-direction:column;gap:.55rem}
+.sanboss-run-box{justify-content:center}
+.sanboss-log-col{background:rgba(0,0,0,.22);border:1px solid var(--line);border-radius:10px;padding:.75rem;height:290px;display:flex;flex-direction:column;gap:.55rem;overflow:hidden;min-width:0}
+.sanboss-log-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap;flex-shrink:0;padding-bottom:.45rem;border-bottom:1px solid var(--line)}
+.sanboss-log-entries{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:.3rem;min-height:0}
+.sanboss-stat-box{justify-content:space-between}
+.sanboss-stat-big{font-size:1.45rem;font-weight:700;color:#ffdc6e;letter-spacing:-.02em;padding:.35rem .55rem;border-radius:8px;background:rgba(255,220,110,.08);border:1px solid rgba(255,220,110,.25)}
+.sanboss-stat-rows{display:grid;gap:.4rem;font-size:.82rem}
+.sanboss-stat-row{display:flex;justify-content:space-between;gap:.5rem;border-bottom:1px dashed #243241;padding-bottom:.3rem}
+.sanboss-stat-row span{color:var(--muted)}
+.sanboss-stat-row strong{text-align:right;overflow-wrap:anywhere;font-weight:600}
+@media(max-width:1050px){.sanboss-mid,.sanboss-bottom{grid-template-columns:1fr}.sanboss-log-col{height:250px}}
+@media(max-width:650px){.sanboss-num-grid,.sanboss-check-grid{grid-template-columns:1fr}}

@@ -492,6 +492,9 @@ pub struct AutoSanBossConfig {
     pub return_home_on_dead: bool,
     pub revive_in_place_on_dead: bool,
     pub go_home_when_empty: bool,
+    pub selected_bosses_normal: Vec<String>,
+    pub selected_bosses_vip: Vec<String>,
+    pub selected_skill_ids: Vec<i8>,
 }
 
 impl Default for AutoSanBossConfig {
@@ -511,8 +514,24 @@ impl Default for AutoSanBossConfig {
             return_home_on_dead: true,
             revive_in_place_on_dead: false,
             go_home_when_empty: true,
+            selected_bosses_normal: Vec::new(),
+            selected_bosses_vip: Vec::new(),
+            selected_skill_ids: Vec::new(),
         }
     }
+}
+
+/// Thống kê trực tiếp của Auto Săn Boss để hiển thị trên UI Desktop/Web.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SanBossTelemetry {
+    pub killed_count: u32,
+    pub skipped_count: u32,
+    pub active_skip_count: usize,
+    pub active_boss_name: String,
+    pub damage_elapsed_ms: u64,
+    pub damage_timeout_sec: i32,
+    pub state_label: String,
 }
 
 /// Auto Doanh Trại — đối chiếu `DecompiledSource/Game1.Mod/AutoDoanhTrai.cs`.

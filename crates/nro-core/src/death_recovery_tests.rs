@@ -285,3 +285,39 @@ fn normal_unknown_hp_does_not_trigger_recovery_and_revive_success_resumes_existi
         matches!(&snap.auto_status, AutoRunStatus::Running { progress, .. } if progress.contains("Đã dùng: 2"))
     );
 }
+
+#[test]
+fn san_boss_stuck_death_triggers_return_then_reconnect_and_resumes_after_login() {
+    let (mut snap, config, _, mut active, mut runner) = setup(AutoKind::AutoSanBoss);
+    snap.settings.auto_recover_stuck_dead = false;
+    snap.settings.auto_san_boss.return_home_on_dead = true;
+    snap.settings.auto_san_boss.revive_in_place_on_dead = false;
+    snap.bag.set_full_bag(vec![Some(nro_protocol::BagItem {
+        index_ui: 0,
+        template_id: 1296,
+        quantity: 1,
+        info: String::new(),
+        content: String::new(),
+        options: vec![],
+    })]);
+
+    deliver(&died(), &mut snap, &config, &mut active, &mut runner);
+    let sent = Instant::now();
+    let (packets, reconnect) = death_recovery_tick(sent, &mut snap, &mut active, &mut runner);
+    assert_eq!(packets, [build_return_town_from_dead()]);
+    assert!(!reconnect);
+    record_sent_packet(&packets[0], &mut snap);
+    assert!(matches!(snap.auto_status, AutoRunStatus::Paused { .. }));
+
+    // After 5s stuck dead, worker forces reconnect while preserving AutoSanBoss
+    let (_, reconnect) = death_recovery_tick(
+        sent + Duration::from_millis(5001),
+        &mut snap,
+        &mut active,
+        &mut runner,
+    );
+    assert!(reconnect);
+    assert_eq!(active, AutoKind::AutoSanBoss);
+    assert!(runner.is_some());
+    assert!(snap.death_recovery.waiting_login());
+}

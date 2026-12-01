@@ -347,7 +347,7 @@ async fn command_validation_is_atomic_for_unknown_ids_and_rejects_unimplemented_
             Method::POST,
             "/api/commands",
             ident,
-            Some(json!({"ids":["a"],"action":"start","kind":"AutoSanBoss"})),
+            Some(json!({"ids":["a"],"action":"start","kind":"AutoPhaLe"})),
             origin
         )
         .await
@@ -645,3 +645,6 @@ mod transfer;
 
 #[path = "maintenance_api_tests.rs"]
 mod maintenance;
+
+#[path = "san_boss_api_tests.rs"]
+mod san_boss;

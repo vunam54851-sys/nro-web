@@ -25,6 +25,11 @@ pub enum AccountCommand {
     StartAuto(AutoKind),
     RetryTravel,
     StopAuto(String),
+    ScanBossList {
+        vip: bool,
+    },
+    ResetSanBossStats,
+    RefreshSkills,
     ReviveOnSpot,
     ReturnTown,
     ChangeZone(i8),

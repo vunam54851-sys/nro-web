@@ -101,6 +101,7 @@ fn self_stop_restarts_twice_then_reconnects_with_new_runner_and_manual_stop_canc
                 kind: active,
                 reason: "Completed batch quota".into(),
             },
+            ..Default::default()
         };
         apply_auto_output(output, &mut snap, &mut active, &mut runner);
         assert!(runner.is_none());

@@ -202,6 +202,16 @@ impl World {
             is_dead: false,
             bulk_buy_enabled: true,
             focused_npc: Some(39),
+            char_id: 1,
+            gender: 0,
+            zone_id: 0,
+            hp: 1000,
+            hp_full: 1000,
+            mp: 1000,
+            mp_full: 1000,
+            map_chars: &[],
+            item_maps: &[],
+            skills: &[],
         }
     }
 }

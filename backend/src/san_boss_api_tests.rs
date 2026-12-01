@@ -1,0 +1,144 @@
+use super::*;
+
+#[tokio::test]
+async fn san_boss_bootstrap_settings_and_validation() {
+    let (state, _) = setup().await;
+    let (token, csrf) = identity(&state).await;
+    let ident = Some((token.as_str(), csrf.as_str()));
+    let origin = "https://frontend.example";
+
+    let (status, _, boot) = call(&state, Method::GET, "/api/bootstrap", ident, None, origin).await;
+    assert_eq!(status, StatusCode::OK);
+    let supported = boot["supported_autos"].as_array().unwrap();
+    assert!(supported.iter().any(|v| v == "AutoSanBoss"));
+    assert_eq!(boot["defaults"]["auto_san_boss"]["use_detector_normal"], true);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["boss_damage_timeout_sec"], 5);
+
+    assert_eq!(
+        call(&state, Method::POST, "/api/accounts", ident, Some(account("boss1")), origin)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let mut cfg = ToolSettings::default();
+    cfg.auto_san_boss.use_detector_normal = true;
+    cfg.auto_san_boss.use_detector_vip = true;
+    cfg.auto_san_boss.delay_switch_boss_ms = 800;
+    cfg.auto_san_boss.boss_damage_timeout_sec = 9;
+    cfg.auto_san_boss.home_rescan_delay_ms = 1200;
+    cfg.auto_san_boss.eat_pean_percent = 65;
+    cfg.auto_san_boss.tan_sat_nguoi = true;
+    cfg.auto_san_boss.selected_bosses_normal = vec!["Fide Đại Đế".into()];
+    cfg.auto_san_boss.selected_bosses_vip = vec!["Xen Bọ Hung".into()];
+    cfg.auto_san_boss.selected_skill_ids = vec![0, 4];
+
+    assert_eq!(
+        call(
+            &state,
+            Method::PUT,
+            "/api/settings",
+            ident,
+            Some(json!({"ids":["boss1"],"settings":cfg})),
+            origin
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let stored = state.vault.load().unwrap();
+    let saved = stored.core().effective_settings(&stored.accounts.accounts[0]);
+    assert_eq!(saved.auto_san_boss.selected_bosses_normal, vec!["Fide Đại Đế"]);
+    assert_eq!(saved.auto_san_boss.selected_bosses_vip, vec!["Xen Bọ Hung"]);
+    assert_eq!(saved.auto_san_boss.selected_skill_ids, vec![0, 4]);
+
+    let mut world_json = Value::Null;
+    for _ in 0..50 {
+        let (status, _, body) = call(
+            &state,
+            Method::GET,
+            "/api/world?account=boss1",
+            ident,
+            None,
+            origin,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        world_json = body;
+        if world_json["detail"]["settings"]["auto_san_boss"]["selected_bosses_normal"]
+            == json!(["Fide Đại Đế"])
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(world_json["accounts"][0]["san_boss_killed"], 0);
+    assert_eq!(world_json["accounts"][0]["san_boss_skipped"], 0);
+    assert_eq!(
+        world_json["detail"]["settings"]["auto_san_boss"]["selected_bosses_normal"],
+        json!(["Fide Đại Đế"])
+    );
+    assert_eq!(
+        world_json["detail"]["settings"]["auto_san_boss"]["selected_bosses_vip"],
+        json!(["Xen Bọ Hung"])
+    );
+    assert_eq!(
+        world_json["detail"]["settings"]["auto_san_boss"]["selected_skill_ids"],
+        json!([0, 4])
+    );
+    assert!(world_json["detail"]["san_boss_stats"].is_object());
+    assert!(world_json["detail"]["boss_list_normal"].is_array());
+    assert!(world_json["detail"]["boss_list_vip"].is_array());
+    assert!(world_json["detail"]["skills"].is_array());
+
+    // Reject out-of-range auto_san_boss fields
+    let mut bad_cfg = ToolSettings::default();
+    bad_cfg.auto_san_boss.delay_switch_boss_ms = 10;
+    assert!(validate_settings(&bad_cfg).is_err());
+
+    let mut bad_timeout = ToolSettings::default();
+    bad_timeout.auto_san_boss.boss_damage_timeout_sec = 0;
+    assert!(validate_settings(&bad_timeout).is_err());
+
+    let mut bad_rescan = ToolSettings::default();
+    bad_rescan.auto_san_boss.home_rescan_delay_ms = 50;
+    assert!(validate_settings(&bad_rescan).is_err());
+
+    let mut bad_pean = ToolSettings::default();
+    bad_pean.auto_san_boss.eat_pean_percent = 99;
+    assert!(validate_settings(&bad_pean).is_err());
+
+    let mut bad_skill = ToolSettings::default();
+    bad_skill.auto_san_boss.selected_skill_ids = vec![-1];
+    assert!(validate_settings(&bad_skill).is_err());
+
+    let mut bad_boss_count = ToolSettings::default();
+    bad_boss_count.auto_san_boss.selected_bosses_normal = (0..257).map(|i| format!("Boss {i}")).collect();
+    assert!(validate_settings(&bad_boss_count).is_err());
+}
+
+#[tokio::test]
+async fn san_boss_commands_are_accepted() {
+    let (state, _) = setup().await;
+    let (token, csrf) = identity(&state).await;
+    let ident = Some((token.as_str(), csrf.as_str()));
+    let origin = "https://frontend.example";
+
+    call(&state, Method::POST, "/api/accounts", ident, Some(account("boss2")), origin).await;
+
+    for payload in [
+        json!({"ids":["boss2"],"action":"scan_boss_list","vip":false}),
+        json!({"ids":["boss2"],"action":"scan_boss_list","vip":true}),
+        json!({"ids":["boss2"],"action":"refresh_skills"}),
+        json!({"ids":["boss2"],"action":"reset_san_boss_stats"}),
+        json!({"ids":["boss2"],"action":"start","kind":"AutoSanBoss"}),
+    ] {
+        assert_eq!(
+            call(&state, Method::POST, "/api/commands", ident, Some(payload), origin)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+}
