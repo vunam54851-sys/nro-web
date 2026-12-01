@@ -14,6 +14,8 @@ const MAX_TRADE_LOGS: usize = 200;
 const TRAVEL_TIMEOUT_MS: u64 = 10_000;
 const ZONE_TIMEOUT_MS: u64 = 4_000;
 const TRADE_STEP_TIMEOUT_MS: u64 = 15_000;
+const RECEIVER_RECONNECT_GRACE_MS: u64 = 90_000;
+const SENDER_RECONNECT_GRACE_MS: u64 = 60_000;
 const MAX_SENDER_RETRIES: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,11 +259,13 @@ pub struct TradeCoordinator {
     receiver_travel: TravelDriver,
     receiver_last_trade_seq: u64,
     receiver_last_info_seq: u64,
+    receiver_offline_since: Option<u64>,
     active_sender_id: Option<String>,
     sender_prev_auto: AutoKind,
     sender_travel: TravelDriver,
     sender_last_trade_seq: u64,
     sender_last_info_seq: u64,
+    sender_offline_since: Option<u64>,
     sender_turns_target: u64,
     sender_turns_done: u64,
     sender_retries: u8,
@@ -296,11 +300,13 @@ impl TradeCoordinator {
             receiver_travel: TravelDriver::default(),
             receiver_last_trade_seq: 0,
             receiver_last_info_seq: 0,
+            receiver_offline_since: None,
             active_sender_id: None,
             sender_prev_auto: AutoKind::None,
             sender_travel: TravelDriver::default(),
             sender_last_trade_seq: 0,
             sender_last_info_seq: 0,
+            sender_offline_since: None,
             sender_turns_target: 0,
             sender_turns_done: 0,
             sender_retries: 0,
@@ -396,6 +402,8 @@ impl TradeCoordinator {
         self.sender_turns_target = 0;
         self.next_invite_allowed_ms = now_ms;
         self.receiver_travel.reset();
+        self.receiver_offline_since = None;
+        self.sender_offline_since = None;
         self.receiver_last_trade_seq = recv.trade_event_seq;
         self.receiver_last_info_seq = recv.info_seq;
         self.receiver_prev_auto = recv.active_auto_kind();
@@ -483,6 +491,7 @@ impl TradeCoordinator {
         self.sender_turns_done = 0;
         self.sender_turns_target = 0;
         self.sender_retries = 0;
+        self.sender_offline_since = None;
         self.sender_travel.reset();
     }
 
@@ -524,8 +533,112 @@ impl TradeCoordinator {
             return;
         };
         if !recv.connection.is_online() || recv.char_id == 0 {
-            self.stop(mgr, &format!("Acc nhận {rid} bị mất kết nối / Offline"));
+            if is_reconnecting(&recv) {
+                let since = match self.receiver_offline_since {
+                    Some(t) => t,
+                    None => {
+                        self.cancel_open_trade(mgr);
+                        self.reset_single_trade_flags();
+                        self.receiver_offline_since = Some(now_ms);
+                        self.status = format!(
+                            "Acc nhận {rid} đang kết nối lại ({})...",
+                            recv.connection.label()
+                        );
+                        self.push_log(
+                            LogLevel::Warn,
+                            format!(
+                                "[Acc nhận: {rid}] Tạm mất kết nối ({}); chờ tối đa {}s để tự tiếp tục GD...",
+                                recv.connection.label(),
+                                RECEIVER_RECONNECT_GRACE_MS / 1000
+                            ),
+                        );
+                        now_ms
+                    }
+                };
+                if now_ms.saturating_sub(since) >= RECEIVER_RECONNECT_GRACE_MS {
+                    self.stop(
+                        mgr,
+                        &format!(
+                            "Acc nhận {rid} không kết nối lại được sau {}s",
+                            RECEIVER_RECONNECT_GRACE_MS / 1000
+                        ),
+                    );
+                }
+                return;
+            }
+            self.stop(
+                mgr,
+                &format!("Acc nhận {rid} bị mất kết nối / {}", recv.connection.label()),
+            );
             return;
+        }
+        if self.receiver_offline_since.take().is_some() {
+            self.receiver_last_trade_seq = recv.trade_event_seq;
+            self.receiver_last_info_seq = recv.info_seq;
+            self.receiver_travel.reset();
+            self.reset_single_trade_flags();
+            self.phase = CoordPhase::PrepReceiver;
+            self.push_log(
+                LogLevel::Info,
+                format!("[Acc nhận: {rid}] Đã kết nối lại Online; kiểm tra map/khu để tiếp tục GD."),
+            );
+        }
+
+        // Nếu đang có Acc gửi và Acc gửi tạm reconnect -> chờ tối đa 60s rồi tự tiếp tục lượt đang dở
+        if let Some(sid) = self.active_sender_id.clone() {
+            if let Some(sender) = mgr.snapshot(&sid) {
+                if !sender.connection.is_online() || sender.char_id == 0 {
+                    if is_reconnecting(&sender) {
+                        let since = match self.sender_offline_since {
+                            Some(t) => t,
+                            None => {
+                                self.cancel_open_trade(mgr);
+                                self.reset_single_trade_flags();
+                                self.sender_offline_since = Some(now_ms);
+                                self.status = format!(
+                                    "Acc gửi {sid} đang kết nối lại ({})...",
+                                    sender.connection.label()
+                                );
+                                self.push_log(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "[Acc gửi: {sid}] Tạm mất kết nối ({}); chờ tối đa {}s để tiếp tục...",
+                                        sender.connection.label(),
+                                        SENDER_RECONNECT_GRACE_MS / 1000
+                                    ),
+                                );
+                                now_ms
+                            }
+                        };
+                        if now_ms.saturating_sub(since) >= SENDER_RECONNECT_GRACE_MS {
+                            self.skip_active_sender(
+                                mgr,
+                                &format!(
+                                    "Không kết nối lại được sau {}s",
+                                    SENDER_RECONNECT_GRACE_MS / 1000
+                                ),
+                            );
+                        }
+                        return;
+                    }
+                } else if self.sender_offline_since.take().is_some() {
+                    self.sender_last_trade_seq = sender.trade_event_seq;
+                    self.sender_last_info_seq = sender.info_seq;
+                    self.sender_travel.reset();
+                    self.reset_single_trade_flags();
+                    if self.phase != CoordPhase::PrepReceiver {
+                        self.phase = CoordPhase::PrepSender;
+                    }
+                    self.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "[Acc gửi: {sid}] Đã kết nối lại Online; quay lại điểm hẹn để tiếp tục lượt {}/{}.",
+                            self.sender_turns_done + 1,
+                            self.sender_turns_target
+                        ),
+                    );
+                }
+            }
         }
 
         // Kiểm tra thông báo lỗi nghiêm trọng từ server trên Acc nhận (đầy túi, không thể GD...)
@@ -572,7 +685,12 @@ impl TradeCoordinator {
                                 recv.map_name, recv.zone_id, recv.x, recv.y
                             ),
                         );
-                        self.phase = CoordPhase::PickNextSender;
+                        self.phase = if self.active_sender_id.is_some() {
+                            self.sender_travel.reset();
+                            CoordPhase::PrepSender
+                        } else {
+                            CoordPhase::PickNextSender
+                        };
                     }
                     TravelStep::Failed(err) => {
                         self.stop(mgr, &err);
@@ -689,7 +807,12 @@ impl TradeCoordinator {
                     TravelStep::Failed(err) => {
                         self.push_log(LogLevel::Warn, format!("Bỏ qua {sid}: {err}"));
                         self.restore_active_sender(mgr, true);
-                        self.phase = CoordPhase::PickNextSender;
+                        self.phase = if self.active_sender_id.is_some() {
+                            self.sender_travel.reset();
+                            CoordPhase::PrepSender
+                        } else {
+                            CoordPhase::PickNextSender
+                        };
                     }
                 }
             }
@@ -966,7 +1089,12 @@ impl TradeCoordinator {
                             format!("Hoàn tất acc gửi {sid}; chuyển sang acc kế tiếp."),
                         );
                         self.restore_active_sender(mgr, true);
-                        self.phase = CoordPhase::PickNextSender;
+                        self.phase = if self.active_sender_id.is_some() {
+                            self.sender_travel.reset();
+                            CoordPhase::PrepSender
+                        } else {
+                            CoordPhase::PickNextSender
+                        };
                     } else {
                         self.phase = CoordPhase::CooldownNextTrade {
                             until: now_ms.saturating_add(self.config.delay_between_trades_ms),
@@ -1179,6 +1307,16 @@ fn find_capsule_index(maps: &[CapsuleDestination], target: &str) -> Option<(u8, 
                 .find(|(_, d)| normalize_map_name(&d.map_name).contains(&tgt))
         })
         .and_then(|(i, d)| u8::try_from(i).ok().map(|idx| (idx, d.map_name.clone())))
+}
+
+fn is_reconnecting(snap: &AccountSnapshot) -> bool {
+    matches!(
+        snap.connection,
+        crate::state::ConnectionStatus::Connecting
+            | crate::state::ConnectionStatus::LoggingIn
+            | crate::state::ConnectionStatus::Reconnecting { .. }
+            | crate::state::ConnectionStatus::ReconnectWaiting { .. }
+    )
 }
 
 fn is_fatal_trade_info(text: &str) -> bool {
