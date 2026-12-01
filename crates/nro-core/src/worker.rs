@@ -817,6 +817,13 @@ fn handle_offline_command(
             *auto_runner = None;
             snap.auto_status = AutoRunStatus::Stopped { kind: prev, reason };
         }
+        AccountCommand::ResetTrichXuatStats => {
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.reset_trich_xuat_stats();
+            }
+            snap.trich_xuat_stats = Default::default();
+            snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Trích Xuất TT.");
+        }
         _ => {
             snap.push_log(
                 LogLevel::Warn,
@@ -941,6 +948,13 @@ fn handle_online_command(
             }
             snap.san_boss_stats = Default::default();
             snap.push_log(LogLevel::Info, "Đã xóa skip & đặt lại thống kê Săn Boss.");
+        }
+        AccountCommand::ResetTrichXuatStats => {
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.reset_trich_xuat_stats();
+            }
+            snap.trich_xuat_stats = Default::default();
+            snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Trích Xuất TT.");
         }
         AccountCommand::RefreshSkills => {
             out.push(build_request_update_skill());
@@ -1167,6 +1181,19 @@ fn handle_server_message(
                 }
             }
         }
+        38 => match nro_protocol::parse_npc_say(msg) {
+            Ok(say) => {
+                if *active_auto == AutoKind::AutoTrichXuat
+                    || snap.settings.npc_menu_helper.is_spy_enabled
+                {
+                    snap.push_log(
+                        LogLevel::Server,
+                        format!("NPC {} nói: {}", say.npc_id, say.text),
+                    );
+                }
+            }
+            Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi lời thoại NPC (38): {e}")),
+        },
         -44 => match nro_protocol::parse_shop(msg) {
             Ok(shop) => {
                 snap.shop = Some(shop);
@@ -1611,39 +1638,41 @@ fn handle_server_message(
     }
     if session_ready(snap) {
         *reconnect_attempts = 0;
-        let event = match msg.cmd {
-            32 | 33 => snap
-                .npc_menu
-                .clone()
-                .map(|menu| (Some(menu), None, None, None)),
-            -44 => nro_protocol::parse_shop(msg)
-                .ok()
-                .map(|shop| (None, Some(shop), None, None)),
-            -125 => nro_protocol::parse_client_input(msg)
-                .ok()
-                .map(|input| (None, None, Some(input), None)),
-            -25 | -26 => parse_utf_message(msg)
-                .ok()
-                .map(|text| (None, None, None, Some(text))),
-            _ => None,
-        };
-        if let (Some(runner), Some((menu, shop, input, text))) = (
-            auto_runner
-                .as_mut()
-                .filter(|_| !snap.death_recovery.is_blocking()),
-            event,
-        ) {
-            let event = if let Some(ref m) = menu {
-                AutoEvent::Menu(m)
-            } else if let Some(ref s) = shop {
-                AutoEvent::Shop(s)
-            } else if let Some(ref i) = input {
-                AutoEvent::Input(i)
+        let menu_ev = matches!(msg.cmd, 32 | 33)
+            .then(|| snap.npc_menu.clone())
+            .flatten();
+        let shop_ev = (msg.cmd == -44)
+            .then(|| nro_protocol::parse_shop(msg).ok())
+            .flatten();
+        let input_ev = (msg.cmd == -125)
+            .then(|| nro_protocol::parse_client_input(msg).ok())
+            .flatten();
+        let say_ev = (msg.cmd == 38)
+            .then(|| nro_protocol::parse_npc_say(msg).ok())
+            .flatten();
+        let info_ev = matches!(msg.cmd, -25 | -26)
+            .then(|| parse_utf_message(msg).ok())
+            .flatten();
+        if let Some(runner) = auto_runner
+            .as_mut()
+            .filter(|_| !snap.death_recovery.is_blocking())
+        {
+            let event = if let Some(ref m) = menu_ev {
+                Some(AutoEvent::Menu(m))
+            } else if let Some(ref s) = shop_ev {
+                Some(AutoEvent::Shop(s))
+            } else if let Some(ref i) = input_ev {
+                Some(AutoEvent::Input(i))
+            } else if let Some(ref say) = say_ev {
+                Some(AutoEvent::NpcSay(say))
             } else {
-                AutoEvent::Info(text.as_deref().unwrap_or_default())
+                info_ev.as_deref().map(AutoEvent::Info)
             };
-            let result = runner.on_event(now_millis(), &auto_context(snap), event, &snap.settings);
-            out.extend(apply_auto_output(result, snap, active_auto, auto_runner));
+            if let Some(event) = event {
+                let result =
+                    runner.on_event(now_millis(), &auto_context(snap), event, &snap.settings);
+                out.extend(apply_auto_output(result, snap, active_auto, auto_runner));
+            }
         }
     }
     out
@@ -1889,6 +1918,9 @@ fn apply_auto_output(
     }
     if let Some(stats) = out.san_boss_stats {
         snap.san_boss_stats = stats;
+    }
+    if let Some(stats) = out.trich_xuat_stats {
+        snap.trich_xuat_stats = stats;
     }
     if out.stopped {
         if let Some(auto) = runner.as_ref() {

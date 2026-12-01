@@ -1,5 +1,5 @@
 //! NPC menus and shops, matching Controller.cs cases 32/-44 and ClientInput.
-use crate::{ClientInputPacket, ItemOption, Message, NpcMenuPacket, ProtocolError};
+use crate::{ClientInputPacket, ItemOption, Message, NpcMenuPacket, NpcSayPacket, ProtocolError};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +104,13 @@ pub fn parse_npc_menu(msg: &Message) -> Result<NpcMenuPacket, ProtocolError> {
         say,
         options,
     })
+}
+
+pub fn parse_npc_say(msg: &Message) -> Result<NpcSayPacket, ProtocolError> {
+    let mut r = msg.reader();
+    let npc_id = r.read_i16()?;
+    let text = r.read_utf()?;
+    Ok(NpcSayPacket { npc_id, text })
 }
 
 pub fn parse_ui_menu(msg: &Message, npc_id: i16) -> Result<NpcMenuPacket, ProtocolError> {

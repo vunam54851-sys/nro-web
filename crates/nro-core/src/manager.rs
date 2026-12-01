@@ -29,6 +29,7 @@ pub enum AccountCommand {
         vip: bool,
     },
     ResetSanBossStats,
+    ResetTrichXuatStats,
     RefreshSkills,
     ReviveOnSpot,
     ReturnTown,

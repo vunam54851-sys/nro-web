@@ -28,6 +28,7 @@ pub struct ToolSettings {
     pub auto_phan_ra: AutoPhanRaConfig,
     pub auto_do_kiep: AutoDoKiepConfig,
     pub auto_san_boss: AutoSanBossConfig,
+    pub auto_trich_xuat: AutoTrichXuatConfig,
     pub auto_doanh_trai: AutoDoanhTraiConfig,
     pub npc_menu_helper: NpcMenuHelperConfig,
 }
@@ -53,6 +54,7 @@ impl Default for ToolSettings {
             auto_phan_ra: AutoPhanRaConfig::default(),
             auto_do_kiep: AutoDoKiepConfig::default(),
             auto_san_boss: AutoSanBossConfig::default(),
+            auto_trich_xuat: AutoTrichXuatConfig::default(),
             auto_doanh_trai: AutoDoanhTraiConfig::default(),
             npc_menu_helper: NpcMenuHelperConfig::default(),
         }
@@ -532,6 +534,78 @@ pub struct SanBossTelemetry {
     pub damage_elapsed_ms: u64,
     pub damage_timeout_sec: i32,
     pub state_label: String,
+}
+
+/// Một dòng vật phẩm trong Auto Dùng Nhiều Item của `AutoTrichXuat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrichXuatItemEntry {
+    pub item_id: i16,
+    pub item_name: String,
+    pub delay_seconds: i32,
+    pub enabled: bool,
+}
+
+impl Default for TrichXuatItemEntry {
+    fn default() -> Self {
+        Self {
+            item_id: 0,
+            item_name: String::new(),
+            delay_seconds: 3600,
+            enabled: true,
+        }
+    }
+}
+
+/// Auto Trích Xuất Tiên Thiên + Auto Dùng Nhiều Item — đối chiếu `DecompiledSource/Game1.Mod/AutoTrichXuat.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoTrichXuatConfig {
+    pub extract_enabled: bool,
+    pub extract_delay_seconds: i32,
+    pub menu_retry_delay_ms: i32,
+    pub hide_ui: bool,
+    pub item_auto_enabled: bool,
+    pub items: Vec<TrichXuatItemEntry>,
+    pub use_saved_location: bool,
+    pub saved_map_id: u8,
+    pub saved_map_name: String,
+    pub saved_zone_id: i8,
+    pub saved_x: i16,
+    pub saved_y: i16,
+}
+
+impl Default for AutoTrichXuatConfig {
+    fn default() -> Self {
+        Self {
+            extract_enabled: true,
+            extract_delay_seconds: 60,
+            menu_retry_delay_ms: 300,
+            hide_ui: true,
+            item_auto_enabled: false,
+            items: Vec::new(),
+            use_saved_location: false,
+            saved_map_id: 5,
+            saved_map_name: String::new(),
+            saved_zone_id: -1,
+            saved_x: -1,
+            saved_y: -1,
+        }
+    }
+}
+
+/// Thống kê trực tiếp của Auto Trích Xuất Tiên Thiên để hiển thị cố định trên UI Web.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrichXuatTelemetry {
+    pub extracts_done: u32,
+    pub items_used: u32,
+    pub state_label: String,
+    pub item_status_label: String,
+    pub next_extract_in_secs: u32,
+    pub last_linh_khi: Option<i64>,
+    pub last_req_linh_khi: Option<i64>,
+    pub last_binh_count: Option<i64>,
 }
 
 /// Auto Doanh Trại — đối chiếu `DecompiledSource/Game1.Mod/AutoDoanhTrai.cs`.

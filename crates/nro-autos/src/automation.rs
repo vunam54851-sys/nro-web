@@ -1,6 +1,6 @@
 use crate::{
     buy_many::BuyManyRunner, gop::GopRunner, npc_exchange::NpcExchangeRunner,
-    san_boss::SanBossRunner,
+    san_boss::SanBossRunner, trich_xuat::TrichXuatRunner,
 };
 use crate::{AutoDungNhanhRunner, AutoKind, AutoRunStatus, AutoTickOutput, ToolSettings};
 use nro_protocol::*;
@@ -73,6 +73,7 @@ pub enum AutoEvent<'a> {
     TopList(&'a TopListPacket),
     ItemRemoved { item_map_id: i16, by_me: bool },
     Menu(&'a NpcMenuPacket),
+    NpcSay(&'a NpcSayPacket),
     Shop(&'a ShopPacket),
     Input(&'a ClientInputPacket),
     Info(&'a str),
@@ -136,6 +137,7 @@ enum AutoEngine {
     Npc(NpcExchangeRunner),
     Gop(GopRunner),
     SanBoss(SanBossRunner),
+    TrichXuat(TrichXuatRunner),
 }
 
 pub struct AutoRunner {
@@ -156,6 +158,15 @@ impl AutoRunner {
             AutoKind::AutoGop => Some(crate::MapDestination::default()),
             AutoKind::AutoMuaNhieu => Some(settings.auto_mua_nhieu.destination.clone()),
             AutoKind::NpcMenuHelper => Some(settings.npc_menu_helper.destination.clone()),
+            AutoKind::AutoTrichXuat => {
+                let cfg = &settings.auto_trich_xuat;
+                (cfg.use_saved_location && !cfg.saved_map_name.trim().is_empty()).then(|| {
+                    crate::MapDestination {
+                        map_id: cfg.saved_map_id,
+                        map_name: cfg.saved_map_name.clone(),
+                    }
+                })
+            }
             _ => None,
         };
         let engine = match kind {
@@ -174,6 +185,9 @@ impl AutoRunner {
             )),
             AutoKind::AutoSanBoss => {
                 AutoEngine::SanBoss(SanBossRunner::new(settings.auto_san_boss.clone()))
+            }
+            AutoKind::AutoTrichXuat => {
+                AutoEngine::TrichXuat(TrichXuatRunner::new(settings.auto_trich_xuat.clone()))
             }
             _ => return None,
         };
@@ -202,12 +216,33 @@ impl AutoRunner {
         match &mut self.engine {
             AutoEngine::DungNhanh(runner) => runner.sync_config(&settings.auto_dung_nhanh),
             AutoEngine::SanBoss(runner) => runner.sync_config(&settings.auto_san_boss),
+            AutoEngine::TrichXuat(runner) => {
+                runner.sync_config(&settings.auto_trich_xuat);
+                if !self.travel.as_ref().is_some_and(|t| t.active()) {
+                    let cfg = &settings.auto_trich_xuat;
+                    self.travel =
+                        (cfg.use_saved_location && !cfg.saved_map_name.trim().is_empty()).then(
+                            || {
+                                crate::travel::Travel::new(crate::MapDestination {
+                                    map_id: cfg.saved_map_id,
+                                    map_name: cfg.saved_map_name.clone(),
+                                })
+                            },
+                        );
+                }
+            }
             _ => {}
         }
     }
 
     pub fn reset_san_boss_stats(&mut self) {
         if let AutoEngine::SanBoss(runner) = &mut self.engine {
+            runner.reset_stats();
+        }
+    }
+
+    pub fn reset_trich_xuat_stats(&mut self) {
+        if let AutoEngine::TrichXuat(runner) = &mut self.engine {
             runner.reset_stats();
         }
     }
@@ -224,6 +259,7 @@ impl AutoRunner {
                 AutoEngine::Npc(r) => r.prepare_reconnect(),
                 AutoEngine::Gop(r) => r.prepare_reconnect(),
                 AutoEngine::SanBoss(r) => r.prepare_reconnect(),
+                AutoEngine::TrichXuat(r) => r.prepare_reconnect(),
                 AutoEngine::DungNhanh(_) => {}
             }
         }
@@ -292,6 +328,7 @@ impl AutoRunner {
             AutoEngine::Gop(r) => r.prepare_reconnect(),
             AutoEngine::Npc(r) => r.prepare_reconnect(),
             AutoEngine::SanBoss(r) => r.prepare_reconnect(),
+            AutoEngine::TrichXuat(r) => r.prepare_reconnect(),
             AutoEngine::DungNhanh(_) => {}
         }
     }
@@ -367,6 +404,7 @@ impl AutoRunner {
                     AutoEngine::MuaNhieu(r) => r.resume_npc(),
                     AutoEngine::Gop(r) => r.resume_npc(),
                     AutoEngine::Npc(r) => Some(r.resume_npc()),
+                    AutoEngine::TrichXuat(r) => r.resume_npc(),
                     AutoEngine::DungNhanh(_) | AutoEngine::SanBoss(_) => None,
                 }
             };
@@ -403,6 +441,7 @@ impl AutoRunner {
                 AutoEngine::Npc(r) => r.resume(now, ctx),
                 AutoEngine::Gop(r) => r.resume(now, ctx),
                 AutoEngine::SanBoss(r) => r.tick(now, ctx),
+                AutoEngine::TrichXuat(r) => r.resume(now, ctx),
             };
             if !out.stopped {
                 out.log =
@@ -422,6 +461,7 @@ impl AutoRunner {
             AutoEngine::Npc(r) => r.tick(now, ctx),
             AutoEngine::Gop(r) => r.tick(now, ctx),
             AutoEngine::SanBoss(r) => r.tick(now, ctx),
+            AutoEngine::TrichXuat(r) => r.tick(now, ctx),
         }
     }
 
@@ -491,6 +531,7 @@ impl AutoRunner {
             AutoEngine::Npc(r) => r.on_event(now, ctx, event),
             AutoEngine::Gop(r) => r.on_event(now, ctx, event),
             AutoEngine::SanBoss(r) => r.on_event(now, ctx, event),
+            AutoEngine::TrichXuat(r) => r.on_event(now, ctx, event),
         }
     }
 
@@ -501,6 +542,7 @@ impl AutoRunner {
             AutoEngine::Npc(_) => AutoKind::NpcMenuHelper,
             AutoEngine::Gop(_) => AutoKind::AutoGop,
             AutoEngine::SanBoss(_) => AutoKind::AutoSanBoss,
+            AutoEngine::TrichXuat(_) => AutoKind::AutoTrichXuat,
         }
     }
 }

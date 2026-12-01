@@ -1,4 +1,4 @@
-export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss' };
+export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss', AutoTrichXuat: 'Trích Xuất TT' };
 export const ITEM_BOSS_DETECTOR_NORMAL = 1296;
 export const ITEM_BOSS_DETECTOR_VIP = 1728;
 export const clone = value => structuredClone(value);
@@ -152,4 +152,82 @@ export function selectAllLiveBosses(list = [], liveEntries = []) {
     next = toggleBossName(next, entry?.name, true);
   }
   return next;
+}
+export function isTrichXuatActive(autoStatus) {
+  const tag = autoTag(autoStatus);
+  return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoTrichXuat';
+}
+export function canCaptureLocation(detail) {
+  return Boolean(
+    canCaptureMap(detail)
+    && Number.isInteger(detail?.zone_id) && detail.zone_id >= 0 && detail.zone_id <= 127
+    && Number.isInteger(detail?.x) && detail.x >= 0
+    && Number.isInteger(detail?.y) && detail.y >= 0,
+  );
+}
+export function captureTrichXuatLocation(draft, detail) {
+  if (!canCaptureLocation(detail)) throw new Error('Cần acc Online với dữ liệu Map, Khu và tọa độ (X, Y) hợp lệ');
+  Object.assign(draft.auto_trich_xuat, {
+    use_saved_location: true,
+    saved_map_id: detail.map_id,
+    saved_map_name: detail.map_name,
+    saved_zone_id: detail.zone_id,
+    saved_x: detail.x,
+    saved_y: detail.y,
+  });
+  return draft;
+}
+export function groupBagConsumables(detail) {
+  const map = new Map();
+  for (const item of detail?.bag?.slots || []) {
+    if (!item || !Number.isInteger(item.template_id) || item.template_id < 0) continue;
+    const qty = Math.max(0, Number(item.quantity || 0));
+    const existing = map.get(item.template_id);
+    if (existing) {
+      existing.total_quantity += qty;
+    } else {
+      const rawName = String(item.info || item.content || '').split('\n')[0].trim();
+      const cleanName = rawName ? rawName.slice(0, 48) : `Item #${item.template_id}`;
+      map.set(item.template_id, { template_id: item.template_id, name: cleanName, total_quantity: qty });
+    }
+  }
+  return [...map.values()];
+}
+export function parseDurationSeconds(raw, defaultMinutes = false) {
+  const text = String(raw || '').trim().toLocaleLowerCase('vi');
+  if (!text) throw new Error('Hãy nhập thời gian delay');
+  let multiplier = defaultMinutes ? 60 : 1;
+  let numPart = text;
+  if (text.endsWith('h') || text.endsWith('g')) { multiplier = 3600; numPart = text.slice(0, -1).trim(); }
+  else if (text.endsWith('p') || text.endsWith('m')) { multiplier = 60; numPart = text.slice(0, -1).trim(); }
+  else if (text.endsWith('s')) { multiplier = 1; numPart = text.slice(0, -1).trim(); }
+  const num = Number(numPart.replace(',', '.'));
+  if (!numPart || !Number.isFinite(num) || num <= 0) throw new Error('Thời gian không hợp lệ (vd: 60, 2p, 1h)');
+  const sec = Math.round(num * multiplier);
+  if (sec < 5 || sec > 86400) throw new Error('Delay item phải từ 5 giây đến 86.400 giây (24h)');
+  return sec;
+}
+export function formatShortDuration(totalSeconds) {
+  const s = Math.max(0, Math.trunc(Number(totalSeconds || 0)));
+  if (s >= 3600 && s % 3600 === 0) return `${s / 3600}h`;
+  if (s >= 60 && s % 60 === 0) return `${s / 60}p`;
+  if (s >= 3600) return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}p`;
+  if (s >= 60) return `${Math.floor(s / 60)}p${s % 60}s`;
+  return `${s}s`;
+}
+export function upsertTrichXuatItem(list = [], entry) {
+  const id = Number(entry?.item_id);
+  if (!Number.isInteger(id) || id < 0 || id > 32767) throw new Error('ID item không hợp lệ (0..32767)');
+  const delay = Math.max(5, Math.min(86400, Math.trunc(Number(entry?.delay_seconds || 3600))));
+  const name = String(entry?.item_name || '').trim() || `ID ${id}`;
+  const enabled = entry?.enabled ?? true;
+  const idx = (list || []).findIndex(it => Number(it.item_id) === id);
+  const next = [...(list || [])];
+  const item = { item_id: id, item_name: name, delay_seconds: delay, enabled };
+  if (idx >= 0) next[idx] = item;
+  else next.push(item);
+  return next;
+}
+export function removeTrichXuatItem(list = [], itemId) {
+  return (list || []).filter(it => Number(it.item_id) !== Number(itemId));
 }

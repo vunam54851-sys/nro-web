@@ -245,6 +245,7 @@ impl SanBossRunner {
             log: None,
             logs,
             san_boss_stats: Some(self.telemetry(now)),
+            ..Default::default()
         }
     }
 

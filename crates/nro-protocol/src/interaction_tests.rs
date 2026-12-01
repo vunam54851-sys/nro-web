@@ -74,6 +74,26 @@ fn npc_menu_optional_avatar_and_truncation() {
 }
 
 #[test]
+fn npc_say_optional_avatar_and_truncation() {
+    let mut w = MsgWriter::new();
+    w.write_i16(21)
+        .write_utf("Trích xuất thành công 1 viên Tiên Thiên Chi Khí");
+    let msg = Message::from_writer(38, w);
+    let say = parse_npc_say(&msg).unwrap();
+    assert_eq!(say.npc_id, 21);
+    assert_eq!(
+        say.text,
+        "Trích xuất thành công 1 viên Tiên Thiên Chi Khí"
+    );
+    for len in 0..msg.data.len() {
+        assert!(parse_npc_say(&Message::new(38, msg.data[..len].to_vec())).is_err());
+    }
+    let mut with_avatar = msg.clone();
+    with_avatar.data.extend([0, 99]);
+    assert_eq!(parse_npc_say(&with_avatar).unwrap(), say);
+}
+
+#[test]
 fn ui_menu_uses_explicit_focused_npc_and_rejects_truncated_utf() {
     let mut w = MsgWriter::new();
     w.write_utf("Đổi điểm").write_utf("Cửa hàng");

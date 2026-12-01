@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use chrono::{DateTime, Local};
-use nro_autos::{AutoRunStatus, SanBossTelemetry, ToolSettings};
+use nro_autos::{AutoRunStatus, SanBossTelemetry, ToolSettings, TrichXuatTelemetry};
 use nro_protocol::{
     BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry, NpcEntry,
     NpcMenuPacket, ShopPacket, SkillInfo, TopBossEntry, TradeEvent, ITEM_ID_PHIEU_GIAM_GIA,
@@ -197,6 +197,8 @@ pub struct AccountSnapshot {
     pub boss_list_vip: Vec<TopBossEntry>,
     #[serde(default)]
     pub san_boss_stats: SanBossTelemetry,
+    #[serde(default)]
+    pub trich_xuat_stats: TrichXuatTelemetry,
     #[serde(skip)]
     pub map_chars: Vec<MapCharEntry>,
     #[serde(skip)]
@@ -274,6 +276,7 @@ impl AccountSnapshot {
             boss_list_normal: Vec::new(),
             boss_list_vip: Vec::new(),
             san_boss_stats: SanBossTelemetry::default(),
+            trich_xuat_stats: TrichXuatTelemetry::default(),
             map_chars: Vec::new(),
             item_maps: Vec::new(),
             travel_retry_available: false,

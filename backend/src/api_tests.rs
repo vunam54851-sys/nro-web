@@ -648,3 +648,6 @@ mod maintenance;
 
 #[path = "san_boss_api_tests.rs"]
 mod san_boss;
+
+#[path = "trich_xuat_api_tests.rs"]
+mod trich_xuat;

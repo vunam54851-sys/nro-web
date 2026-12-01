@@ -106,6 +106,12 @@ pub struct NpcMenuPacket {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpcSayPacket {
+    pub npc_id: i16,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientInputPacket {
     pub title: String,
     pub field_names: Vec<String>,

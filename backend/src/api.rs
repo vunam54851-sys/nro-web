@@ -456,7 +456,7 @@ fn public_world(world: &World, selected: Option<&str>) -> Value {
         .map(|a| a.password.as_str())
         .collect();
     let rows: Vec<Value> = world.manager.snapshots().iter().map(|snap| {
-        let mut value = json!({"id":snap.account_id,"server":snap.server,"username":snap.username,"name":snap.display_name(),"connection":snap.connection,"connection_label":snap.connection.label(),"online":snap.connection.is_online(),"auto_status":snap.auto_status,"hp":snap.hp,"hp_full":snap.hp_full,"mp":snap.mp,"mp_full":snap.mp_full,"is_dead":snap.is_dead,"map":snap.map_zone_label(),"bag_used":snap.bag.used_slots(),"bag_total":snap.bag.total_slots(),"ruby":snap.bag.ruong_hong_ngoc_count(),"coupon":snap.bag.phieu_giam_gia_count(),"san_boss_killed":snap.san_boss_stats.killed_count,"san_boss_skipped":snap.san_boss_stats.skipped_count,"san_boss_target":snap.san_boss_stats.active_boss_name});
+        let mut value = json!({"id":snap.account_id,"server":snap.server,"username":snap.username,"name":snap.display_name(),"connection":snap.connection,"connection_label":snap.connection.label(),"online":snap.connection.is_online(),"auto_status":snap.auto_status,"hp":snap.hp,"hp_full":snap.hp_full,"mp":snap.mp,"mp_full":snap.mp_full,"is_dead":snap.is_dead,"map":snap.map_zone_label(),"bag_used":snap.bag.used_slots(),"bag_total":snap.bag.total_slots(),"ruby":snap.bag.ruong_hong_ngoc_count(),"coupon":snap.bag.phieu_giam_gia_count(),"san_boss_killed":snap.san_boss_stats.killed_count,"san_boss_skipped":snap.san_boss_stats.skipped_count,"san_boss_target":snap.san_boss_stats.active_boss_name,"trich_xuat_done":snap.trich_xuat_stats.extracts_done,"trich_xuat_items":snap.trich_xuat_stats.items_used});
         clean(&mut value, &passwords);
         value
     }).collect();
@@ -519,7 +519,7 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
     let mut fast = ToolSettings::default();
     fast.apply_fast_auto_delays();
     Json(
-        json!({"accounts":world.stored.accounts.accounts.iter().map(account_meta).collect::<Vec<_>>(),"presets":world.stored.presets,"servers":world.stored.accounts.servers,"defaults":ToolSettings::default(),"fast":fast,"supported_autos":["AutoDungNhanh","AutoMuaNhieu","AutoGop","NpcMenuHelper","AutoSanBoss"]}),
+        json!({"accounts":world.stored.accounts.accounts.iter().map(account_meta).collect::<Vec<_>>(),"presets":world.stored.presets,"servers":world.stored.accounts.servers,"defaults":ToolSettings::default(),"fast":fast,"supported_autos":["AutoDungNhanh","AutoMuaNhieu","AutoGop","NpcMenuHelper","AutoSanBoss","AutoTrichXuat"]}),
     )
 }
 #[derive(Deserialize)]
@@ -661,6 +661,34 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     }
     if sb.selected_skill_ids.len() > 256 || sb.selected_skill_ids.iter().any(|&id| id < 0) {
         return Err(bad("Invalid setting: auto_san_boss.selected_skill_ids"));
+    }
+    let tx = &settings.auto_trich_xuat;
+    if !(1..=86_400).contains(&tx.extract_delay_seconds) {
+        return Err(bad("Invalid setting: auto_trich_xuat.extract_delay_seconds"));
+    }
+    if !(100..=5_000).contains(&tx.menu_retry_delay_ms) {
+        return Err(bad("Invalid setting: auto_trich_xuat.menu_retry_delay_ms"));
+    }
+    if tx.saved_map_name.len() > 128 {
+        return Err(bad("Invalid setting: auto_trich_xuat.saved_map_name"));
+    }
+    if !(-1..=127).contains(&tx.saved_zone_id) {
+        return Err(bad("Invalid setting: auto_trich_xuat.saved_zone_id"));
+    }
+    if !(-1..=30_000).contains(&tx.saved_x) {
+        return Err(bad("Invalid setting: auto_trich_xuat.saved_x"));
+    }
+    if !(-1..=30_000).contains(&tx.saved_y) {
+        return Err(bad("Invalid setting: auto_trich_xuat.saved_y"));
+    }
+    if tx.items.len() > 128
+        || tx.items.iter().any(|item| {
+            item.item_id < 0
+                || item.item_name.len() > 128
+                || !(5..=86_400).contains(&item.delay_seconds)
+        })
+    {
+        return Err(bad("Invalid setting: auto_trich_xuat.items"));
     }
     Ok(())
 }
@@ -1011,6 +1039,7 @@ enum Action {
         vip: bool,
     },
     ResetSanBossStats,
+    ResetTrichXuatStats,
     RefreshSkills,
 }
 async fn command(
@@ -1028,6 +1057,7 @@ async fn command(
                     | AutoKind::AutoGop
                     | AutoKind::NpcMenuHelper
                     | AutoKind::AutoSanBoss
+                    | AutoKind::AutoTrichXuat
             ) {
                 return Err(bad("Auto này chưa được triển khai"));
             }
@@ -1058,6 +1088,7 @@ async fn command(
         }
         Action::ScanBossList { vip } => AccountCommand::ScanBossList { vip },
         Action::ResetSanBossStats => AccountCommand::ResetSanBossStats,
+        Action::ResetTrichXuatStats => AccountCommand::ResetTrichXuatStats,
         Action::RefreshSkills => AccountCommand::RefreshSkills,
         _ => return Err(bad("Thông số lệnh không hợp lệ")),
     };

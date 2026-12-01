@@ -321,3 +321,128 @@ fn san_boss_stuck_death_triggers_return_then_reconnect_and_resumes_after_login()
     assert!(runner.is_some());
     assert!(snap.death_recovery.waiting_login());
 }
+
+#[test]
+fn trich_xuat_worker_resumes_capsule_zone_coords_and_handles_npc_say_packet_38() {
+    let mut settings = ToolSettings::default();
+    settings.auto_trich_xuat.use_saved_location = true;
+    settings.auto_trich_xuat.saved_map_id = 5;
+    settings.auto_trich_xuat.saved_map_name = "Đảo Kamê".into();
+    settings.auto_trich_xuat.saved_zone_id = 7;
+    settings.auto_trich_xuat.saved_x = 180;
+    settings.auto_trich_xuat.saved_y = 336;
+
+    let mut snap = AccountSnapshot::new(
+        "tx".into(),
+        "mock".into(),
+        "tx".into(),
+        "default_farm".into(),
+        settings,
+    );
+    let config = super::tests::test_account();
+    snap.connection = ConnectionStatus::Online;
+    snap.char_id = 1;
+    snap.map_id = 0; // Đang ở map khác sau reconnect
+    snap.map_name = "Làng Aru".into();
+    snap.zone_id = 1;
+    snap.bag.set_full_bag(vec![
+        Some(nro_protocol::BagItem {
+            index_ui: 0,
+            template_id: nro_protocol::ITEM_ID_CAPSULE_VIP,
+            quantity: 1,
+            info: String::new(),
+            content: String::new(),
+            options: vec![],
+        }),
+        None,
+    ]);
+    let mut active = AutoKind::AutoTrichXuat;
+    let mut runner = AutoRunner::new(active, &snap.settings);
+
+    // 1. Tick ở map 0 -> dùng Capsule VIP 194
+    let out = run_auto_tick(100, &mut snap, &mut active, &mut runner);
+    assert_eq!(out, [build_use_item(0, 1, 0, -1)]);
+
+    // 2. Chọn Đảo Kamê từ gói -91
+    let mut w_cap = MsgWriter::new();
+    w_cap.write_i8(1).write_utf("Đảo Kamê").write_utf("Trái Đất");
+    let cap_out = deliver(
+        &Message::from_writer(-91, w_cap),
+        &mut snap,
+        &config,
+        &mut active,
+        &mut runner,
+    );
+    assert_eq!(cap_out, [build_capsule_select(0)]);
+
+    // 3. Về map 5 khu 1 -> ổn định 1500ms -> gửi đổi khu 7
+    snap.map_id = 5;
+    snap.map_name = "Đảo Kamê".into();
+    snap.zone_id = 1;
+    snap.npcs = vec![nro_protocol::NpcEntry {
+        index: 0,
+        status: 0,
+        x: 500,
+        y: 336,
+        template_id: 21,
+        avatar: 0,
+    }];
+    runner.as_mut().unwrap().prepare_map_change(&auto_context(&snap));
+    assert!(run_auto_tick(1000, &mut snap, &mut active, &mut runner).is_empty());
+    let zone_out = run_auto_tick(2600, &mut snap, &mut active, &mut runner);
+    assert_eq!(zone_out, [build_request_change_zone(7, -1)]);
+
+    // 4. Vào khu 7 -> tự di chuyển về (180, 336) rồi tới gần NPC 21 và mở menu (33)
+    snap.zone_id = 7;
+    let move_open = run_auto_tick(2700, &mut snap, &mut active, &mut runner);
+    assert!(move_open.iter().any(|m| m.cmd == -7));
+    assert!(move_open.iter().any(|m| m.cmd == 33));
+
+    // 5. Nhận menu chính -> menu xác nhận NPC ảo -> NpcSay packet 38 thành công
+    let mut w_m1 = MsgWriter::new();
+    w_m1.write_i16(21)
+        .write_utf("Bà Hạt Mít")
+        .write_u8(2)
+        .write_utf("Trích xuất Tiên Thiên")
+        .write_utf("Đóng");
+    let c1 = deliver(
+        &Message::from_writer(32, w_m1),
+        &mut snap,
+        &config,
+        &mut active,
+        &mut runner,
+    );
+    assert_eq!(c1.len(), 1);
+
+    let mut w_m2 = MsgWriter::new();
+    w_m2.write_i16(99)
+        .write_utf("Cần: 100.000 linh khí + 1 Bình Ngưng Khí (có 50)\nLinh khí hiện tại: 150.000")
+        .write_u8(2)
+        .write_utf("Trích xuất")
+        .write_utf("Từ chối");
+    let c2 = deliver(
+        &Message::from_writer(32, w_m2),
+        &mut snap,
+        &config,
+        &mut active,
+        &mut runner,
+    );
+    assert_eq!(c2.len(), 1);
+
+    let mut w_say = MsgWriter::new();
+    w_say
+        .write_i16(99)
+        .write_utf("Trích xuất thành công 1 viên Tiên Thiên Chi Khí!");
+    let after_say = deliver(
+        &Message::from_writer(38, w_say),
+        &mut snap,
+        &config,
+        &mut active,
+        &mut runner,
+    );
+    for pkt in &after_say {
+        record_sent_packet(pkt, &mut snap);
+    }
+    assert_eq!(snap.trich_xuat_stats.extracts_done, 1);
+    assert_eq!((snap.x, snap.y), (180, 336));
+}

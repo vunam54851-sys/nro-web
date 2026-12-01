@@ -2,7 +2,7 @@
 
 use nro_protocol::{build_use_item, BagItem, Message};
 
-use crate::{AutoDungNhanhConfig, AutoKind, AutoRunStatus, SanBossTelemetry};
+use crate::{AutoDungNhanhConfig, AutoKind, AutoRunStatus, SanBossTelemetry, TrichXuatTelemetry};
 
 #[derive(Debug, Default)]
 pub struct AutoTickOutput {
@@ -12,6 +12,7 @@ pub struct AutoTickOutput {
     pub log: Option<String>,
     pub logs: Vec<String>,
     pub san_boss_stats: Option<SanBossTelemetry>,
+    pub trich_xuat_stats: Option<TrichXuatTelemetry>,
 }
 
 #[derive(Debug, Clone)]
