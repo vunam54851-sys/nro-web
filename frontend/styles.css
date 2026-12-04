@@ -69,3 +69,14 @@
 .tx-quick-delays{display:flex;gap:.35rem;flex-wrap:wrap}
 .tx-quick-delays button{padding:.3rem .55rem;font-size:.75rem}
 @media(max-width:650px){.tx-loc-grid{grid-template-columns:1fr 1fr}.tx-item-row{grid-template-columns:minmax(0,1fr) auto;gap:.35rem}}
+.sanboss-disc-card{background:rgba(255,255,255,.025);border:1px solid #2b3f52;border-radius:8px;padding:.75rem;display:flex;flex-direction:column;gap:.55rem}
+.sanboss-disc-card h4{margin:0;font-size:.86rem;color:#cfe2f2}
+.sanboss-disc-row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
+.sanboss-disc-row .field.checkbox{margin:0;flex:1;min-width:210px}
+.sanboss-disc-hours{width:92px!important;padding:.35rem .5rem!important;font-size:.82rem!important}
+.sanboss-queue-card{background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:10px;padding:.85rem;display:flex;flex-direction:column;gap:.55rem}
+.sanboss-queue-list{display:flex;flex-wrap:wrap;gap:.5rem;max-height:145px;overflow-y:auto}
+.sanboss-queue-item{display:flex;align-items:center;gap:.55rem;padding:.42rem .65rem;border-radius:8px;background:#101822;border:1px solid #263749;font-size:.82rem}
+.sanboss-queue-pill{font-size:.73rem;font-weight:650;padding:.18rem .48rem;border-radius:5px;white-space:nowrap}
+.sanboss-queue-pill.ready{background:#1a3b33;color:#9ee4c4;border:1px solid #2d6657}
+.sanboss-queue-pill.wait{background:#3a3323;color:#efcb86;border:1px solid #6a5934}

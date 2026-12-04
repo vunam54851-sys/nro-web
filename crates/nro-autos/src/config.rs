@@ -15,6 +15,9 @@ pub struct ToolSettings {
     pub auto_recover_stuck_dead: bool,
     pub auto_revive_on_dead: bool,
     pub auto_return_town_on_dead: bool,
+    pub auto_disconnect_hours_enabled: bool,
+    pub auto_disconnect_minutes: u32,
+    pub disconnect_on_hao_tai: bool,
     pub watched_item_ids: Vec<i16>,
     pub auto_discard: AutoDiscardConfig,
 
@@ -43,6 +46,9 @@ impl Default for ToolSettings {
             auto_recover_stuck_dead: true,
             auto_revive_on_dead: false,
             auto_return_town_on_dead: false,
+            auto_disconnect_hours_enabled: false,
+            auto_disconnect_minutes: 300,
+            disconnect_on_hao_tai: false,
             watched_item_ids: vec![ITEM_ID_RUONG_HONG_NGOC, ITEM_ID_PHIEU_GIAM_GIA],
             auto_discard: AutoDiscardConfig::default(),
             auto_gop: AutoGopConfig::default(),
@@ -494,6 +500,7 @@ pub struct AutoSanBossConfig {
     pub return_home_on_dead: bool,
     pub revive_in_place_on_dead: bool,
     pub go_home_when_empty: bool,
+    pub skip_hao_tai: bool,
     pub selected_bosses_normal: Vec<String>,
     pub selected_bosses_vip: Vec<String>,
     pub selected_skill_ids: Vec<i8>,
@@ -516,11 +523,24 @@ impl Default for AutoSanBossConfig {
             return_home_on_dead: true,
             revive_in_place_on_dead: false,
             go_home_when_empty: true,
+            skip_hao_tai: false,
             selected_bosses_normal: Vec::new(),
             selected_bosses_vip: Vec::new(),
             selected_skill_ids: Vec::new(),
         }
     }
+}
+
+/// Một boss đang theo dõi trong hàng đợi 15 giây miễn thương.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossQueueEntry {
+    pub name: String,
+    pub is_vip: bool,
+    pub remaining_secs: u32,
+    pub ready: bool,
+    pub alive: bool,
+    pub info: String,
 }
 
 /// Thống kê trực tiếp của Auto Săn Boss để hiển thị trên UI Desktop/Web.
@@ -534,6 +554,7 @@ pub struct SanBossTelemetry {
     pub damage_elapsed_ms: u64,
     pub damage_timeout_sec: i32,
     pub state_label: String,
+    pub boss_queue: Vec<BossQueueEntry>,
 }
 
 /// Một dòng vật phẩm trong Auto Dùng Nhiều Item của `AutoTrichXuat`.

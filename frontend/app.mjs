@@ -1,4 +1,4 @@
-import {AUTO_NAMES,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,canCaptureLocation,captureTrichXuatLocation,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem} from './model.mjs';
+import {AUTO_NAMES,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,canCaptureLocation,captureTrichXuatLocation,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
@@ -83,6 +83,7 @@ function renderDetail(force=false){
   $('detail-title').textContent=detail.account_id;$('detail-server').textContent=`${detail.server} · ${detail.char_name||detail.username}`;
   const row=S.accounts.find(a=>a.id===detail.account_id);$('detail-status').replaceChildren(row?badge(row):'',E('p',{class:'subtle-note'},autoLabel(detail.auto_status)));
   if(detail.auto_restart_remaining_secs!=null)$('detail-status').append(E('p',{class:'subtle-note'},`Tự khôi phục sau ${detail.auto_restart_remaining_secs}s; đã thử ${detail.auto_restart_attempts}/2 lần. Bấm Dừng để hủy.`));
+  if(detail.auto_disconnect_remaining_secs!=null)$('detail-status').append(E('p',{class:'subtle-note'},`Tự ngắt kết nối sau ${formatCountdownSecs(detail.auto_disconnect_remaining_secs)}${detail.auto_disconnect_at_label?` (lúc ${detail.auto_disconnect_at_label})`:''}`));
   document.querySelectorAll('[data-tab]').forEach(button=>button.classList.toggle('active',button.dataset.tab===S.tab));
   if($('capture-map'))$('capture-map').disabled=!canCaptureMap(detail);
   if(!force && $('detail-content').contains(document.activeElement) && document.activeElement.matches('input,textarea,select'))return;
@@ -329,7 +330,7 @@ function renderTrade(force=false){
   const root=$('trade-view');if(!root||root.hidden)return;
   if(!force && root.contains(document.activeElement) && ['INPUT','SELECT'].includes(document.activeElement.tagName))return;
   const t=S.trade||{running:false,status:'Chưa chạy',queue_items:[],receiver_info:null,total_trades_done:0,total_items_traded:0,logs:[]};
-  const cfg=S.tradeDraft||(t.config?clone(t.config):{sender_ids:[],receiver_id:null,item_id:1581,keep_qty:400000,qty_per_trade:200000,delay_between_trades_ms:5500,delay_lock_accept_ms:300,map_name:'Làng Mori',zone_id:5,resume_auto:true});
+  const cfg=S.tradeDraft||(t.config?clone(t.config):{sender_ids:[],receiver_id:null,item_id:1581,keep_qty:400000,qty_per_trade:200000,delay_between_trades_ms:5500,delay_lock_accept_ms:300,map_name:'Làng Mori',zone_id:5,resume_auto:true,auto_disconnect_hours_enabled:false,auto_disconnect_minutes:300});
   S.tradeDraft=cfg;
   const locked=Boolean(t.running);
 
@@ -364,6 +365,14 @@ function renderTrade(force=false){
   const mapInput=E('input',{type:'text',list:'trade-map-list',disabled:locked,value:cfg.map_name,onInput:e=>{cfg.map_name=e.target.value;S.tradeDirty=true;}});
   const mapList=E('datalist',{id:'trade-map-list'},...TRADE_MAPS.map(m=>E('option',{value:m})));
   const resumeCheck=E('input',{type:'checkbox',disabled:locked,checked:cfg.resume_auto,onChange:e=>{cfg.resume_auto=e.target.checked;S.tradeDirty=true;}});
+  const tradeDiscCheck=E('input',{type:'checkbox',disabled:locked,checked:Boolean(cfg.auto_disconnect_hours_enabled),onChange:e=>{cfg.auto_disconnect_hours_enabled=e.target.checked;S.tradeDirty=true;}});
+  const tradeDiscHoursInput=E('input',{type:'text',disabled:locked,value:minutesToHoursText(cfg.auto_disconnect_minutes??300),placeholder:'5 hoặc 1.5','aria-label':'Giờ online tự ngắt Acc nhận'});
+  const syncTradeHours=()=>{
+    tradeDiscHoursInput.setCustomValidity('');
+    try{cfg.auto_disconnect_minutes=hoursToMinutes(tradeDiscHoursInput.value);S.tradeDirty=true;}
+    catch(err){tradeDiscHoursInput.setCustomValidity(err.message);}
+  };
+  tradeDiscHoursInput.addEventListener('input',syncTradeHours);tradeDiscHoursInput.addEventListener('change',syncTradeHours);
 
   const formGrid=E('div',{class:'trade-form-grid'},
     E('label',{class:'field'},E('span',{},'Chọn Items nhanh'),itemSelect),
@@ -374,18 +383,27 @@ function renderTrade(force=false){
     E('label',{class:'field'},E('span',{},'Delay Khóa & XN (ms)'),numInput('delay_lock_accept_ms',50,10000)),
     E('label',{class:'field'},E('span',{},'Map giao dịch (Capsule VIP 194)'),mapInput,mapList),
     E('label',{class:'field'},E('span',{},'Khu'),numInput('zone_id',0,99)),
-    E('label',{class:'field checkbox'},resumeCheck,E('span',{},'Quay lại Auto cũ sau khi GD xong')));
+    E('label',{class:'field checkbox'},resumeCheck,E('span',{},'Quay lại Auto cũ sau khi GD xong')),
+    E('label',{class:'field checkbox'},tradeDiscCheck,E('span',{},'Tự ngắt kết nối Acc nhận theo giờ')),
+    E('label',{class:'field'},E('span',{},'Số giờ online Acc nhận'),tradeDiscHoursInput,E('small',{},'Tính từ lúc bấm Chạy Auto GD (hỗ trợ số lẻ vd: 1.5)')));
+
+  const validateTradeInputs=()=>{
+    for(const inp of formGrid.querySelectorAll('input'))if(!inp.reportValidity())return false;
+    return true;
+  };
 
   // Khối dưới: 3 cột (Chạy/Dừng | Log GD | Thống kê Nhận GD)
   const runBox=E('div',{class:'trade-run-box'},
     E('button',{class:`trade-run-btn ${locked?'danger':'primary'}`,onClick:()=>perform(async()=>{
       if(locked){const res=await api('trade/stop',{method:'POST'});S.trade=res.trade;toast('Đã dừng Auto Giao Dịch');renderTrade(true);}
       else{
+        if(!validateTradeInputs())return;
         try{await saveTradeConfig(S.tradeDraft);const res=await api('trade/start',{method:'POST'});S.trade=res.trade;toast('Đã bắt đầu Auto Giao Dịch');renderTrade(true);}
         catch(err){await loadWorld();renderTrade(true);throw err;}
       }
     })},locked?'Dừng Auto GD':'Chạy Auto GD'),
-    E('button',{disabled:locked||!S.tradeDirty,onClick:()=>perform(async()=>{await saveTradeConfig();toast('Đã lưu cấu hình Auto Giao Dịch');})},'Lưu cấu hình'),
+    E('button',{disabled:locked||!S.tradeDirty,onClick:()=>perform(async()=>{if(!validateTradeInputs())return;await saveTradeConfig();toast('Đã lưu cấu hình Auto Giao Dịch');})},'Lưu cấu hình'),
+    t.disconnect_remaining_secs!=null?E('span',{class:'badge wait'},`Ngắt Acc nhận sau ${formatCountdownSecs(t.disconnect_remaining_secs)}${t.disconnect_at_label?` (${t.disconnect_at_label})`:''}`):null,
     E('p',{class:'subtle-note'},t.status||'Chưa chạy'));
 
   const activeLabel=t.running?(t.active_sender_id?`Đang chạy: ${t.active_sender_id} → ${cfg.receiver_id||'--'} (lượt ${t.active_sender_turn}/${t.active_sender_target})`:`Đang chuẩn bị Acc nhận: ${cfg.receiver_id||'--'}`):'Chưa chạy';
@@ -496,7 +514,8 @@ function updateSanBossLiveSections(detail,cfg){
   if(meta){
     const mapText=detail.map_name?`${detail.map_name} · Khu ${detail.zone_id}`:'Chưa vào map';
     const restartEl=detail.auto_restart_remaining_secs!=null?E('span',{class:'badge wait'},`Khôi phục sau ${detail.auto_restart_remaining_secs}s (${detail.auto_restart_attempts}/2)`):null;
-    meta.replaceChildren(row?badge(row):'',E('span',{},`${detail.server} · ${detail.char_name||detail.username}`),E('span',{},mapText),E('span',{class:'hp-text'},`${fmt(detail.hp)} HP · ${fmt(detail.mp)} KI`),restartEl);
+    const discBadge=detail.auto_disconnect_remaining_secs!=null?E('span',{class:'badge wait'},`Ngắt sau ${formatCountdownSecs(detail.auto_disconnect_remaining_secs)}`):null;
+    meta.replaceChildren(row?badge(row):'',E('span',{},`${detail.server} · ${detail.char_name||detail.username}`),E('span',{},mapText),E('span',{class:'hp-text'},`${fmt(detail.hp)} HP · ${fmt(detail.mp)} KI`),restartEl,discBadge);
   }
   const active=isSanBossActive(detail.auto_status);
   const online=detail.connection==='Online';
@@ -520,6 +539,24 @@ function updateSanBossLiveSections(detail,cfg){
   const detN=$('sb-det-normal'),detV=$('sb-det-vip');
   if(detN)detN.textContent=cntN>0?`Có (${fmt(cntN)})`:'Hết';
   if(detV)detV.textContent=cntV>0?`Có (${fmt(cntV)})`:'Hết';
+  const discEl=$('sb-disc-countdown');
+  if(discEl){
+    if(!S.draft?.auto_disconnect_hours_enabled)discEl.textContent='Đang tắt';
+    else if(detail.auto_disconnect_remaining_secs!=null)discEl.textContent=`Còn ${formatCountdownSecs(detail.auto_disconnect_remaining_secs)}${detail.auto_disconnect_at_label?` (${detail.auto_disconnect_at_label})`:''}`;
+    else discEl.textContent='Đang bật · đợi kết nối';
+  }
+  const q=stats.boss_queue||[];
+  const qCount=$('sb-queue-count');
+  if(qCount)qCount.textContent=q.length?`${q.length} boss`:'Trống';
+  const qList=$('sb-queue-list');
+  if(qList){
+    qList.replaceChildren(...(q.length
+      ?q.map(b=>E('div',{class:'sanboss-queue-item',title:b.info||''},
+        E('strong',{},b.name),
+        E('span',{class:'muted'},b.is_vip?'VIP 1728':'1296'),
+        E('span',{class:`sanboss-queue-pill ${b.ready?'ready':'wait'}`},b.ready?'Sẵn sàng':`Chờ ${b.remaining_secs}s`)))
+      :[E('p',{class:'subtle-note',style:'margin:0'},'Chưa có boss đang chọn nào trong hàng đợi.')]));
+  }
 
   const logScroll=$('sb-log-scroll');
   const nextLogSig=sanBossLogSignature(detail);
@@ -616,7 +653,30 @@ function renderSanBoss(force=false){
     renderSanBoss(true);
     toast(`Đã lưu cấu hình Săn Boss cho ${ids.length} tài khoản`);
   };
+  const discHoursCheck=E('input',{type:'checkbox',checked:Boolean(S.draft.auto_disconnect_hours_enabled),onChange:e=>{S.draft.auto_disconnect_hours_enabled=e.target.checked;markSanBossDirty();updateSanBossLiveSections(detail,cfg);}});
+  const discHoursInput=E('input',{type:'text',class:'sanboss-disc-hours',value:minutesToHoursText(S.draft.auto_disconnect_minutes??300),placeholder:'5','aria-label':'Số giờ online tự ngắt kết nối'});
+  const syncSbHours=()=>{
+    discHoursInput.setCustomValidity('');
+    try{S.draft.auto_disconnect_minutes=hoursToMinutes(discHoursInput.value);markSanBossDirty();}
+    catch(err){discHoursInput.setCustomValidity(err.message);}
+  };
+  discHoursInput.addEventListener('input',syncSbHours);discHoursInput.addEventListener('change',syncSbHours);
+  const skipHaoTaiCheck=E('input',{id:'sb-skip-hao-tai',type:'checkbox',disabled:Boolean(S.draft.disconnect_on_hao_tai),checked:!S.draft.disconnect_on_hao_tai&&Boolean(cfg.skip_hao_tai),onChange:e=>{cfg.skip_hao_tai=e.target.checked;markSanBossDirty();}});
+  const discHaoTaiCheck=E('input',{type:'checkbox',checked:Boolean(S.draft.disconnect_on_hao_tai),onChange:e=>{
+    toggleDisconnectOnHaoTai(S.draft,e.target.checked);
+    skipHaoTaiCheck.disabled=e.target.checked;
+    if(e.target.checked)skipHaoTaiCheck.checked=false;
+    markSanBossDirty();
+  }});
   configCol.append(
+    E('div',{class:'sanboss-disc-card'},
+      E('h4',{},'Tự ngắt kết nối & Boss Hao Tài'),
+      E('div',{class:'sanboss-disc-row'},
+        E('label',{class:'field checkbox'},discHoursCheck,E('span',{},'Tự ngắt kết nối sau (giờ online)')),
+        discHoursInput,
+        E('span',{id:'sb-disc-countdown',class:'subtle-note',style:'margin:0'},'Đang tắt')),
+      E('label',{class:'field checkbox',style:'margin:0'},discHaoTaiCheck,E('span',{},'Tự ngắt kết nối khi có boss "Hao Tài" xuất hiện')),
+      E('label',{class:'field checkbox',style:'margin:0'},skipHaoTaiCheck,E('span',{},'Bỏ qua boss "Hao Tài" (không bay tới)'))),
     E('div',{class:'action-row',style:'margin:.2rem 0 0'},
       E('button',{class:'primary',onClick:()=>perform(()=>applySanBoss([detail.account_id]))},'Lưu acc này'),
       E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>applySanBoss([...S.checked]))},'Áp acc đã tick'),
@@ -702,9 +762,14 @@ function renderSanBoss(force=false){
       statRow('Máy dò 1728:','sb-det-vip')),
     E('button',{onClick:()=>perform(async()=>{await send('reset_san_boss_stats',[detail.account_id]);toast('Đã xóa danh sách skip & reset thống kê');})},'Xóa skip & Reset'));
 
+  const queueCard=E('div',{class:'sanboss-queue-card'},
+    E('div',{class:'sanboss-col-head'},E('h3',{},'Hàng đợi Boss (15s nhận dame)'),E('span',{id:'sb-queue-count',class:'count-chip'},'Trống')),
+    E('div',{id:'sb-queue-list',class:'sanboss-queue-list'}));
+
   root.replaceChildren(
     topBar,
     E('div',{class:'sanboss-mid'},configCol,pickerCol),
+    queueCard,
     E('div',{class:'sanboss-bottom'},runBox,logCol,statBox));
 
   updateSanBossTabBadges(cfg);
@@ -754,7 +819,8 @@ function updateTxLiveSections(detail,cfg){
   if(meta){
     const locText=detail.map_name?`${detail.map_name} (${detail.map_id}) · Khu ${detail.zone_id} · (${detail.x}, ${detail.y})`:'Chưa vào map';
     const restartEl=detail.auto_restart_remaining_secs!=null?E('span',{class:'badge wait'},`Khôi phục sau ${detail.auto_restart_remaining_secs}s (${detail.auto_restart_attempts}/2)`):null;
-    meta.replaceChildren(row?badge(row):'',E('span',{},`${detail.server} · ${detail.char_name||detail.username}`),E('span',{},locText),E('span',{class:'hp-text'},`${fmt(detail.hp)} HP · ${fmt(detail.mp)} KI`),restartEl);
+    const discEl=detail.auto_disconnect_remaining_secs!=null?E('span',{class:'badge wait'},`Ngắt sau ${formatCountdownSecs(detail.auto_disconnect_remaining_secs)}`):null;
+    meta.replaceChildren(row?badge(row):'',E('span',{},`${detail.server} · ${detail.char_name||detail.username}`),E('span',{},locText),E('span',{class:'hp-text'},`${fmt(detail.hp)} HP · ${fmt(detail.mp)} KI`),restartEl,discEl);
   }
   const capBtn=$('tx-capture-loc');if(capBtn)capBtn.disabled=!canCaptureLocation(detail);
   const retryBtn=$('tx-retry-capsule');if(retryBtn)retryBtn.disabled=!canRetryTravel(detail);

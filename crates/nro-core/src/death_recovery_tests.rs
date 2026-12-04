@@ -446,3 +446,73 @@ fn trich_xuat_worker_resumes_capsule_zone_coords_and_handles_npc_say_packet_38()
     assert_eq!(snap.trich_xuat_stats.extracts_done, 1);
     assert_eq!((snap.x, snap.y), (180, 336));
 }
+
+#[test]
+fn hao_tai_trigger_and_disconnect_timer_stop_auto_and_keep_account_offline() {
+    let (mut snap, _, _, mut active, mut runner) = setup(AutoKind::AutoSanBoss);
+    snap.settings.disconnect_on_hao_tai = true;
+    snap.settings.auto_disconnect_hours_enabled = true;
+    snap.settings.auto_disconnect_minutes = 60;
+
+    // 1. -25 InfoMe phát hiện "BOSS Hao Tài 3 vừa xuất hiện..."
+    let mut w_info = MsgWriter::new();
+    w_info.write_utf("BOSS Hao Tài 3 vừa xuất hiện tại Siêu thị");
+    assert_eq!(
+        detect_hao_tai_trigger(&Message::from_writer(-25, w_info), &snap).as_deref(),
+        Some("Hao Tài 3")
+    );
+
+    // 2. -25 boss thường không kích hoạt ngắt kết nối
+    let mut w_other = MsgWriter::new();
+    w_other.write_utf("BOSS Fide Đại Đế vừa xuất hiện tại Đảo Kamê");
+    assert_eq!(
+        detect_hao_tai_trigger(&Message::from_writer(-25, w_other), &snap),
+        None
+    );
+
+    // 3. -96 TopList có Hao Tài 12 còn sống kích hoạt ngắt kết nối
+    let mut w_top = MsgWriter::new();
+    w_top
+        .write_i8(1)
+        .write_utf("Boss")
+        .write_i16(1)
+        .write_i32(1)
+        .write_i32(101)
+        .write_i16(1)
+        .write_i16(2)
+        .write_i16(3)
+        .write_i16(4)
+        .write_utf("Hao Tài 12")
+        .write_utf("HP: 500.000")
+        .write_utf("Map Y");
+    assert_eq!(
+        detect_hao_tai_trigger(&Message::from_writer(-96, w_top), &snap).as_deref(),
+        Some("Hao Tài 12")
+    );
+
+    // 4. Hết giờ hẹn -> trả về true và disconnect_account_permanently tắt Auto + Offline hẳn
+    let mut deadline = Some(Instant::now() + Duration::from_secs(60));
+    assert!(!disconnect_timer_expired(Instant::now(), &mut snap, &mut deadline));
+    assert!(disconnect_timer_expired(
+        Instant::now() + Duration::from_secs(61),
+        &mut snap,
+        &mut deadline
+    ));
+
+    let mut stay = true;
+    let mut alive = true;
+    disconnect_account_permanently(
+        &mut snap,
+        &mut active,
+        &mut runner,
+        &mut stay,
+        &mut alive,
+        "Hết giờ hẹn online",
+    );
+    assert!(!stay);
+    assert!(!alive);
+    assert_eq!(active, AutoKind::None);
+    assert!(runner.is_none());
+    assert_eq!(snap.connection, ConnectionStatus::Offline);
+    assert!(snap.auto_disconnect_remaining_secs.is_none());
+}

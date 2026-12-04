@@ -31,6 +31,8 @@ pub struct TradeQueueConfig {
     pub map_name: String,
     pub zone_id: i8,
     pub resume_auto: bool,
+    pub auto_disconnect_hours_enabled: bool,
+    pub auto_disconnect_minutes: u32,
 }
 
 impl Default for TradeQueueConfig {
@@ -46,6 +48,8 @@ impl Default for TradeQueueConfig {
             map_name: "Làng Moori".to_string(),
             zone_id: 5,
             resume_auto: true,
+            auto_disconnect_hours_enabled: false,
+            auto_disconnect_minutes: 300,
         }
     }
 }
@@ -94,6 +98,8 @@ pub struct TradeCoordinatorSnapshot {
     pub total_items_traded: u64,
     pub queue_items: Vec<TradeQueueRow>,
     pub receiver_info: Option<TradeReceiverRow>,
+    pub disconnect_remaining_secs: Option<u64>,
+    pub disconnect_at_label: String,
     pub logs: Vec<LogEntry>,
 }
 
@@ -280,6 +286,9 @@ pub struct TradeCoordinator {
     next_invite_allowed_ms: u64,
     total_trades_done: u64,
     total_items_traded: u64,
+    disconnect_deadline_ms: Option<u64>,
+    disconnect_deadline_instant: Option<std::time::Instant>,
+    disconnect_at_label: String,
     logs: VecDeque<LogEntry>,
 }
 
@@ -321,6 +330,9 @@ impl TradeCoordinator {
             next_invite_allowed_ms: 0,
             total_trades_done: 0,
             total_items_traded: 0,
+            disconnect_deadline_ms: None,
+            disconnect_deadline_instant: None,
+            disconnect_at_label: String::new(),
             logs: VecDeque::with_capacity(MAX_TRADE_LOGS),
         }
     }
@@ -342,6 +354,7 @@ impl TradeCoordinator {
         cfg.delay_between_trades_ms = cfg.delay_between_trades_ms.clamp(200, 60_000);
         cfg.delay_lock_accept_ms = cfg.delay_lock_accept_ms.clamp(50, 10_000);
         cfg.zone_id = cfg.zone_id.clamp(0, 99);
+        cfg.auto_disconnect_minutes = cfg.auto_disconnect_minutes.clamp(1, 10_080);
         cfg.map_name = cfg.map_name.trim().to_string();
         if cfg.map_name.is_empty() {
             cfg.map_name = "Làng Moori".to_string();
@@ -401,6 +414,20 @@ impl TradeCoordinator {
         self.sender_turns_done = 0;
         self.sender_turns_target = 0;
         self.next_invite_allowed_ms = now_ms;
+        if self.config.auto_disconnect_hours_enabled {
+            let mins = u64::from(self.config.auto_disconnect_minutes.clamp(1, 10_080));
+            self.disconnect_deadline_ms = Some(now_ms.saturating_add(mins * 60_000));
+            self.disconnect_deadline_instant =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(mins * 60));
+            self.disconnect_at_label =
+                (chrono::Local::now() + chrono::Duration::minutes(mins as i64))
+                    .format("%H:%M")
+                    .to_string();
+        } else {
+            self.disconnect_deadline_ms = None;
+            self.disconnect_deadline_instant = None;
+            self.disconnect_at_label.clear();
+        }
         self.receiver_travel.reset();
         self.receiver_offline_since = None;
         self.sender_offline_since = None;
@@ -444,6 +471,9 @@ impl TradeCoordinator {
         self.restore_receiver(mgr);
         self.running = false;
         self.phase = CoordPhase::Idle;
+        self.disconnect_deadline_ms = None;
+        self.disconnect_deadline_instant = None;
+        self.disconnect_at_label.clear();
         self.status = format!("Đã dừng: {reason}");
         self.push_log(LogLevel::Warn, format!("Dừng Auto Giao Dịch: {reason}"));
     }
@@ -522,6 +552,21 @@ impl TradeCoordinator {
 
     pub fn step(&mut self, now_ms: u64, mgr: &AccountManager) {
         if !self.running {
+            return;
+        }
+        if self.disconnect_deadline_ms.is_some_and(|d| now_ms >= d) {
+            let recv_id = self.config.receiver_id.clone();
+            self.receiver_prev_auto = AutoKind::None;
+            self.stop(mgr, "Hết giờ hẹn online Auto Giao Dịch");
+            if let Some(id) = recv_id {
+                mgr.send(&id, AccountCommand::Disconnect);
+                self.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "Hết giờ hẹn online -> Đã ngắt kết nối Acc nhận {id} (giữ các acc gửi)."
+                    ),
+                );
+            }
             return;
         }
         let Some(rid) = self.config.receiver_id.clone() else {
@@ -1247,6 +1292,13 @@ impl TradeCoordinator {
             }
         });
 
+        let disconnect_remaining_secs = if self.running {
+            self.disconnect_deadline_instant
+                .map(|t| t.saturating_duration_since(std::time::Instant::now()).as_secs())
+        } else {
+            None
+        };
+
         TradeCoordinatorSnapshot {
             config: self.config.clone(),
             running: self.running,
@@ -1258,6 +1310,12 @@ impl TradeCoordinator {
             total_items_traded: self.total_items_traded,
             queue_items,
             receiver_info,
+            disconnect_remaining_secs,
+            disconnect_at_label: if self.running {
+                self.disconnect_at_label.clone()
+            } else {
+                String::new()
+            },
             logs: self.logs.iter().cloned().collect(),
         }
     }
@@ -1399,5 +1457,37 @@ mod tests {
         };
         c.update_config(cfg).unwrap();
         assert_eq!(c.config().sender_ids, vec!["acc_01", "acc_02"]);
+    }
+
+    #[tokio::test]
+    async fn online_timer_expiry_stops_trade_and_disconnects_only_receiver() {
+        let mut c = TradeCoordinator::new(TradeQueueConfig {
+            sender_ids: vec!["s1".into()],
+            receiver_id: Some("r1".into()),
+            auto_disconnect_hours_enabled: true,
+            auto_disconnect_minutes: 2,
+            ..Default::default()
+        });
+        let store = crate::config_store::AppConfigStore {
+            config_dir: std::path::PathBuf::new(),
+            presets_file: Default::default(),
+            accounts_file: Default::default(),
+        };
+        let mgr = AccountManager::from_store(&store);
+        c.running = true;
+        c.phase = CoordPhase::PrepReceiver;
+        c.disconnect_deadline_ms = Some(120_000);
+        c.step(119_999, &mgr);
+        // Không tồn tại snapshot trong store rỗng -> dừng ngay ở 119_999 nếu không skip check;
+        // test chính xác nhánh deadline >= 120_000:
+        c.running = true;
+        c.phase = CoordPhase::PrepReceiver;
+        c.disconnect_deadline_ms = Some(120_000);
+        c.step(120_000, &mgr);
+        assert!(!c.is_running());
+        assert!(c
+            .logs
+            .back()
+            .is_some_and(|l| l.message.contains("Acc nhận r1")));
     }
 }

@@ -15,9 +15,10 @@ use nro_protocol::{
 
 use crate::{
     automation::{normalized, stopped, AutoContext, AutoEvent},
-    AutoKind, AutoRunStatus, AutoSanBossConfig, AutoTickOutput, SanBossTelemetry,
+    AutoKind, AutoRunStatus, AutoSanBossConfig, AutoTickOutput, BossQueueEntry, SanBossTelemetry,
 };
 
+pub const BOSS_SPAWN_IMMUNITY_MS: u64 = 15_000;
 const WAIT_BOSS_LIST_TIMEOUT_MS: u64 = 3000;
 const WAIT_ARRIVE_TIMEOUT_MS: u64 = 4500;
 const FIGHT_NO_DAMAGE_EXTRA_MS: u64 = 8000;
@@ -51,6 +52,16 @@ pub enum SanBossState {
 }
 
 #[derive(Debug, Clone)]
+struct TrackedBoss {
+    name: String,
+    is_vip: bool,
+    ready_at_ms: u64,
+    announced_at_ms: Option<u64>,
+    alive: bool,
+    info: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct SanBossRunner {
     cfg: AutoSanBossConfig,
     state: SanBossState,
@@ -59,6 +70,11 @@ pub struct SanBossRunner {
     killed_count: u32,
     skipped_count: u32,
     skip_cooldown_until: HashMap<String, u64>,
+    tracked_bosses: HashMap<String, TrackedBoss>,
+    initial_scan_done_normal: bool,
+    initial_scan_done_vip: bool,
+    last_alive_normal: HashSet<String>,
+    last_alive_vip: HashSet<String>,
     scan_queue: Vec<i16>,
     scan_queue_index: usize,
     scan_retry_count: u8,
@@ -108,6 +124,11 @@ impl SanBossRunner {
             killed_count: 0,
             skipped_count: 0,
             skip_cooldown_until: HashMap::new(),
+            tracked_bosses: HashMap::new(),
+            initial_scan_done_normal: false,
+            initial_scan_done_vip: false,
+            last_alive_normal: HashSet::new(),
+            last_alive_vip: HashSet::new(),
             scan_queue: Vec::new(),
             scan_queue_index: 0,
             scan_retry_count: 0,
@@ -147,6 +168,20 @@ impl SanBossRunner {
         self.cfg = cfg.clone();
         self.warned_empty_normal = false;
         self.warned_empty_vip = false;
+        let normal_set = selected_name_set(&self.cfg.selected_bosses_normal);
+        let vip_set = selected_name_set(&self.cfg.selected_bosses_vip);
+        let skip_ht = self.cfg.skip_hao_tai;
+        self.tracked_bosses.retain(|_, t| {
+            if skip_ht && is_hao_tai_boss_name(&t.name) {
+                return false;
+            }
+            let norm = normalized(&t.name);
+            if t.is_vip {
+                vip_set.contains(&norm)
+            } else {
+                normal_set.contains(&norm)
+            }
+        });
     }
 
     pub fn reset_stats(&mut self) {
@@ -165,6 +200,10 @@ impl SanBossRunner {
         self.scan_queue_index = 0;
         self.scan_retry_count = 0;
         self.consecutive_stuck_cycles = 0;
+        self.initial_scan_done_normal = false;
+        self.initial_scan_done_vip = false;
+        self.last_alive_normal.clear();
+        self.last_alive_vip.clear();
         self.clear_active_target();
         self.selected_skill_template = None;
         self.capsule_waiting_list = false;
@@ -217,6 +256,32 @@ impl SanBossRunner {
         } else {
             0
         };
+        let mut boss_queue: Vec<(u64, BossQueueEntry)> = self
+            .tracked_bosses
+            .values()
+            .filter(|t| !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name)))
+            .map(|t| {
+                let rem_ms = t.ready_at_ms.saturating_sub(now);
+                let remaining_secs = rem_ms.div_ceil(1000) as u32;
+                (
+                    t.ready_at_ms,
+                    BossQueueEntry {
+                        name: t.name.clone(),
+                        is_vip: t.is_vip,
+                        remaining_secs,
+                        ready: rem_ms == 0,
+                        alive: t.alive,
+                        info: t.info.clone(),
+                    },
+                )
+            })
+            .collect();
+        boss_queue.sort_by(|a, b| {
+            a.1.remaining_secs
+                .cmp(&b.1.remaining_secs)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.name.cmp(&b.1.name))
+        });
         SanBossTelemetry {
             killed_count: self.killed_count,
             skipped_count: self.skipped_count,
@@ -225,6 +290,7 @@ impl SanBossRunner {
             damage_elapsed_ms,
             damage_timeout_sec: self.cfg.boss_damage_timeout_sec.clamp(1, 120),
             state_label: self.status_text.clone(),
+            boss_queue: boss_queue.into_iter().map(|(_, e)| e).collect(),
         }
     }
 
@@ -552,6 +618,12 @@ impl SanBossRunner {
             self.killed_count += 1;
             self.boss_seen_in_map = false;
             self.damage_started_at = None;
+            if !self.active_boss_name.is_empty() {
+                let norm = normalized(&self.active_boss_name);
+                self.tracked_bosses.retain(|_, t| normalized(&t.name) != norm);
+                self.last_alive_normal.remove(&norm);
+                self.last_alive_vip.remove(&norm);
+            }
             self.push_log(format!(
                 "Đã hạ boss {} (Tổng hạ: {}).",
                 self.active_boss_name, self.killed_count
@@ -813,7 +885,12 @@ impl SanBossRunner {
 
     fn tick_wait_at_home(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
         let delay = self.cfg.home_rescan_delay_ms.clamp(200, 60_000) as u64;
-        if now.saturating_sub(self.state_entered_at) < delay {
+        let ready_boss_waiting = now.saturating_sub(self.state_entered_at) >= 500
+            && self
+                .tracked_bosses
+                .values()
+                .any(|t| t.alive && t.ready_at_ms <= now && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name)));
+        if !ready_boss_waiting && now.saturating_sub(self.state_entered_at) < delay {
             return self.output(now, vec![]);
         }
         if !self.build_scan_queue(ctx.bag) {
@@ -855,14 +932,11 @@ impl SanBossRunner {
         self.cleanup_expired_skips(now);
 
         let is_vip = top.top_name.trim().eq_ignore_ascii_case("Boss VIP");
-        let selected_set: HashSet<String> = if is_vip {
-            &self.cfg.selected_bosses_vip
+        let selected_set = if is_vip {
+            selected_name_set(&self.cfg.selected_bosses_vip)
         } else {
-            &self.cfg.selected_bosses_normal
-        }
-        .iter()
-        .map(|s| normalized(s))
-        .collect();
+            selected_name_set(&self.cfg.selected_bosses_normal)
+        };
         if selected_set.is_empty() {
             if is_vip && !self.warned_empty_vip {
                 self.warned_empty_vip = true;
@@ -873,9 +947,91 @@ impl SanBossRunner {
             }
         }
 
-        if let Some(entry) =
-            select_next_favorite_boss(&top.entries, &selected_set, &self.skip_cooldown_until, now)
-        {
+        let is_initial = if is_vip {
+            !self.initial_scan_done_vip
+        } else {
+            !self.initial_scan_done_normal
+        };
+        let mut new_alive = HashSet::new();
+
+        for entry in &top.entries {
+            let norm = normalized(&entry.name);
+            if !selected_set.contains(&norm) {
+                continue;
+            }
+            if self.cfg.skip_hao_tai && is_hao_tai_boss_name(&entry.name) {
+                self.tracked_bosses.remove(&queue_key(is_vip, &norm));
+                continue;
+            }
+            let qkey = queue_key(is_vip, &norm);
+            if entry.is_alive() {
+                new_alive.insert(norm.clone());
+                let was_alive = if is_vip {
+                    self.last_alive_vip.contains(&norm)
+                } else {
+                    self.last_alive_normal.contains(&norm)
+                };
+                if let Some(tracked) = self.tracked_bosses.get_mut(&qkey) {
+                    tracked.name = entry.name.clone();
+                    tracked.alive = true;
+                    tracked.info = entry.info.clone();
+                } else {
+                    let ready_at_ms = if is_initial || was_alive {
+                        now
+                    } else {
+                        now + BOSS_SPAWN_IMMUNITY_MS
+                    };
+                    self.tracked_bosses.insert(
+                        qkey,
+                        TrackedBoss {
+                            name: entry.name.clone(),
+                            is_vip,
+                            ready_at_ms,
+                            announced_at_ms: None,
+                            alive: true,
+                            info: entry.info.clone(),
+                        },
+                    );
+                }
+            } else {
+                // Nếu thông báo -25 vừa nổ trong vòng 2s trước khi -96 kịp cập nhật thì giữ lại đếm ngược
+                let keep_recent = self
+                    .tracked_bosses
+                    .get(&qkey)
+                    .and_then(|t| t.announced_at_ms)
+                    .is_some_and(|at| now.saturating_sub(at) < 2000);
+                if !keep_recent {
+                    self.tracked_bosses.remove(&qkey);
+                }
+            }
+        }
+
+        self.tracked_bosses.retain(|_, t| {
+            if t.is_vip != is_vip {
+                return true;
+            }
+            let norm = normalized(&t.name);
+            new_alive.contains(&norm)
+                || t.announced_at_ms
+                    .is_some_and(|at| now.saturating_sub(at) < 2000)
+        });
+        if is_vip {
+            self.initial_scan_done_vip = true;
+            self.last_alive_vip = new_alive;
+        } else {
+            self.initial_scan_done_normal = true;
+            self.last_alive_normal = new_alive;
+        }
+
+        if let Some(entry) = select_next_ready_boss(
+            &top.entries,
+            &selected_set,
+            &self.skip_cooldown_until,
+            &self.tracked_bosses,
+            is_vip,
+            self.cfg.skip_hao_tai,
+            now,
+        ) {
             self.active_boss_name = entry.name.clone();
             self.active_boss_key = boss_favorite_key(entry);
             self.active_boss_char_id = 0;
@@ -904,16 +1060,26 @@ impl SanBossRunner {
             return self.output(now, vec![pkt]);
         }
 
-        // Không có boss phù hợp trên máy dò này -> thử máy tiếp theo hoặc về nhà
+        let earliest_wait = self
+            .tracked_bosses
+            .values()
+            .filter(|t| t.alive && t.ready_at_ms > now)
+            .min_by_key(|t| t.ready_at_ms)
+            .map(|t| (t.name.clone(), t.ready_at_ms.saturating_sub(now).div_ceil(1000)));
+
+        // Không có boss sẵn sàng trên máy dò này -> thử máy tiếp theo hoặc về nhà
         self.scan_queue_index += 1;
         self.scan_retry_count = 0;
         if self.scan_queue_index < self.scan_queue.len() {
             self.state = SanBossState::ScanBoss;
             self.state_entered_at = now;
             self.next_scan_ready_at = now + 350;
-            self.status_text = "Máy 1 trống -> Quét máy dò tiếp theo...".to_string();
+            self.status_text = "Máy 1 chưa có boss sẵn sàng -> Quét máy tiếp theo...".to_string();
         } else {
             self.enter_go_home(now, ctx);
+            if let Some((bname, sec)) = earliest_wait {
+                self.status_text = format!("Chờ {bname} hết 15s ({sec}s)...");
+            }
         }
         self.output(now, vec![])
     }
@@ -965,7 +1131,49 @@ impl SanBossRunner {
         self.output(now, vec![])
     }
 
+    fn record_spawn_announcement(&mut self, now: u64, text: &str) {
+        let Some(spawned_name) = extract_spawned_boss_name(text) else {
+            return;
+        };
+        if self.cfg.skip_hao_tai && is_hao_tai_boss_name(&spawned_name) {
+            return;
+        }
+        let norm = normalized(&spawned_name);
+        let in_normal = self
+            .cfg
+            .selected_bosses_normal
+            .iter()
+            .any(|s| normalized(s) == norm);
+        let in_vip = self
+            .cfg
+            .selected_bosses_vip
+            .iter()
+            .any(|s| normalized(s) == norm);
+
+        for (is_vip, matched) in [(false, in_normal), (true, in_vip)] {
+            if !matched {
+                continue;
+            }
+            let qkey = queue_key(is_vip, &norm);
+            self.tracked_bosses.insert(
+                qkey,
+                TrackedBoss {
+                    name: spawned_name.clone(),
+                    is_vip,
+                    ready_at_ms: now + BOSS_SPAWN_IMMUNITY_MS,
+                    announced_at_ms: Some(now),
+                    alive: true,
+                    info: "Mới xuất hiện (chờ 15s)".to_string(),
+                },
+            );
+            self.push_log(format!(
+                "Hàng đợi Boss: {spawned_name} vừa xuất hiện -> đếm ngược 15s."
+            ));
+        }
+    }
+
     fn on_server_info(&mut self, now: u64, text: &str) -> AutoTickOutput {
+        self.record_spawn_announcement(now, text);
         let lower = text.to_lowercase();
         if self.state == SanBossState::WaitArriveBoss
             && (lower.contains("không thể dịch chuyển")
@@ -1004,6 +1212,87 @@ pub fn is_boss_top_name(top_name: &str) -> bool {
     trimmed.eq_ignore_ascii_case("Boss") || trimmed.eq_ignore_ascii_case("Boss VIP")
 }
 
+pub fn fold_vietnamese_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        let mapped = match c {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ'
+            | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ'
+            | 'ớ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Nhận diện boss `"Hao Tài"` hoặc `"Hao Tài <số nguyên>"` (vd: `"Hao Tài 1"`, `"Hao Tài 12"`).
+pub fn is_hao_tai_boss_name(name: &str) -> bool {
+    let f = fold_vietnamese_ascii(name);
+    if f == "hao tai" {
+        return true;
+    }
+    f.strip_prefix("hao tai ")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Trích tên boss từ thông báo server kiểu `"BOSS Fide Đại Đế vừa xuất hiện tại Đảo Kamê"`.
+pub fn extract_spawned_boss_name(text: &str) -> Option<String> {
+    let clean = crate::trich_xuat::strip_color_tags(text);
+    let idx = clean
+        .char_indices()
+        .find(|&(i, _)| {
+            let low = clean[i..].to_lowercase();
+            low.starts_with("vừa xuất hiện") || low.starts_with("vua xuat hien")
+        })
+        .map(|(i, _)| i)?;
+    let prefix = clean[..idx].trim_start_matches(|c: char| c == '-' || c == ':' || c.is_whitespace());
+    let low = prefix.to_lowercase();
+    let after_tag = if low.starts_with("[boss]") {
+        prefix.get(6..).unwrap_or(prefix)
+    } else if low.starts_with("boss:") {
+        prefix.get(5..).unwrap_or(prefix)
+    } else if low.starts_with("boss ") {
+        prefix.get(5..).unwrap_or(prefix)
+    } else {
+        prefix
+    };
+    let prefix = after_tag
+        .trim_start_matches(|c: char| c == '-' || c == ':' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == ':' || c == '-' || c.is_whitespace());
+    if prefix.is_empty() {
+        None
+    } else {
+        Some(prefix.to_string())
+    }
+}
+
+pub fn server_info_mentions_hao_tai_spawn(text: &str) -> bool {
+    if extract_spawned_boss_name(text).is_some_and(|name| is_hao_tai_boss_name(&name)) {
+        return true;
+    }
+    let f = fold_vietnamese_ascii(text);
+    f.contains("xuat hien") && f.contains("hao tai")
+}
+
+fn queue_key(is_vip: bool, norm_name: &str) -> String {
+    format!("{}:{}", if is_vip { 1 } else { 0 }, norm_name)
+}
+
+fn selected_name_set(names: &[String]) -> HashSet<String> {
+    names
+        .iter()
+        .map(|s| normalized(s))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub fn boss_favorite_key(entry: &TopBossEntry) -> String {
     format!("{}|{}", normalized(&entry.name), entry.rank)
 }
@@ -1030,6 +1319,52 @@ pub fn select_next_favorite_boss<'a>(
             .get(&key)
             .is_some_and(|&until| until > now)
     })
+}
+
+fn select_next_ready_boss<'a>(
+    entries: &'a [TopBossEntry],
+    selected_names: &HashSet<String>,
+    skip_cooldown_until: &HashMap<String, u64>,
+    tracked_bosses: &HashMap<String, TrackedBoss>,
+    is_vip: bool,
+    skip_hao_tai: bool,
+    now: u64,
+) -> Option<&'a TopBossEntry> {
+    if selected_names.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            if !entry.is_alive() {
+                return false;
+            }
+            if skip_hao_tai && is_hao_tai_boss_name(&entry.name) {
+                return false;
+            }
+            let norm_name = normalized(&entry.name);
+            if !selected_names.contains(&norm_name) {
+                return false;
+            }
+            let skip_key = boss_favorite_key(entry);
+            if skip_cooldown_until
+                .get(&skip_key)
+                .is_some_and(|&until| until > now)
+            {
+                return false;
+            }
+            let qkey = queue_key(is_vip, &norm_name);
+            tracked_bosses
+                .get(&qkey)
+                .is_some_and(|t| t.ready_at_ms <= now)
+        })
+        .min_by_key(|entry| {
+            let qkey = queue_key(is_vip, &normalized(&entry.name));
+            let ready_at = tracked_bosses
+                .get(&qkey)
+                .map_or(now, |t| t.ready_at_ms);
+            (ready_at, entry.index)
+        })
 }
 
 fn find_bag_slot(bag: &[Option<BagItem>], template_id: i16) -> Option<usize> {

@@ -4,6 +4,9 @@
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant as StdInstant};
 
+use nro_autos::san_boss::{
+    extract_spawned_boss_name, is_hao_tai_boss_name, server_info_mentions_hao_tai_spawn,
+};
 use nro_autos::{AutoContext, AutoEvent, AutoKind, AutoRunStatus, AutoRunner, ToolSettings};
 use nro_protocol::{
     build_capsule_select, build_char_move, build_chat, build_client_ok, build_finish_load_map,
@@ -218,12 +221,16 @@ pub fn spawn_account_worker(
         let mut should_stay_connected = config.auto_connect;
         let mut reconnect_attempts: u32 = 0;
         let mut auto_reconnect_cycle = false;
+        let mut disconnect_deadline: Option<Instant> = None;
 
         let _ = state_tx.send(snap.clone());
 
         loop {
             if !should_stay_connected {
                 auto_reconnect_cycle = false;
+                disconnect_deadline = None;
+                snap.auto_disconnect_remaining_secs = None;
+                snap.auto_disconnect_at_label.clear();
                 match cmd_rx.recv().await {
                     Some(AccountCommand::Shutdown) => break,
                     Some(cmd) => {
@@ -390,6 +397,22 @@ pub fn spawn_account_worker(
                                 }
                                 if session_ready(&snap) {
                                     auto_reconnect_cycle = false;
+                                    sync_disconnect_deadline(&mut snap, &mut disconnect_deadline, false);
+                                }
+                                if let Some(boss_name) = detect_hao_tai_trigger(&msg, &snap) {
+                                    disconnect_deadline = None;
+                                    disconnect_account_permanently(
+                                        &mut snap,
+                                        &mut active_auto,
+                                        &mut auto_runner,
+                                        &mut should_stay_connected,
+                                        &mut session_alive,
+                                        &format!(
+                                            "Phát hiện boss {boss_name} xuất hiện -> Tự ngắt kết nối (không reconnect)"
+                                        ),
+                                    );
+                                    let _ = state_tx.send(snap.clone());
+                                    break;
                                 }
                                 if let ConnectionStatus::Error(reason) = &snap.connection {
                                     if retryable_login_dialog(reason) {
@@ -425,16 +448,15 @@ pub fn spawn_account_worker(
                     maybe_cmd = cmd_rx.recv() => {
                         match maybe_cmd {
                             Some(AccountCommand::Disconnect) => {
-                                snap.death_recovery = Default::default();
-                                clear_auto_recovery(&mut snap);
-                                should_stay_connected = false;
-                                active_auto = AutoKind::None;
-                                auto_runner = None;
-                                snap.auto_status = AutoRunStatus::Stopped {
-                                    kind: AutoKind::None,
-                                    reason: "Người dùng ngắt kết nối".to_string(),
-                                };
-                                snap.connection = ConnectionStatus::Offline;
+                                disconnect_deadline = None;
+                                disconnect_account_permanently(
+                                    &mut snap,
+                                    &mut active_auto,
+                                    &mut auto_runner,
+                                    &mut should_stay_connected,
+                                    &mut session_alive,
+                                    "Người dùng ngắt kết nối",
+                                );
                                 snap.push_log(LogLevel::Info, "Đã ngắt kết nối theo yêu cầu.");
                                 session_alive = false;
                             }
@@ -442,6 +464,10 @@ pub fn spawn_account_worker(
                                 return;
                             }
                             Some(cmd) => {
+                                let prev_timer_cfg = (
+                                    snap.settings.auto_disconnect_hours_enabled,
+                                    snap.settings.auto_disconnect_minutes,
+                                );
                                 let out = handle_online_command(
                                     cmd,
                                     &mut snap,
@@ -450,6 +476,17 @@ pub fn spawn_account_worker(
                                     &mut active_auto,
                                     &mut auto_runner,
                                 );
+                                let new_timer_cfg = (
+                                    snap.settings.auto_disconnect_hours_enabled,
+                                    snap.settings.auto_disconnect_minutes,
+                                );
+                                if prev_timer_cfg != new_timer_cfg && session_ready(&snap) {
+                                    sync_disconnect_deadline(
+                                        &mut snap,
+                                        &mut disconnect_deadline,
+                                        true,
+                                    );
+                                }
                                 for pkt in out {
                                     let bytes = encode_frame(&pkt, &mut cipher);
                                     if let Err(e) = writer.write_all(&bytes).await {
@@ -508,6 +545,17 @@ pub fn spawn_account_worker(
                         if session_alive && auto_recovery_tick(Instant::now(), &mut snap, &mut active_auto, &mut auto_runner) {
                             force_death_reconnect = true;
                             session_alive = false;
+                        }
+                        if session_alive && disconnect_timer_expired(Instant::now(), &mut snap, &mut disconnect_deadline) {
+                            disconnect_account_permanently(
+                                &mut snap,
+                                &mut active_auto,
+                                &mut auto_runner,
+                                &mut should_stay_connected,
+                                &mut session_alive,
+                                "Hết giờ hẹn online -> Tự ngắt kết nối (không reconnect)",
+                            );
+                            let _ = state_tx.send(snap.clone());
                         }
                         if session_ready(&snap) {
                             // Publish snapshots at 10Hz, independently of the
@@ -1720,6 +1768,105 @@ fn cancel_auto(
         kind,
         reason: reason.into(),
     };
+}
+
+fn disconnect_account_permanently(
+    snap: &mut AccountSnapshot,
+    active: &mut AutoKind,
+    runner: &mut Option<AutoRunner>,
+    should_stay_connected: &mut bool,
+    session_alive: &mut bool,
+    reason: &str,
+) {
+    snap.death_recovery = Default::default();
+    cancel_auto(snap, active, runner, reason);
+    *should_stay_connected = false;
+    *session_alive = false;
+    snap.auto_disconnect_remaining_secs = None;
+    snap.auto_disconnect_at_label.clear();
+    snap.map_chars.clear();
+    snap.item_maps.clear();
+    snap.connection = ConnectionStatus::Offline;
+    snap.push_log(LogLevel::Warn, reason.to_string());
+}
+
+fn sync_disconnect_deadline(
+    snap: &mut AccountSnapshot,
+    deadline: &mut Option<Instant>,
+    force_rearm: bool,
+) {
+    if !snap.settings.auto_disconnect_hours_enabled {
+        *deadline = None;
+        snap.auto_disconnect_remaining_secs = None;
+        snap.auto_disconnect_at_label.clear();
+        return;
+    }
+    if force_rearm || deadline.is_none() {
+        let mins = snap.settings.auto_disconnect_minutes.clamp(1, 10_080);
+        let secs = u64::from(mins) * 60;
+        *deadline = Some(Instant::now() + Duration::from_secs(secs));
+        snap.auto_disconnect_remaining_secs = Some(secs);
+        snap.auto_disconnect_at_label =
+            (chrono::Local::now() + chrono::Duration::minutes(i64::from(mins)))
+                .format("%H:%M")
+                .to_string();
+        snap.push_log(
+            LogLevel::Info,
+            format!(
+                "Hẹn tự ngắt kết nối sau {mins} phút (lúc {}).",
+                snap.auto_disconnect_at_label
+            ),
+        );
+    }
+}
+
+fn disconnect_timer_expired(
+    now: Instant,
+    snap: &mut AccountSnapshot,
+    deadline: &mut Option<Instant>,
+) -> bool {
+    if !snap.settings.auto_disconnect_hours_enabled {
+        *deadline = None;
+        snap.auto_disconnect_remaining_secs = None;
+        snap.auto_disconnect_at_label.clear();
+        return false;
+    }
+    let Some(target) = *deadline else {
+        snap.auto_disconnect_remaining_secs = None;
+        return false;
+    };
+    if now >= target {
+        *deadline = None;
+        snap.auto_disconnect_remaining_secs = None;
+        snap.auto_disconnect_at_label.clear();
+        return true;
+    }
+    snap.auto_disconnect_remaining_secs = Some(target.saturating_duration_since(now).as_secs());
+    false
+}
+
+fn detect_hao_tai_trigger(msg: &Message, snap: &AccountSnapshot) -> Option<String> {
+    if !snap.settings.disconnect_on_hao_tai || !session_ready(snap) {
+        return None;
+    }
+    match msg.cmd {
+        -25 => parse_utf_message(msg).ok().and_then(|text| {
+            server_info_mentions_hao_tai_spawn(&text).then(|| {
+                extract_spawned_boss_name(&text).unwrap_or_else(|| "Hao Tài".to_string())
+            })
+        }),
+        -96 => parse_top_list(msg).ok().and_then(|top| {
+            top.entries
+                .into_iter()
+                .find(|entry| entry.is_alive() && is_hao_tai_boss_name(&entry.name))
+                .map(|entry| entry.name)
+        }),
+        -5 => parse_player_add(msg).ok().and_then(|ch| {
+            (ch.char_id < 0 && !ch.is_dead && ch.hp > 0 && is_hao_tai_boss_name(&ch.name))
+                .then_some(ch.name)
+        }),
+        _ => None,
+    }
 }
 
 fn pause_auto_for_death_recovery(

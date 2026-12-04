@@ -116,6 +116,35 @@ async fn san_boss_bootstrap_settings_and_validation() {
     let mut bad_boss_count = ToolSettings::default();
     bad_boss_count.auto_san_boss.selected_bosses_normal = (0..257).map(|i| format!("Boss {i}")).collect();
     assert!(validate_settings(&bad_boss_count).is_err());
+
+    let mut bad_disc_mins = ToolSettings::default();
+    bad_disc_mins.auto_disconnect_minutes = 0;
+    assert!(validate_settings(&bad_disc_mins).is_err());
+
+    let mut bad_disc_max = ToolSettings::default();
+    bad_disc_max.auto_disconnect_minutes = 20_000;
+    assert!(validate_settings(&bad_disc_max).is_err());
+
+    let mut conflict_hao_tai = ToolSettings::default();
+    conflict_hao_tai.disconnect_on_hao_tai = true;
+    conflict_hao_tai.auto_san_boss.skip_hao_tai = true;
+    assert!(validate_settings(&conflict_hao_tai).is_err());
+
+    let mut trade_cfg = nro_core::TradeQueueConfig::default();
+    trade_cfg.auto_disconnect_hours_enabled = true;
+    trade_cfg.auto_disconnect_minutes = 180;
+    let (st, _, trade_res) = call(
+        &state,
+        Method::PUT,
+        "/api/trade/config",
+        ident,
+        Some(serde_json::to_value(trade_cfg).unwrap()),
+        origin,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(trade_res["trade"]["config"]["auto_disconnect_hours_enabled"], true);
+    assert_eq!(trade_res["trade"]["config"]["auto_disconnect_minutes"], 180);
 }
 
 #[tokio::test]

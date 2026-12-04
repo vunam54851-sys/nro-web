@@ -231,3 +231,43 @@ export function upsertTrichXuatItem(list = [], entry) {
 export function removeTrichXuatItem(list = [], itemId) {
   return (list || []).filter(it => Number(it.item_id) !== Number(itemId));
 }
+export function formatCountdownSecs(secs) {
+  if (secs === null || secs === undefined) return '—';
+  const n = Number(secs);
+  if (!Number.isFinite(n)) return '—';
+  const s = Math.max(0, Math.trunc(n));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${rem}s`;
+  }
+  return `${s}s`;
+}
+export function hoursToMinutes(raw) {
+  const text = String(raw ?? '').trim().replace(',', '.');
+  if (!text) throw new Error('Hãy nhập số giờ online (vd: 5 hoặc 1.5)');
+  const num = Number(text);
+  if (!Number.isFinite(num) || num <= 0) throw new Error('Số giờ phải lớn hơn 0 (vd: 0.5, 5)');
+  const mins = Math.round(num * 60);
+  if (mins < 1 || mins > 10080) throw new Error('Thời gian hẹn giờ phải từ 1 phút đến 168 giờ (7 ngày)');
+  return mins;
+}
+export function minutesToHoursText(minutes) {
+  const m = Number(minutes);
+  if (!Number.isFinite(m) || m <= 0) return '5';
+  return String(Number((m / 60).toFixed(2)));
+}
+export function toggleDisconnectOnHaoTai(settings, enabled) {
+  if (!settings || typeof settings !== 'object') return settings;
+  const flag = Boolean(enabled);
+  settings.disconnect_on_hao_tai = flag;
+  if (flag && settings.auto_san_boss && typeof settings.auto_san_boss === 'object') {
+    settings.auto_san_boss.skip_hao_tai = false;
+  }
+  return settings;
+}

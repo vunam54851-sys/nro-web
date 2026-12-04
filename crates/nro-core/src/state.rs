@@ -209,6 +209,10 @@ pub struct AccountSnapshot {
     pub auto_restart_remaining_secs: Option<u64>,
     #[serde(default)]
     pub auto_restart_attempts: u8,
+    #[serde(default)]
+    pub auto_disconnect_remaining_secs: Option<u64>,
+    #[serde(default)]
+    pub auto_disconnect_at_label: String,
     pub last_server_info: String,
     pub logs: VecDeque<LogEntry>,
     pub settings: ToolSettings,
@@ -282,6 +286,8 @@ impl AccountSnapshot {
             travel_retry_available: false,
             auto_restart_remaining_secs: None,
             auto_restart_attempts: 0,
+            auto_disconnect_remaining_secs: None,
+            auto_disconnect_at_label: String::new(),
             last_server_info: String::new(),
             logs: VecDeque::with_capacity(MAX_LOGS_PER_ACCOUNT),
             settings,

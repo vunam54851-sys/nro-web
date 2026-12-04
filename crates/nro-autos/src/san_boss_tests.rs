@@ -1,4 +1,7 @@
-use crate::san_boss::SanBossState;
+use crate::san_boss::{
+    extract_spawned_boss_name, is_hao_tai_boss_name, server_info_mentions_hao_tai_spawn,
+    SanBossState,
+};
 use crate::{AutoContext, AutoEvent, AutoKind, AutoRunner, AutoSanBossConfig, ToolSettings};
 use nro_protocol::{
     BagItem, CapsuleDestination, MapCharEntry, MapItemEntry, SkillInfo, TopBossEntry,
@@ -378,4 +381,112 @@ fn legacy_tool_settings_json_without_san_boss_lists_deserializes() {
     assert!(parsed.auto_san_boss.selected_bosses_normal.is_empty());
     assert!(parsed.auto_san_boss.selected_bosses_vip.is_empty());
     assert!(parsed.auto_san_boss.selected_skill_ids.is_empty());
+    assert!(!parsed.auto_disconnect_hours_enabled);
+    assert_eq!(parsed.auto_disconnect_minutes, 300);
+    assert!(!parsed.disconnect_on_hao_tai);
+    assert!(!parsed.auto_san_boss.skip_hao_tai);
+}
+
+#[test]
+fn hao_tai_name_and_spawn_announcement_detection() {
+    assert!(is_hao_tai_boss_name("Hao Tài"));
+    assert!(is_hao_tai_boss_name("Hao Tài 1"));
+    assert!(is_hao_tai_boss_name("  hao tai  42 "));
+    assert!(!is_hao_tai_boss_name("Hao Tài X"));
+    assert!(!is_hao_tai_boss_name("Fide Đại Đế"));
+
+    assert_eq!(
+        extract_spawned_boss_name("BOSS Fide Đại Đế vừa xuất hiện tại Đảo Kamê").as_deref(),
+        Some("Fide Đại Đế")
+    );
+    assert_eq!(
+        extract_spawned_boss_name("|2|BOSS Hao Tài 3 vừa xuất hiện tại Siêu thị").as_deref(),
+        Some("Hao Tài 3")
+    );
+    assert!(server_info_mentions_hao_tai_spawn(
+        "BOSS Hao Tài 7 vừa xuất hiện tại Thành phố Vegeta"
+    ));
+    assert!(!server_info_mentions_hao_tai_spawn(
+        "BOSS Cooler vừa xuất hiện tại Thung lũng Namếc"
+    ));
+}
+
+#[test]
+fn fifteen_second_queue_orders_soonest_and_blocks_teleport_until_ready() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        go_home_when_empty: false,
+        home_rescan_delay_ms: 8500,
+        selected_bosses_normal: vec!["Boss A".into(), "Boss B".into(), "Hao Tài 2".into()],
+        skip_hao_tai: true,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let w = BossWorld::new();
+
+    // Quét lần đầu: cả 3 con đều đang chết (nên không bỏ qua mốc 15s)
+    runner.tick(1000, &w.ctx(), &settings);
+    let init_top = boss_top(
+        "Boss",
+        vec![
+            dead_entry(0, 1, "Boss A"),
+            dead_entry(1, 2, "Boss B"),
+            dead_entry(2, 3, "Hao Tài 2"),
+        ],
+    );
+    runner.on_event(1100, &w.ctx(), AutoEvent::TopList(&init_top), &settings);
+
+    // Server thông báo Boss B xuất hiện ở t=2000 (sẵn sàng 17000) và Boss A ở t=4000 (sẵn sàng 19000)
+    // Kèm Hao Tài 2 xuất hiện ở t=2500 -> phải bị bỏ qua khỏi queue vì skip_hao_tai = true!
+    runner.on_event(
+        2000,
+        &w.ctx(),
+        AutoEvent::Info("BOSS Boss B vừa xuất hiện tại Map 1"),
+        &settings,
+    );
+    runner.on_event(
+        2500,
+        &w.ctx(),
+        AutoEvent::Info("BOSS Hao Tài 2 vừa xuất hiện tại Map 2"),
+        &settings,
+    );
+    let after_a = runner.on_event(
+        4000,
+        &w.ctx(),
+        AutoEvent::Info("BOSS Boss A vừa xuất hiện tại Map 3"),
+        &settings,
+    );
+    let queue = &after_a.san_boss_stats.unwrap().boss_queue;
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].name, "Boss B"); // sắp hết 15s trước -> đứng đầu
+    assert!(!queue[0].ready);
+    assert_eq!(queue[1].name, "Boss A");
+
+    // Lúc t=9650..9700 quét lại -96 ở t=10000: cả Boss A và Boss B đều đang sống nhưng chưa qua 15s -> KHÔNG được bay!
+    runner.tick(9650, &w.ctx(), &settings);
+    runner.tick(9700, &w.ctx(), &settings);
+    let live_early = boss_top(
+        "Boss",
+        vec![
+            alive_entry(0, 1, "Boss A"),
+            alive_entry(1, 2, "Boss B"),
+            alive_entry(2, 3, "Hao Tài 2"),
+        ],
+    );
+    let early_out = runner.on_event(10_000, &w.ctx(), AutoEvent::TopList(&live_early), &settings);
+    assert!(early_out.packets.is_empty());
+
+    // Lúc t=17000: Boss B vừa hết 15s (Boss A còn 2s) -> bay tới Boss B (index 1) trước!
+    runner.tick(17_000, &w.ctx(), &settings);
+    let wake_out = runner.tick(17_020, &w.ctx(), &settings);
+    assert_eq!(wake_out.packets.len(), 1); // mở lại máy dò ngay khi tới giờ
+    let ready_out = runner.on_event(17_050, &w.ctx(), AutoEvent::TopList(&live_early), &settings);
+    assert_eq!(ready_out.packets.len(), 1);
+    assert_eq!(ready_out.packets[0].cmd, -96);
+    assert!(ready_out
+        .san_boss_stats
+        .unwrap()
+        .state_label
+        .contains("Boss B"));
 }

@@ -637,6 +637,14 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
         }
     }
     let sb = &settings.auto_san_boss;
+    if !(1..=10_080).contains(&settings.auto_disconnect_minutes) {
+        return Err(bad("Invalid setting: auto_disconnect_minutes"));
+    }
+    if settings.disconnect_on_hao_tai && sb.skip_hao_tai {
+        return Err(bad(
+            "Không thể bật đồng thời Ngắt kết nối khi có Hao Tài và Bỏ qua boss Hao Tài",
+        ));
+    }
     if !(50..=30_000).contains(&sb.delay_switch_boss_ms) {
         return Err(bad("Invalid setting: auto_san_boss.delay_switch_boss_ms"));
     }

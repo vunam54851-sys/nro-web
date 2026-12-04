@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AUTO_NAMES,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,canCaptureLocation,captureTrichXuatLocation,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem} from './model.mjs';
+import {AUTO_NAMES,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,canCaptureLocation,captureTrichXuatLocation,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai} from './model.mjs';
 const rows=[{id:'acc_01',name:'Alpha',username:'a',server:'PROJ1',online:true,ruby:10,coupon:2,auto_status:{Running:{step:'Dùng'}}},{id:'acc_03',name:'Beta',username:'b',server:'PROJ2',online:false,ruby:3,coupon:4,auto_status:{Paused:{reason:'Chờ'}}}];
 test('account filters, totals and selection reflect real snapshots',()=>{assert.equal(visibleAccounts(rows,'running','').length,1);assert.equal(visibleAccounts(rows,'offline','proj2')[0].id,'acc_03');assert.deepEqual(totals(rows),{online:1,running:1,paused:1,ruby:13,coupon:6});assert.equal(nextId(rows),'acc_02');assert.deepEqual([...cleanSelection(new Set(['acc_01','gone']),rows)],['acc_01']);});
 test('manual interaction is blocked for running and paused autos',()=>{assert.equal(manualAllowed({connection:'Online',auto_status:{Running:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Paused:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Stopped:{}}}),true);assert.equal(manualAllowed({connection:'Offline',auto_status:'Idle'}),false);});
@@ -64,4 +64,27 @@ test('trich xuat helpers capture location, parse durations, group bag items and 
   assert.equal(list.length,1);
   assert.equal(list[0].delay_seconds,900);
   assert.equal(removeTrichXuatItem(list,2001).length,0);
+});
+test('auto-disconnect countdown formatting, decimal hours parsing, and Hao Tai mutual exclusion',()=>{
+  assert.equal(formatCountdownSecs(null),'—');
+  assert.equal(formatCountdownSecs(45),'45s');
+  assert.equal(formatCountdownSecs(750),'12m 30s');
+  assert.equal(formatCountdownSecs(17940),'4h 59m');
+  assert.equal(hoursToMinutes('5'),300);
+  assert.equal(hoursToMinutes('1.5'),90);
+  assert.equal(hoursToMinutes('2,5'),150);
+  assert.throws(()=>hoursToMinutes(''));
+  assert.throws(()=>hoursToMinutes('0'));
+  assert.throws(()=>hoursToMinutes('-1'));
+  assert.throws(()=>hoursToMinutes('200'));
+  assert.equal(minutesToHoursText(300),'5');
+  assert.equal(minutesToHoursText(90),'1.5');
+  assert.equal(minutesToHoursText(45),'0.75');
+  const s={disconnect_on_hao_tai:false,auto_san_boss:{skip_hao_tai:true}};
+  toggleDisconnectOnHaoTai(s,true);
+  assert.equal(s.disconnect_on_hao_tai,true);
+  assert.equal(s.auto_san_boss.skip_hao_tai,false);
+  toggleDisconnectOnHaoTai(s,false);
+  assert.equal(s.disconnect_on_hao_tai,false);
+  assert.equal(s.auto_san_boss.skip_hao_tai,false);
 });
