@@ -30,6 +30,7 @@ pub enum AccountCommand {
     },
     ResetSanBossStats,
     ResetTrichXuatStats,
+    ResetFarmQuaiStats,
     RefreshSkills,
     ReviveOnSpot,
     ReturnTown,

@@ -104,6 +104,8 @@ impl BossWorld {
         AutoContext {
             bag: &self.bag,
             npcs: &[],
+            mobs: &[],
+            waypoints: &[],
             x: self.x,
             y: self.y,
             map_id: self.map_id,

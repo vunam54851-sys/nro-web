@@ -83,6 +83,49 @@ pub struct NpcEntry {
     pub avatar: i16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapWaypointEntry {
+    pub min_x: i16,
+    pub min_y: i16,
+    pub max_x: i16,
+    pub max_y: i16,
+    pub is_enter: bool,
+    pub is_offline: bool,
+    pub name: String,
+}
+
+impl MapWaypointEntry {
+    /// Tâm X/Y để nhân vật di chuyển vào cổng chuyển map (`XmapController.cs`).
+    pub fn target_xy(&self) -> (i16, i16) {
+        let cx = ((self.min_x as i32 + self.max_x as i32) / 2) as i16;
+        let cy = self.max_y;
+        (cx, cy)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapMobEntry {
+    pub mob_id: u8,
+    pub template_id: u8,
+    pub sys: i8,
+    pub hp: i64,
+    pub max_hp: i64,
+    pub level: i8,
+    pub x: i16,
+    pub y: i16,
+    pub x_first: i16,
+    pub y_first: i16,
+    pub status: i8,
+    pub level_boss: i8,
+    pub is_boss: bool,
+}
+
+impl MapMobEntry {
+    pub fn is_alive(&self) -> bool {
+        self.hp > 0 && self.status != 0 && self.status != 1
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapInfo {
     pub map_id: u8,
@@ -94,6 +137,8 @@ pub struct MapInfo {
     pub zone_id: i8,
     pub x: Option<i16>,
     pub y: Option<i16>,
+    pub waypoints: Vec<MapWaypointEntry>,
+    pub mobs: Vec<MapMobEntry>,
     pub npcs: Vec<NpcEntry>,
     pub items: Vec<crate::MapItemEntry>,
 }
@@ -261,6 +306,16 @@ pub fn build_char_move(x: i16, y: i16, is_flying: bool) -> Message {
         .write_i16(x)
         .write_i16(y);
     Message::from_writer(-7, w)
+}
+
+/// Gửi yêu cầu qua cổng waypoint (`Service.requestChangeMap`, `-23`).
+pub fn build_request_change_map() -> Message {
+    Message::empty(-23)
+}
+
+/// Gửi yêu cầu vào bản đồ offline (`Service.getMapOffline`, `-33`).
+pub fn build_get_map_offline() -> Message {
+    Message::empty(-33)
 }
 
 // =========================================================================
@@ -510,6 +565,8 @@ pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
 
     let mut x = None;
     let mut y = None;
+    let mut waypoints = Vec::new();
+    let mut mobs = Vec::new();
     let mut npcs = Vec::new();
     let mut items = Vec::new();
 
@@ -517,42 +574,93 @@ pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
         x = Some(cx);
         y = Some(cy);
 
-        // Bỏ qua waypoints
+        // Đọc danh sách waypoints (`Controller.cs:4868-4881`)
         if let Ok(wp_count) = r.read_u8() {
             let mut ok = true;
             for _ in 0..wp_count {
-                if r.read_i16().is_err()
-                    || r.read_i16().is_err()
-                    || r.read_i16().is_err()
-                    || r.read_i16().is_err()
-                    || r.read_bool().is_err()
-                    || r.read_bool().is_err()
-                    || r.read_utf().is_err()
-                {
+                if let (
+                    Ok(min_x),
+                    Ok(min_y),
+                    Ok(max_x),
+                    Ok(max_y),
+                    Ok(is_enter),
+                    Ok(is_offline),
+                    Ok(name),
+                ) = (
+                    r.read_i16(),
+                    r.read_i16(),
+                    r.read_i16(),
+                    r.read_i16(),
+                    r.read_bool(),
+                    r.read_bool(),
+                    r.read_utf(),
+                ) {
+                    waypoints.push(MapWaypointEntry {
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                        is_enter,
+                        is_offline,
+                        name,
+                    });
+                } else {
                     ok = false;
                     break;
                 }
             }
-            // Bỏ qua mobs (khớp `Controller.cs:4860-4865` với `DEFAULT_IS_READ_INT`)
+            // Đọc danh sách mobs (`Controller.cs:4883-4890` với `DEFAULT_IS_READ_INT`)
             if ok {
                 if let Ok(mob_count) = r.read_u8() {
-                    for _ in 0..mob_count {
-                        let mob_ok = r.read_bool().is_ok()
+                    for mob_id in 0..mob_count {
+                        let flags_ok = r.read_bool().is_ok()
                             && r.read_bool().is_ok()
                             && r.read_bool().is_ok()
                             && r.read_bool().is_ok()
-                            && r.read_bool().is_ok()
-                            && r.read_i8().is_ok()
-                            && r.read_i8().is_ok()
-                            && r.read_long_compat(DEFAULT_IS_READ_INT).is_ok()
-                            && r.read_i8().is_ok()
-                            && r.read_long_compat(DEFAULT_IS_READ_INT).is_ok()
-                            && r.read_i16().is_ok()
-                            && r.read_i16().is_ok()
-                            && r.read_i8().is_ok()
-                            && r.read_i8().is_ok()
                             && r.read_bool().is_ok();
-                        if !mob_ok {
+                        if !flags_ok {
+                            ok = false;
+                            break;
+                        }
+                        if let (
+                            Ok(template_id),
+                            Ok(sys),
+                            Ok(hp),
+                            Ok(level),
+                            Ok(max_hp),
+                            Ok(mx),
+                            Ok(my),
+                            Ok(status),
+                            Ok(level_boss),
+                            Ok(is_boss),
+                        ) = (
+                            r.read_u8(),
+                            r.read_i8(),
+                            r.read_long_compat(DEFAULT_IS_READ_INT),
+                            r.read_i8(),
+                            r.read_long_compat(DEFAULT_IS_READ_INT),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_i8(),
+                            r.read_i8(),
+                            r.read_bool(),
+                        ) {
+                            mobs.push(MapMobEntry {
+                                mob_id,
+                                template_id,
+                                sys,
+                                hp,
+                                max_hp,
+                                level,
+                                x: mx,
+                                y: my,
+                                x_first: mx,
+                                y_first: my,
+                                status,
+                                level_boss,
+                                is_boss,
+                            });
+                        } else {
                             ok = false;
                             break;
                         }
@@ -630,6 +738,8 @@ pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
         zone_id,
         x,
         y,
+        waypoints,
+        mobs,
         npcs,
         items,
     })

@@ -1,0 +1,771 @@
+//! Auto Farm Quái — xoay vòng đa skill theo cooldown riêng (chốt từ farm-probe),
+//! gộp Move(-7) + SelectSkill(34) + Attack(54) 0ms gap, Xmap + Capsule theo Map ID,
+//! né boss đổi khu (ở lại khu mới), nhặt đồ, ăn đậu thần và Auto Dùng Items có đếm ngược.
+
+use std::collections::HashMap;
+
+use nro_protocol::{
+    build_attack_mobs, build_char_move, build_pick_item, build_request_change_zone,
+    build_select_skill, build_use_item, is_pean_item_id, MapMobEntry, Message, SkillInfo,
+};
+
+use crate::automation::{AutoContext, AutoEvent};
+use crate::xmap::{map_name_by_id, pick_capsule_packet, XmapNavigator};
+use crate::{
+    AutoFarmQuaiConfig, AutoKind, AutoRunStatus, AutoTickOutput, FarmItemCountdown,
+    FarmQuaiTelemetry,
+};
+
+const BOSS_DODGE_COOLDOWN_MS: u64 = 2_500;
+const ZONE_RETURN_RETRY_MS: u64 = 3_000;
+const MAX_ZONE_RETURN_ATTEMPTS: u8 = 5;
+const PEAN_COOLDOWN_MS: u64 = 1_500;
+const PICK_ITEM_RETRY_MS: u64 = 1_500;
+const ITEM_USE_PACING_MS: u64 = 250;
+const ITEM_MISSING_RECHECK_MS: u64 = 5_000;
+const MAX_ZONE_ID: i8 = 20;
+
+#[derive(Debug, Clone)]
+struct ResolvedSkill {
+    template_id: i8,
+    server_cd_ms: u64,
+    range_dx: i16,
+}
+
+pub struct FarmQuaiRunner {
+    cfg: AutoFarmQuaiConfig,
+    xmap: XmapNavigator,
+    started_at_ms: Option<u64>,
+    killed_count: u64,
+    items_picked: u32,
+    items_used: u32,
+    boss_dodges: u32,
+    state_label: String,
+
+    // Combat state
+    target_mob_id: Option<u8>,
+    current_skill: Option<i16>,
+    skill_cursor: usize,
+    skill_next_ready: HashMap<i8, u64>,
+    last_attack_ms: u64,
+
+    // Boss dodge & saved-zone state
+    dodged_boss_in_map: bool,
+    last_boss_dodge_ms: u64,
+    zone_return_attempts: u8,
+    last_zone_return_ms: u64,
+
+    // Pickup & pean
+    last_pean_ms: u64,
+    pick_attempts: HashMap<i16, u64>,
+
+    // Auto Dùng Nhiều Item (tái sử dụng cơ chế AutoTrichXuat + đếm ngược)
+    item_next_use: HashMap<i16, u64>,
+    last_item_use_ms: u64,
+}
+
+impl FarmQuaiRunner {
+    pub fn new(cfg: AutoFarmQuaiConfig) -> Self {
+        let target_map = cfg.saved_map_id;
+        Self {
+            cfg,
+            xmap: XmapNavigator::new(target_map),
+            started_at_ms: None,
+            killed_count: 0,
+            items_picked: 0,
+            items_used: 0,
+            boss_dodges: 0,
+            state_label: "Đang khởi động...".into(),
+            target_mob_id: None,
+            current_skill: None,
+            skill_cursor: 0,
+            skill_next_ready: HashMap::new(),
+            last_attack_ms: 0,
+            dodged_boss_in_map: false,
+            last_boss_dodge_ms: 0,
+            zone_return_attempts: 0,
+            last_zone_return_ms: 0,
+            last_pean_ms: 0,
+            pick_attempts: HashMap::new(),
+            item_next_use: HashMap::new(),
+            last_item_use_ms: 0,
+        }
+    }
+
+    pub fn sync_config(&mut self, cfg: &AutoFarmQuaiConfig) {
+        let map_changed = self.cfg.saved_map_id != cfg.saved_map_id;
+        let zone_changed = self.cfg.saved_zone_id != cfg.saved_zone_id;
+        self.cfg = cfg.clone();
+        if map_changed {
+            self.xmap.reset(cfg.saved_map_id);
+            self.dodged_boss_in_map = false;
+            self.zone_return_attempts = 0;
+        }
+        if zone_changed {
+            self.dodged_boss_in_map = false;
+            self.zone_return_attempts = 0;
+        }
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.started_at_ms = None;
+        self.killed_count = 0;
+        self.items_picked = 0;
+        self.items_used = 0;
+        self.boss_dodges = 0;
+    }
+
+    pub fn prepare_reconnect(&mut self) {
+        self.target_mob_id = None;
+        self.current_skill = None;
+        self.pick_attempts.clear();
+        self.xmap.reset(self.cfg.saved_map_id);
+        self.zone_return_attempts = 0;
+    }
+
+    pub fn on_map_changed(&mut self, new_map_id: u8) {
+        self.target_mob_id = None;
+        self.pick_attempts.clear();
+        self.xmap.on_map_changed(new_map_id);
+        if new_map_id != self.cfg.saved_map_id {
+            self.dodged_boss_in_map = false;
+            self.zone_return_attempts = 0;
+        }
+    }
+
+    fn resolve_skills(&self, ctx: &AutoContext<'_>) -> Vec<ResolvedSkill> {
+        let mut out = Vec::new();
+        if !self.cfg.selected_skill_ids.is_empty() {
+            for &tpl in &self.cfg.selected_skill_ids {
+                if let Some(s) = ctx.skills.iter().find(|sk| sk.template_id == tpl) {
+                    let cd = ((s.cool_down.max(200) as f64) * 0.88).round() as u64;
+                    out.push(ResolvedSkill {
+                        template_id: tpl,
+                        server_cd_ms: cd.max(250),
+                        range_dx: s.dx.max(18),
+                    });
+                } else {
+                    out.push(ResolvedSkill {
+                        template_id: tpl,
+                        server_cd_ms: 290,
+                        range_dx: 24,
+                    });
+                }
+            }
+            return out;
+        }
+
+        // Mặc định: tự chọn tối đa 2 skill tấn công có cooldown thấp nhất (VD: Liên hoàn + Đấm Demon)
+        let mut attacks: Vec<&SkillInfo> = ctx
+            .skills
+            .iter()
+            .filter(|s| s.is_attack_skill())
+            .collect();
+        attacks.sort_by_key(|s| (s.cool_down, s.mana_use, s.template_id));
+        for s in attacks.into_iter().take(2) {
+            let cd = ((s.cool_down.max(200) as f64) * 0.88).round() as u64;
+            out.push(ResolvedSkill {
+                template_id: s.template_id,
+                server_cd_ms: cd.max(250),
+                range_dx: s.dx.max(18),
+            });
+        }
+        if out.is_empty() {
+            let fallback_tpl = match ctx.gender {
+                1 => 2, // Namek: Đấm Demon
+                2 => 4, // Xayda: Đấm Galick
+                _ => 0, // Trái Đất: Đấm Dragon
+            };
+            out.push(ResolvedSkill {
+                template_id: fallback_tpl,
+                server_cd_ms: 340,
+                range_dx: 24,
+            });
+        }
+        out
+    }
+
+    fn has_boss_in_zone(ctx: &AutoContext<'_>) -> Option<String> {
+        for ch in ctx.map_chars {
+            if ch.char_id != ctx.char_id && !ch.is_dead && (ch.type_pk == 5 || ch.char_id < 0) {
+                let name = if ch.name.trim().is_empty() {
+                    format!("Boss #{}", ch.char_id)
+                } else {
+                    ch.name.clone()
+                };
+                return Some(name);
+            }
+        }
+        for mob in ctx.mobs {
+            if mob.is_boss && mob.is_alive() {
+                return Some(format!("Siêu quái/Boss (tpl={})", mob.template_id));
+            }
+        }
+        None
+    }
+
+    fn pick_target_mob<'a>(&self, ctx: &'a AutoContext<'a>) -> Option<&'a MapMobEntry> {
+        let is_eligible = |m: &&MapMobEntry| -> bool {
+            m.is_alive()
+                && !m.is_boss
+                && (self.cfg.mob_template_filter.is_empty()
+                    || self.cfg.mob_template_filter.contains(&m.template_id))
+        };
+
+        // Ưu tiên đánh dứt điểm quái đang target (giảm 50% gói -7 teleport)
+        if let Some(tid) = self.target_mob_id {
+            if let Some(m) = ctx.mobs.iter().find(|m| m.mob_id == tid && is_eligible(m)) {
+                return Some(m);
+            }
+        }
+
+        // Chọn quái gần nhất còn sống
+        ctx.mobs.iter().filter(is_eligible).min_by_key(|m| {
+            let dx = i64::from(m.x) - i64::from(ctx.x);
+            let dy = i64::from(m.y) - i64::from(ctx.y);
+            dx * dx + dy * dy
+        })
+    }
+
+    fn tick_auto_items(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+        logs: &mut Vec<String>,
+    ) {
+        if !self.cfg.item_auto_enabled || self.cfg.items.is_empty() {
+            return;
+        }
+        if now.saturating_sub(self.last_item_use_ms) < ITEM_USE_PACING_MS {
+            return;
+        }
+        for entry in &self.cfg.items {
+            if !entry.enabled || entry.item_id <= 0 {
+                continue;
+            }
+            let due = self.item_next_use.get(&entry.item_id).copied().unwrap_or(0);
+            if now < due {
+                continue;
+            }
+            let delay_ms = (entry.delay_seconds.max(1) as u64) * 1_000;
+            if let Some(pkt) = ctx.use_item(i32::from(entry.item_id)) {
+                packets.push(pkt);
+                self.item_next_use.insert(entry.item_id, now + delay_ms);
+                self.last_item_use_ms = now;
+                self.items_used += 1;
+                let label = if entry.item_name.trim().is_empty() {
+                    format!("ID {}", entry.item_id)
+                } else {
+                    format!("{} (ID {})", entry.item_name, entry.item_id)
+                };
+                logs.push(format!(
+                    "Auto Dùng Item: đã dùng {label} (lặp lại sau {}s)",
+                    entry.delay_seconds.max(1)
+                ));
+                break; // 1 item mỗi nhịp pacing
+            } else {
+                self.item_next_use
+                    .insert(entry.item_id, now + ITEM_MISSING_RECHECK_MS);
+            }
+        }
+    }
+
+    fn maybe_eat_pean(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+        logs: &mut Vec<String>,
+    ) {
+        if !self.cfg.auto_eat_pean || now.saturating_sub(self.last_pean_ms) < PEAN_COOLDOWN_MS {
+            return;
+        }
+        let pct = self.cfg.eat_pean_percent.clamp(5, 95) as i64;
+        let low_hp = ctx.hp_full > 0 && (i64::from(ctx.hp) * 100) < (i64::from(ctx.hp_full) * pct);
+        let low_mp = ctx.mp_full > 0 && (i64::from(ctx.mp) * 100) < (i64::from(ctx.mp_full) * pct);
+        if !low_hp && !low_mp {
+            return;
+        }
+        if let Some(slot) = ctx.bag.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|it| it.quantity > 0 && is_pean_item_id(it.template_id))
+        }) {
+            if slot < u8::MAX as usize {
+                self.last_pean_ms = now;
+                packets.push(build_use_item(0, 1, slot as u8 as i8, -1));
+                logs.push(format!(
+                    "Ăn đậu thần (HP {}/{}, MP {}/{})",
+                    ctx.hp, ctx.hp_full, ctx.mp, ctx.mp_full
+                ));
+            }
+        }
+    }
+
+    fn build_telemetry(&self, now: u64, ctx: &AutoContext<'_>) -> FarmQuaiTelemetry {
+        let elapsed_ms = self
+            .started_at_ms
+            .map(|s| now.saturating_sub(s))
+            .unwrap_or(0);
+        let kills_per_min_x10 = if elapsed_ms >= 3_000 {
+            ((self.killed_count as f64) * 600_000.0 / (elapsed_ms as f64)).round() as u32
+        } else {
+            0
+        };
+
+        let item_timers = self
+            .cfg
+            .items
+            .iter()
+            .map(|entry| {
+                let remaining_secs = if entry.enabled {
+                    self.item_next_use
+                        .get(&entry.item_id)
+                        .map(|&due| (due.saturating_sub(now) / 1_000) as u32)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                FarmItemCountdown {
+                    item_id: entry.item_id,
+                    item_name: entry.item_name.clone(),
+                    delay_seconds: entry.delay_seconds,
+                    remaining_secs,
+                    enabled: entry.enabled,
+                    in_bag: ctx.count(i32::from(entry.item_id)),
+                }
+            })
+            .collect();
+
+        FarmQuaiTelemetry {
+            killed_count: self.killed_count,
+            kills_per_min_x10,
+            items_picked: self.items_picked,
+            items_used: self.items_used,
+            boss_dodges: self.boss_dodges,
+            state_label: self.state_label.clone(),
+            item_timers,
+        }
+    }
+
+    fn make_output(
+        &self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: Vec<Message>,
+        logs: Vec<String>,
+    ) -> AutoTickOutput {
+        let tel = self.build_telemetry(now, ctx);
+        let progress = format!(
+            "Diệt: {} quái ({:.1}/phút)",
+            tel.killed_count,
+            tel.kills_per_min_x10 as f64 / 10.0
+        );
+        let first_log = logs.first().cloned();
+        let rest_logs = if logs.len() > 1 {
+            logs[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        AutoTickOutput {
+            packets,
+            status: AutoRunStatus::Running {
+                kind: AutoKind::AutoFarmQuai,
+                step: self.state_label.clone(),
+                progress,
+            },
+            log: first_log,
+            logs: rest_logs,
+            farm_quai_stats: Some(tel),
+            ..Default::default()
+        }
+    }
+
+    pub fn tick(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
+        if self.started_at_ms.is_none() {
+            self.started_at_ms = Some(now);
+        }
+        let mut packets = Vec::new();
+        let mut logs = Vec::new();
+
+        // 1. Ăn đậu thần nếu HP/MP thấp
+        self.maybe_eat_pean(now, ctx, &mut packets, &mut logs);
+
+        // 2. Auto Dùng Nhiều Item chạy nền song song
+        self.tick_auto_items(now, ctx, &mut packets, &mut logs);
+
+        // 3. Tự quay lại map đã lưu (Capsule + Xmap theo Map ID)
+        if self.cfg.return_to_saved_map && ctx.map_id != self.cfg.saved_map_id {
+            let cap_pkt = pick_capsule_packet(|id| ctx.use_item(i32::from(id)));
+            let step = self
+                .xmap
+                .tick(now, ctx.map_id, ctx.waypoints, ctx.npcs, cap_pkt);
+            if !step.status_label.is_empty() {
+                self.state_label = step.status_label;
+            }
+            if let Some(l) = step.log {
+                logs.push(l);
+            }
+            packets.extend(step.packets);
+            return self.make_output(now, ctx, packets, logs);
+        }
+
+        // 4. Tự chuyển khu khi có Boss (và ở lại khu mới farm tiếp)
+        if self.cfg.switch_zone_on_boss {
+            if let Some(boss_name) = Self::has_boss_in_zone(ctx) {
+                self.state_label = format!("Phát hiện {boss_name} -> né sang khu khác");
+                if now.saturating_sub(self.last_boss_dodge_ms) >= BOSS_DODGE_COOLDOWN_MS {
+                    let next_zone = (ctx.zone_id.max(0) + 1) % MAX_ZONE_ID;
+                    self.last_boss_dodge_ms = now;
+                    self.dodged_boss_in_map = true;
+                    self.boss_dodges += 1;
+                    self.target_mob_id = None;
+                    packets.push(build_request_change_zone(next_zone, -1));
+                    logs.push(format!(
+                        "Né Boss ({boss_name}) tại khu {} -> chuyển sang khu {next_zone} (ở lại farm tiếp)",
+                        ctx.zone_id
+                    ));
+                }
+                return self.make_output(now, ctx, packets, logs);
+            }
+        }
+
+        // 5. Nếu đã về đúng map đã lưu và chưa từng né boss ở map này -> chuyển về khu đã lưu (nếu có)
+        if self.cfg.return_to_saved_map
+            && !self.dodged_boss_in_map
+            && self.cfg.saved_zone_id >= 0
+            && ctx.zone_id != self.cfg.saved_zone_id
+            && self.zone_return_attempts < MAX_ZONE_RETURN_ATTEMPTS
+        {
+            self.state_label = format!("Đang về khu {} đã lưu...", self.cfg.saved_zone_id);
+            if now.saturating_sub(self.last_zone_return_ms) >= ZONE_RETURN_RETRY_MS {
+                self.last_zone_return_ms = now;
+                self.zone_return_attempts += 1;
+                packets.push(build_request_change_zone(self.cfg.saved_zone_id, -1));
+                logs.push(format!(
+                    "Chuyển về khu {} tại {} (lần {}/{})",
+                    self.cfg.saved_zone_id,
+                    map_name_by_id(ctx.map_id),
+                    self.zone_return_attempts,
+                    MAX_ZONE_RETURN_ATTEMPTS
+                ));
+            }
+            return self.make_output(now, ctx, packets, logs);
+        }
+
+        // 6. Tự nhặt đồ (đồ của mình + đồ tự do)
+        if self.cfg.auto_pick {
+            self.pick_attempts
+                .retain(|_, &mut t| now.saturating_sub(t) < PICK_ITEM_RETRY_MS);
+            if let Some(item) = ctx.item_maps.iter().find(|it| {
+                (it.player_id == ctx.char_id || it.player_id == -1)
+                    && !self.pick_attempts.contains_key(&it.item_map_id)
+            }) {
+                self.pick_attempts.insert(item.item_map_id, now);
+                if (i32::from(item.x) - i32::from(ctx.x)).abs() > 40
+                    || (i32::from(item.y) - i32::from(ctx.y)).abs() > 40
+                {
+                    packets.push(build_char_move(item.x, item.y, item.y < ctx.y - 24));
+                }
+                packets.push(build_pick_item(item.item_map_id));
+                self.state_label = format!("Đang nhặt đồ (ID {})", item.template_id);
+                return self.make_output(now, ctx, packets, logs);
+            }
+        }
+
+        // 7. Chọn quái mục tiêu & đánh xoay vòng đa skill (Move + SelectSkill + Attack 0ms gap)
+        let Some(mob) = self.pick_target_mob(ctx) else {
+            self.target_mob_id = None;
+            self.state_label = "Chờ quái hồi sinh...".into();
+            return self.make_output(now, ctx, packets, logs);
+        };
+        self.target_mob_id = Some(mob.mob_id);
+
+        let skills = self.resolve_skills(ctx);
+        let floor_ms = self.cfg.attack_delay_ms.clamp(20, 5_000) as u64;
+        if now.saturating_sub(self.last_attack_ms) < floor_ms {
+            self.state_label = format!("Đang farm quái #{} (chờ nhịp)", mob.mob_id);
+            return self.make_output(now, ctx, packets, logs);
+        }
+
+        // Tìm skill sẵn sàng tiếp theo bắt đầu từ `skill_cursor`
+        let mut chosen: Option<(usize, &ResolvedSkill)> = None;
+        for offset in 0..skills.len() {
+            let idx = (self.skill_cursor + offset) % skills.len();
+            let sk = &skills[idx];
+            let ready_at = self
+                .skill_next_ready
+                .get(&sk.template_id)
+                .copied()
+                .unwrap_or(0);
+            if now >= ready_at {
+                chosen = Some((idx, sk));
+                break;
+            }
+        }
+
+        let Some((idx, sk)) = chosen else {
+            self.state_label = format!("Đang farm quái #{} (chờ hồi chiêu)", mob.mob_id);
+            return self.make_output(now, ctx, packets, logs);
+        };
+
+        let dx = (i32::from(mob.x) - i32::from(ctx.x)).abs();
+        let dy = (i32::from(mob.y) - i32::from(ctx.y)).abs();
+        let move_range = i32::from(sk.range_dx.min(40));
+        if dx > move_range || dy > move_range {
+            packets.push(build_char_move(mob.x, mob.y, mob.y < ctx.y - 24));
+        }
+
+        let sk_tpl_i16 = i16::from(sk.template_id);
+        if self.current_skill != Some(sk_tpl_i16) {
+            packets.push(build_select_skill(sk_tpl_i16));
+            self.current_skill = Some(sk_tpl_i16);
+        }
+
+        let cdir: i8 = if mob.x >= ctx.x { 1 } else { -1 };
+        packets.push(build_attack_mobs(&[mob.mob_id], cdir));
+
+        self.last_attack_ms = now;
+        self.skill_next_ready
+            .insert(sk.template_id, now + sk.server_cd_ms);
+        self.skill_cursor = (idx + 1) % skills.len();
+        self.state_label = format!(
+            "Đánh quái #{} (HP {}) • Skill {}",
+            mob.mob_id, mob.hp, sk.template_id
+        );
+
+        self.make_output(now, ctx, packets, logs)
+    }
+
+    pub fn on_event(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        event: AutoEvent<'_>,
+    ) -> AutoTickOutput {
+        let mut packets = Vec::new();
+        let mut logs = Vec::new();
+        match event {
+            AutoEvent::CapsuleMaps(maps) if self.cfg.return_to_saved_map => {
+                let step = self.xmap.on_capsule_list(now, ctx.map_id, maps);
+                if !step.status_label.is_empty() {
+                    self.state_label = step.status_label;
+                }
+                if let Some(l) = step.log {
+                    logs.push(l);
+                }
+                packets.extend(step.packets);
+            }
+            AutoEvent::MobDied { mob_id } => {
+                self.killed_count += 1;
+                if self.target_mob_id == Some(mob_id) {
+                    self.target_mob_id = None;
+                }
+            }
+            AutoEvent::ItemRemoved { item_map_id, by_me } => {
+                self.pick_attempts.remove(&item_map_id);
+                if by_me {
+                    self.items_picked += 1;
+                }
+            }
+            _ => {}
+        }
+        self.make_output(now, ctx, packets, logs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TrichXuatItemEntry;
+    use nro_protocol::{BagItem, MapCharEntry, MapItemEntry};
+
+    fn base_ctx<'a>(
+        bag: &'a [Option<BagItem>],
+        mobs: &'a [MapMobEntry],
+        chars: &'a [MapCharEntry],
+        items: &'a [MapItemEntry],
+        skills: &'a [SkillInfo],
+    ) -> AutoContext<'a> {
+        AutoContext {
+            bag,
+            npcs: &[],
+            mobs,
+            waypoints: &[],
+            x: 324,
+            y: 336,
+            map_id: 81,
+            is_dead: false,
+            bulk_buy_enabled: false,
+            focused_npc: None,
+            char_id: 1841,
+            gender: 1,
+            zone_id: 5,
+            hp: 1000,
+            hp_full: 1000,
+            mp: 1000,
+            mp_full: 1000,
+            map_chars: chars,
+            item_maps: items,
+            skills,
+        }
+    }
+
+    fn skill(tpl: i8, name: &str, cd: i32, dx: i16) -> SkillInfo {
+        SkillInfo {
+            skill_id: i16::from(tpl) + 100,
+            template_id: tpl,
+            name: name.into(),
+            point: 7,
+            skill_type: 1,
+            mana_use_type: 0,
+            mana_use: 10,
+            cool_down: cd,
+            dx,
+            dy: dx,
+        }
+    }
+
+    fn mob(id: u8, tpl: u8, x: i16, y: i16, hp: i64, is_boss: bool) -> MapMobEntry {
+        MapMobEntry {
+            mob_id: id,
+            template_id: tpl,
+            sys: 0,
+            hp,
+            max_hp: hp,
+            level: 12,
+            x,
+            y,
+            x_first: x,
+            y_first: y,
+            status: 5,
+            level_boss: 0,
+            is_boss,
+        }
+    }
+
+    #[test]
+    fn rotates_two_skills_at_180ms_with_pipelined_move_select_attack() {
+        let skills = vec![
+            skill(17, "Liên hoàn", 330, 60),
+            skill(2, "Đấm Demon", 400, 24),
+        ];
+        let mobs = vec![mob(0, 50, 500, 336, 180_000, false)];
+        let ctx = base_ctx(&[], &mobs, &[], &[], &skills);
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.selected_skill_ids = vec![17, 2];
+        cfg.attack_delay_ms = 180;
+        let mut runner = FarmQuaiRunner::new(cfg);
+
+        // Tick 1 at t=1000: move(-7) + selectSkill(17) + attack(54)
+        let out1 = runner.tick(1000, &ctx);
+        assert_eq!(out1.packets.len(), 3);
+        assert_eq!(out1.packets[0].cmd, -7);
+        assert_eq!(out1.packets[1].cmd, 34);
+        assert_eq!(out1.packets[2].cmd, 54);
+
+        // Tick 2 at t=1100 (< 180ms): waits
+        let out_wait = runner.tick(1100, &ctx);
+        assert!(out_wait.packets.is_empty());
+
+        // Tick 3 at t=1180 (>= 180ms): switches to skill 2 (Demon) immediately!
+        let mut ctx2 = base_ctx(&[], &mobs, &[], &[], &skills);
+        ctx2.x = 500;
+        let out2 = runner.tick(1180, &ctx2);
+        assert_eq!(out2.packets.len(), 2); // already at mob x=500 -> selectSkill(2) + attack(54)
+        assert_eq!(out2.packets[0].cmd, 34);
+        assert_eq!(out2.packets[0].reader().read_i16().unwrap(), 2);
+        assert_eq!(out2.packets[1].cmd, 54);
+    }
+
+    #[test]
+    fn boss_in_zone_triggers_zone_switch_and_stays_in_new_zone() {
+        let skills = vec![skill(17, "Liên hoàn", 330, 60)];
+        let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
+        let boss = vec![MapCharEntry {
+            char_id: -999,
+            clan_id: -1,
+            name: "Broly".into(),
+            hp: 1_000_000,
+            hp_full: 1_000_000,
+            x: 400,
+            y: 336,
+            type_pk: 5,
+            is_dead: false,
+            is_invisible: false,
+        }];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.switch_zone_on_boss = true;
+        cfg.return_to_saved_map = true;
+        cfg.saved_map_id = 81;
+        cfg.saved_zone_id = 5;
+        let mut runner = FarmQuaiRunner::new(cfg);
+
+        // Boss present in zone 5 -> switch to zone 6
+        let ctx_boss = base_ctx(&[], &mobs, &boss, &[], &skills);
+        let out = runner.tick(5000, &ctx_boss);
+        assert_eq!(out.packets.len(), 1);
+        assert_eq!(out.packets[0].cmd, 21);
+        assert_eq!(out.packets[0].reader().read_i8().unwrap(), 6);
+
+        // Now in zone 6 with no boss -> must STAY in zone 6 and farm (NOT switch back to zone 5)
+        let mut ctx_safe = base_ctx(&[], &mobs, &[], &[], &skills);
+        ctx_safe.zone_id = 6;
+        let out2 = runner.tick(6000, &ctx_safe);
+        assert!(out2.packets.iter().any(|p| p.cmd == 54));
+        assert!(!out2.packets.iter().any(|p| p.cmd == 21));
+    }
+
+    #[test]
+    fn picks_own_and_free_items_only_and_counts_kills_and_item_timers() {
+        let bag = vec![Some(BagItem {
+            index_ui: 0,
+            template_id: 1581,
+            quantity: 10,
+            info: String::new(),
+            content: String::new(),
+            options: Vec::new(),
+        })];
+        let items = vec![
+            MapItemEntry {
+                item_map_id: 10,
+                template_id: 557,
+                x: 330,
+                y: 336,
+                player_id: 9999, // của người khác -> bỏ qua
+            },
+            MapItemEntry {
+                item_map_id: 11,
+                template_id: 558,
+                x: 330,
+                y: 336,
+                player_id: 1841, // của mình -> nhặt
+            },
+        ];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.auto_pick = true;
+        cfg.item_auto_enabled = true;
+        cfg.items = vec![TrichXuatItemEntry {
+            item_id: 1581,
+            item_name: "Rương HN".into(),
+            delay_seconds: 60,
+            enabled: true,
+        }];
+        let mut runner = FarmQuaiRunner::new(cfg);
+        let ctx = base_ctx(&bag, &[], &[], &items, &[]);
+
+        let out = runner.tick(10_000, &ctx);
+        // Should use item 1581 (-43) AND pick item_map_id 11 (-20)
+        assert!(out.packets.iter().any(|p| p.cmd == -43));
+        let pick_pkt = out.packets.iter().find(|p| p.cmd == -20).unwrap();
+        assert_eq!(pick_pkt.reader().read_i16().unwrap(), 11);
+
+        let tel = out.farm_quai_stats.unwrap();
+        assert_eq!(tel.items_used, 1);
+        assert_eq!(tel.item_timers.len(), 1);
+        assert_eq!(tel.item_timers[0].remaining_secs, 60);
+
+        let out_die = runner.on_event(15_000, &ctx, AutoEvent::MobDied { mob_id: 0 });
+        assert_eq!(out_die.farm_quai_stats.unwrap().killed_count, 1);
+    }
+}

@@ -38,6 +38,8 @@ fn ctx<'a>(
     AutoContext {
         bag,
         npcs,
+        mobs: &[],
+        waypoints: &[],
         x,
         y,
         map_id,

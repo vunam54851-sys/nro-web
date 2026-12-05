@@ -154,6 +154,30 @@ pub fn build_select_skill(skill_template_id: i16) -> Message {
     Message::from_writer(34, w)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobHpUpdate {
+    pub mob_id: u8,
+    pub hp: i64,
+    pub damage: i64,
+    pub is_crit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobDieUpdate {
+    pub mob_id: u8,
+    pub damage: i64,
+    pub is_crit: bool,
+    pub drops: Vec<MapItemEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobLiveUpdate {
+    pub mob_id: u8,
+    pub sys: i8,
+    pub level_boss: i8,
+    pub hp: i64,
+}
+
 /// Tấn công 1 hoặc nhiều nhân vật/boss (`Service.sendPlayerAttack` nhánh `vChar.size() > 0`, `-60`).
 pub fn build_attack_players(char_ids: &[i32], cdir: i8) -> Message {
     let mut w = MsgWriter::new();
@@ -162,6 +186,16 @@ pub fn build_attack_players(char_ids: &[i32], cdir: i8) -> Message {
     }
     w.write_i8(cdir);
     Message::from_writer(-60, w)
+}
+
+/// Tấn công 1 hoặc nhiều quái (`Service.sendPlayerAttack` nhánh `vMob.size() > 0`, `54`).
+pub fn build_attack_mobs(mob_ids: &[u8], cdir: i8) -> Message {
+    let mut w = MsgWriter::new();
+    for &id in mob_ids {
+        w.write_i8(id as i8);
+    }
+    w.write_i8(cdir);
+    Message::from_writer(54, w)
 }
 
 /// Tương tác cây đậu thần ở nhà (`Service.magicTree`, `-34`, `1` = thu hoạch).
@@ -495,6 +529,72 @@ pub fn parse_sub_command_me_load_skill(msg: &Message) -> Result<Option<Vec<i16>>
     Ok(Some(ids))
 }
 
+/// Giải mã gói `-9`: quái trúng đòn & cập nhật HP (`Controller.cs:4152-4195`).
+pub fn parse_mob_hp(msg: &Message) -> Result<MobHpUpdate, ProtocolError> {
+    let mut r = msg.reader();
+    let mob_id = r.read_u8()?;
+    let hp = r.read_long_compat(DEFAULT_IS_READ_INT)?;
+    let damage = r.read_long_compat(DEFAULT_IS_READ_INT)?;
+    let is_crit = r.read_bool().unwrap_or(false);
+    Ok(MobHpUpdate {
+        mob_id,
+        hp,
+        damage,
+        is_crit,
+    })
+}
+
+/// Giải mã gói `-12`: quái chết & vật phẩm rơi ra từ quái (`Controller.cs:4034-4077`).
+pub fn parse_mob_die(msg: &Message) -> Result<MobDieUpdate, ProtocolError> {
+    let mut r = msg.reader();
+    let mob_id = r.read_u8()?;
+    let damage = r.read_long_compat(DEFAULT_IS_READ_INT).unwrap_or(0);
+    let is_crit = r.read_bool().unwrap_or(false);
+    let mut drops = Vec::new();
+    if let Ok(count) = r.read_i8() {
+        for _ in 0..(count.max(0) as usize) {
+            if let (Ok(item_map_id), Ok(template_id), Ok(x), Ok(y), Ok(player_id)) = (
+                r.read_i16(),
+                r.read_i16(),
+                r.read_i16(),
+                r.read_i16(),
+                r.read_i32(),
+            ) {
+                drops.push(MapItemEntry {
+                    item_map_id,
+                    template_id,
+                    x,
+                    y,
+                    player_id,
+                });
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(MobDieUpdate {
+        mob_id,
+        damage,
+        is_crit,
+        drops,
+    })
+}
+
+/// Giải mã gói `-13`: quái hồi sinh (`Controller.cs:4007-4033`).
+pub fn parse_mob_live(msg: &Message) -> Result<MobLiveUpdate, ProtocolError> {
+    let mut r = msg.reader();
+    let mob_id = r.read_u8()?;
+    let sys = r.read_i8()?;
+    let level_boss = r.read_i8()?;
+    let hp = r.read_long_compat(DEFAULT_IS_READ_INT)?;
+    Ok(MobLiveUpdate {
+        mob_id,
+        sys,
+        level_boss,
+        hp,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +778,46 @@ mod tests {
             parse_sub_command_type_pk(&Message::from_writer(-30, w_other)).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn mob_combat_builders_and_parsers_match_game_client() {
+        let atk = build_attack_mobs(&[2, 5], -1);
+        assert_eq!(atk.cmd, 54);
+        let mut r = atk.reader();
+        assert_eq!(r.read_i8().unwrap(), 2);
+        assert_eq!(r.read_i8().unwrap(), 5);
+        assert_eq!(r.read_i8().unwrap(), -1);
+
+        let mut whp = MsgWriter::new();
+        whp.write_u8(3).write_i32(1).write_i32(179999).write_bool(true);
+        let hp = parse_mob_hp(&Message::from_writer(-9, whp)).unwrap();
+        assert_eq!(hp.mob_id, 3);
+        assert_eq!(hp.hp, 1);
+        assert_eq!(hp.damage, 179999);
+        assert!(hp.is_crit);
+
+        let mut wdie = MsgWriter::new();
+        wdie.write_u8(3)
+            .write_i32(1)
+            .write_bool(false)
+            .write_i8(1)
+            .write_i16(99)
+            .write_i16(1581)
+            .write_i16(420)
+            .write_i16(336)
+            .write_i32(1841);
+        let die = parse_mob_die(&Message::from_writer(-12, wdie)).unwrap();
+        assert_eq!(die.mob_id, 3);
+        assert_eq!(die.drops.len(), 1);
+        assert_eq!(die.drops[0].item_map_id, 99);
+        assert_eq!(die.drops[0].template_id, 1581);
+        assert_eq!(die.drops[0].player_id, 1841);
+
+        let mut wlive = MsgWriter::new();
+        wlive.write_u8(3).write_i8(0).write_i8(0).write_i32(180000);
+        let live = parse_mob_live(&Message::from_writer(-13, wlive)).unwrap();
+        assert_eq!(live.mob_id, 3);
+        assert_eq!(live.hp, 180000);
     }
 }

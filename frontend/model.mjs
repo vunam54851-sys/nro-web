@@ -1,4 +1,4 @@
-export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss', AutoTrichXuat: 'Trích Xuất TT' };
+export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss', AutoTrichXuat: 'Trích Xuất TT', AutoFarmQuai: 'Farm Quái' };
 export const ITEM_BOSS_DETECTOR_NORMAL = 1296;
 export const ITEM_BOSS_DETECTOR_VIP = 1728;
 export const clone = value => structuredClone(value);
@@ -156,6 +156,31 @@ export function selectAllLiveBosses(list = [], liveEntries = []) {
 export function isTrichXuatActive(autoStatus) {
   const tag = autoTag(autoStatus);
   return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoTrichXuat';
+}
+export function isFarmQuaiActive(autoStatus) {
+  const tag = autoTag(autoStatus);
+  return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoFarmQuai';
+}
+export function captureFarmQuaiLocation(draft, detail) {
+  if (!canCaptureLocation(detail)) throw new Error('Cần acc Online với dữ liệu Map, Khu và tọa độ (X, Y) hợp lệ');
+  Object.assign(draft.auto_farm_quai, {
+    return_to_saved_map: true,
+    saved_map_id: detail.map_id,
+    saved_map_name: detail.map_name,
+    saved_zone_id: detail.zone_id,
+    saved_x: detail.x,
+    saved_y: detail.y,
+  });
+  return draft;
+}
+export function parseMobTemplateFilter(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const list = text.split(/[,\s]+/).filter(Boolean).map(Number);
+  if (list.some(v => !Number.isInteger(v) || v < 0 || v > 255)) {
+    throw new Error('Template ID quái cần là các số nguyên từ 0 đến 255');
+  }
+  return [...new Set(list)];
 }
 export function canCaptureLocation(detail) {
   return Boolean(

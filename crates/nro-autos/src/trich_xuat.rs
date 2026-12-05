@@ -632,6 +632,7 @@ impl TrichXuatRunner {
             logs,
             san_boss_stats: None,
             trich_xuat_stats: Some(self.telemetry(now)),
+            farm_quai_stats: None,
         }
     }
 
@@ -665,6 +666,7 @@ impl TrichXuatRunner {
                 logs,
                 san_boss_stats: None,
                 trich_xuat_stats: Some(self.telemetry(now)),
+                farm_quai_stats: None,
             }
         }
     }
@@ -758,6 +760,7 @@ impl TrichXuatRunner {
                 logs: Vec::new(),
                 san_boss_stats: None,
                 trich_xuat_stats: Some(self.telemetry(now)),
+                farm_quai_stats: None,
             };
         }
 

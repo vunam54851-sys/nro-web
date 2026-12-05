@@ -15,7 +15,8 @@ use nro_protocol::{
     build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
     parse_char_died, parse_char_stats, parse_item_dropped_slot, parse_item_map_add,
     parse_item_map_drop_from_char, parse_item_map_id, parse_key_packet, parse_map_info,
-    parse_player_add, parse_player_attack_damage, parse_player_move, parse_player_remove,
+    parse_mob_die, parse_mob_hp, parse_mob_live, parse_player_add, parse_player_attack_damage,
+    parse_player_move, parse_player_remove,
     parse_skill_catalog, parse_sub_command_char_info, parse_sub_command_me_load_skill,
     parse_sub_command_me_vitals, parse_sub_command_mp, parse_sub_command_other_char_hp,
     parse_sub_command_type_pk, parse_top_list, parse_trade_event, parse_utf_message, read_frame_async,
@@ -70,6 +71,7 @@ fn death_recovery_enabled(snap: &AccountSnapshot, active: AutoKind) -> bool {
         || (active == AutoKind::AutoSanBoss
             && (snap.settings.auto_san_boss.return_home_on_dead
                 || snap.settings.auto_san_boss.revive_in_place_on_dead))
+        || (active == AutoKind::AutoFarmQuai && snap.settings.auto_farm_quai.revive_in_place_on_dead)
 }
 
 fn record_menu_spy(snap: &mut AccountSnapshot, menu: &nro_protocol::NpcMenuPacket) {
@@ -666,6 +668,8 @@ async fn schedule_reconnect(
     snap.shop = None;
     snap.focused_npc = None;
     snap.map_chars.clear();
+    snap.mobs.clear();
+    snap.waypoints.clear();
     snap.item_maps.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
 
@@ -804,7 +808,9 @@ fn handle_offline_command(
             *should_stay_connected = false;
             cancel_auto(snap, active_auto, auto_runner, "Người dùng ngắt kết nối");
             snap.map_chars.clear();
-            snap.item_maps.clear();
+            snap.mobs.clear();
+    snap.waypoints.clear();
+    snap.item_maps.clear();
             snap.connection = ConnectionStatus::Offline;
         }
         AccountCommand::UpdateSettings {
@@ -872,6 +878,13 @@ fn handle_offline_command(
             }
             snap.trich_xuat_stats = Default::default();
             snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Trích Xuất TT.");
+        }
+        AccountCommand::ResetFarmQuaiStats => {
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.reset_farm_quai_stats();
+            }
+            snap.farm_quai_stats = Default::default();
+            snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Auto Farm Quái.");
         }
         _ => {
             snap.push_log(
@@ -1004,6 +1017,13 @@ fn handle_online_command(
             }
             snap.trich_xuat_stats = Default::default();
             snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Trích Xuất TT.");
+        }
+        AccountCommand::ResetFarmQuaiStats => {
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.reset_farm_quai_stats();
+            }
+            snap.farm_quai_stats = Default::default();
+            snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Auto Farm Quái.");
         }
         AccountCommand::RefreshSkills => {
             out.push(build_request_update_skill());
@@ -1420,6 +1440,8 @@ fn handle_server_message(
                 snap.client_input = None;
                 snap.shop = None;
                 snap.map_chars.clear();
+                snap.mobs = map.mobs;
+                snap.waypoints = map.waypoints;
                 snap.item_maps = map.items;
                 snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
                 snap.map_id = map.map_id;
@@ -1430,6 +1452,9 @@ fn handle_server_message(
                     snap.y = y;
                 }
                 snap.npcs = map.npcs;
+                if let Some(runner) = auto_runner.as_mut() {
+                    runner.notify_farm_map_changed(map.map_id);
+                }
                 snap.death_recovery.note_map(map.map_id);
                 snap.connection = if snap.char_id == 0 {
                     ConnectionStatus::LoggingIn
@@ -1449,6 +1474,76 @@ fn handle_server_message(
                 );
             }
         },
+
+        // Quái trúng đòn & cập nhật HP (-9)
+        -9 => {
+            if let Ok(upd) = parse_mob_hp(msg) {
+                let mut died_now = false;
+                if let Some(m) = snap.mobs.get_mut(upd.mob_id as usize) {
+                    let was_alive = m.is_alive();
+                    m.hp = upd.hp.max(0);
+                    if m.hp == 0 && was_alive {
+                        m.status = 0;
+                        died_now = true;
+                    }
+                }
+                if died_now {
+                    if let Some(runner) = auto_runner.as_mut() {
+                        let res = runner.on_event(
+                            now_millis(),
+                            &auto_context(snap),
+                            AutoEvent::MobDied { mob_id: upd.mob_id },
+                            &snap.settings,
+                        );
+                        out.extend(apply_auto_output(res, snap, active_auto, auto_runner));
+                    }
+                }
+            }
+        }
+
+        // Quái chết & rơi vật phẩm (-12)
+        -12 => {
+            if let Ok(upd) = parse_mob_die(msg) {
+                let mut died_now = false;
+                if let Some(m) = snap.mobs.get_mut(upd.mob_id as usize) {
+                    let was_alive = m.is_alive();
+                    m.hp = 0;
+                    m.status = 0;
+                    died_now = was_alive;
+                }
+                for drop_item in upd.drops {
+                    snap.item_maps
+                        .retain(|i| i.item_map_id != drop_item.item_map_id);
+                    snap.item_maps.push(drop_item);
+                }
+                if died_now {
+                    if let Some(runner) = auto_runner.as_mut() {
+                        let res = runner.on_event(
+                            now_millis(),
+                            &auto_context(snap),
+                            AutoEvent::MobDied { mob_id: upd.mob_id },
+                            &snap.settings,
+                        );
+                        out.extend(apply_auto_output(res, snap, active_auto, auto_runner));
+                    }
+                }
+            }
+        }
+
+        // Quái hồi sinh (-13)
+        -13 => {
+            if let Ok(upd) = parse_mob_live(msg) {
+                if let Some(m) = snap.mobs.get_mut(upd.mob_id as usize) {
+                    m.sys = upd.sys;
+                    m.level_boss = upd.level_boss;
+                    m.hp = upd.hp;
+                    m.max_hp = upd.hp;
+                    m.x = m.x_first;
+                    m.y = m.y_first;
+                    m.status = 5;
+                }
+            }
+        }
 
         // Danh sách TOP / Boss (-96)
         -96 => match parse_top_list(msg) {
@@ -1735,6 +1830,8 @@ fn auto_context(snap: &AccountSnapshot) -> AutoContext<'_> {
     AutoContext {
         bag: &snap.bag.slots,
         npcs: &snap.npcs,
+        mobs: &snap.mobs,
+        waypoints: &snap.waypoints,
         x: snap.x,
         y: snap.y,
         map_id: snap.map_id,
@@ -1790,6 +1887,8 @@ fn disconnect_account_permanently(
     snap.auto_disconnect_remaining_secs = None;
     snap.auto_disconnect_at_label.clear();
     snap.map_chars.clear();
+    snap.mobs.clear();
+    snap.waypoints.clear();
     snap.item_maps.clear();
     snap.connection = ConnectionStatus::Offline;
     snap.push_log(LogLevel::Warn, reason.to_string());
@@ -1892,6 +1991,8 @@ fn pause_auto_for_death_recovery(
     snap.shop = None;
     snap.focused_npc = None;
     snap.map_chars.clear();
+    snap.mobs.clear();
+    snap.waypoints.clear();
     snap.item_maps.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
 }
@@ -2010,6 +2111,8 @@ fn auto_recovery_tick(
     snap.shop = None;
     snap.focused_npc = None;
     snap.map_chars.clear();
+    snap.mobs.clear();
+    snap.waypoints.clear();
     snap.item_maps.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
     snap.auto_status = AutoRunStatus::Paused {
@@ -2073,6 +2176,9 @@ fn apply_auto_output(
     }
     if let Some(stats) = out.trich_xuat_stats {
         snap.trich_xuat_stats = stats;
+    }
+    if let Some(stats) = out.farm_quai_stats {
+        snap.farm_quai_stats = stats;
     }
     if out.stopped {
         if let Some(auto) = runner.as_ref() {

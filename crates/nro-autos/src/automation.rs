@@ -1,6 +1,6 @@
 use crate::{
-    buy_many::BuyManyRunner, gop::GopRunner, npc_exchange::NpcExchangeRunner,
-    san_boss::SanBossRunner, trich_xuat::TrichXuatRunner,
+    buy_many::BuyManyRunner, farm_quai::FarmQuaiRunner, gop::GopRunner,
+    npc_exchange::NpcExchangeRunner, san_boss::SanBossRunner, trich_xuat::TrichXuatRunner,
 };
 use crate::{AutoDungNhanhRunner, AutoKind, AutoRunStatus, AutoTickOutput, ToolSettings};
 use nro_protocol::*;
@@ -8,6 +8,8 @@ use nro_protocol::*;
 pub struct AutoContext<'a> {
     pub bag: &'a [Option<BagItem>],
     pub npcs: &'a [NpcEntry],
+    pub mobs: &'a [MapMobEntry],
+    pub waypoints: &'a [MapWaypointEntry],
     pub x: i16,
     pub y: i16,
     pub map_id: u8,
@@ -71,6 +73,7 @@ pub enum AutoEvent<'a> {
     ItemAction(&'a ItemActionRequest),
     CapsuleMaps(&'a [CapsuleDestination]),
     TopList(&'a TopListPacket),
+    MobDied { mob_id: u8 },
     ItemRemoved { item_map_id: i16, by_me: bool },
     Menu(&'a NpcMenuPacket),
     NpcSay(&'a NpcSayPacket),
@@ -138,6 +141,7 @@ enum AutoEngine {
     Gop(GopRunner),
     SanBoss(SanBossRunner),
     TrichXuat(TrichXuatRunner),
+    FarmQuai(FarmQuaiRunner),
 }
 
 pub struct AutoRunner {
@@ -189,6 +193,9 @@ impl AutoRunner {
             AutoKind::AutoTrichXuat => {
                 AutoEngine::TrichXuat(TrichXuatRunner::new(settings.auto_trich_xuat.clone()))
             }
+            AutoKind::AutoFarmQuai => {
+                AutoEngine::FarmQuai(FarmQuaiRunner::new(settings.auto_farm_quai.clone()))
+            }
             _ => return None,
         };
         Some(Self {
@@ -231,6 +238,7 @@ impl AutoRunner {
                         );
                 }
             }
+            AutoEngine::FarmQuai(runner) => runner.sync_config(&settings.auto_farm_quai),
             _ => {}
         }
     }
@@ -243,6 +251,12 @@ impl AutoRunner {
 
     pub fn reset_trich_xuat_stats(&mut self) {
         if let AutoEngine::TrichXuat(runner) = &mut self.engine {
+            runner.reset_stats();
+        }
+    }
+
+    pub fn reset_farm_quai_stats(&mut self) {
+        if let AutoEngine::FarmQuai(runner) = &mut self.engine {
             runner.reset_stats();
         }
     }
@@ -260,6 +274,7 @@ impl AutoRunner {
                 AutoEngine::Gop(r) => r.prepare_reconnect(),
                 AutoEngine::SanBoss(r) => r.prepare_reconnect(),
                 AutoEngine::TrichXuat(r) => r.prepare_reconnect(),
+                AutoEngine::FarmQuai(r) => r.prepare_reconnect(),
                 AutoEngine::DungNhanh(_) => {}
             }
         }
@@ -272,9 +287,18 @@ impl AutoRunner {
         self.wait_for_recovery_npc = true;
     }
 
+    pub fn notify_farm_map_changed(&mut self, new_map_id: u8) {
+        if let AutoEngine::FarmQuai(r) = &mut self.engine {
+            r.on_map_changed(new_map_id);
+        }
+    }
+
     pub fn prepare_map_change(&mut self, ctx: &AutoContext<'_>) {
         if let AutoEngine::SanBoss(r) = &mut self.engine {
             r.on_map_changed();
+            return;
+        }
+        if let AutoEngine::FarmQuai(_) = &mut self.engine {
             return;
         }
         if !self.reconnecting {
@@ -329,6 +353,7 @@ impl AutoRunner {
             AutoEngine::Npc(r) => r.prepare_reconnect(),
             AutoEngine::SanBoss(r) => r.prepare_reconnect(),
             AutoEngine::TrichXuat(r) => r.prepare_reconnect(),
+            AutoEngine::FarmQuai(r) => r.prepare_reconnect(),
             AutoEngine::DungNhanh(_) => {}
         }
     }
@@ -405,7 +430,9 @@ impl AutoRunner {
                     AutoEngine::Gop(r) => r.resume_npc(),
                     AutoEngine::Npc(r) => Some(r.resume_npc()),
                     AutoEngine::TrichXuat(r) => r.resume_npc(),
-                    AutoEngine::DungNhanh(_) | AutoEngine::SanBoss(_) => None,
+                    AutoEngine::DungNhanh(_)
+                    | AutoEngine::SanBoss(_)
+                    | AutoEngine::FarmQuai(_) => None,
                 }
             };
             if let Some(id) = required_npc.filter(|_| self.wait_for_recovery_npc) {
@@ -442,6 +469,7 @@ impl AutoRunner {
                 AutoEngine::Gop(r) => r.resume(now, ctx),
                 AutoEngine::SanBoss(r) => r.tick(now, ctx),
                 AutoEngine::TrichXuat(r) => r.resume(now, ctx),
+                AutoEngine::FarmQuai(r) => r.tick(now, ctx),
             };
             if !out.stopped {
                 out.log =
@@ -462,6 +490,7 @@ impl AutoRunner {
             AutoEngine::Gop(r) => r.tick(now, ctx),
             AutoEngine::SanBoss(r) => r.tick(now, ctx),
             AutoEngine::TrichXuat(r) => r.tick(now, ctx),
+            AutoEngine::FarmQuai(r) => r.tick(now, ctx),
         }
     }
 
@@ -532,6 +561,7 @@ impl AutoRunner {
             AutoEngine::Gop(r) => r.on_event(now, ctx, event),
             AutoEngine::SanBoss(r) => r.on_event(now, ctx, event),
             AutoEngine::TrichXuat(r) => r.on_event(now, ctx, event),
+            AutoEngine::FarmQuai(r) => r.on_event(now, ctx, event),
         }
     }
 
@@ -543,6 +573,7 @@ impl AutoRunner {
             AutoEngine::Gop(_) => AutoKind::AutoGop,
             AutoEngine::SanBoss(_) => AutoKind::AutoSanBoss,
             AutoEngine::TrichXuat(_) => AutoKind::AutoTrichXuat,
+            AutoEngine::FarmQuai(_) => AutoKind::AutoFarmQuai,
         }
     }
 }

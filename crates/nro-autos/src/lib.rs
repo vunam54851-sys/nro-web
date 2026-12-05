@@ -4,10 +4,12 @@ pub mod automation;
 pub mod buy_many;
 pub mod config;
 pub mod dung_nhanh;
+pub mod farm_quai;
 pub mod gop;
 pub mod npc_exchange;
 pub mod san_boss;
 pub mod trich_xuat;
+pub mod xmap;
 mod travel;
 
 #[cfg(test)]
@@ -46,6 +48,7 @@ pub enum AutoKind {
     AutoDoKiep,
     AutoSanBoss,
     AutoTrichXuat,
+    AutoFarmQuai,
     AutoDoanhTrai,
     NpcMenuHelper,
 }
@@ -64,6 +67,7 @@ impl AutoKind {
             AutoKind::AutoDoKiep => "Auto Độ Kiếp",
             AutoKind::AutoSanBoss => "Auto Săn Boss",
             AutoKind::AutoTrichXuat => "Auto Trích Xuất TT",
+            AutoKind::AutoFarmQuai => "Auto Farm Quái",
             AutoKind::AutoDoanhTrai => "Auto Doanh Trại",
             AutoKind::NpcMenuHelper => "NPC Menu Helper (2 Tab)",
         }
@@ -80,6 +84,7 @@ impl AutoKind {
         AutoKind::AutoDoKiep,
         AutoKind::AutoSanBoss,
         AutoKind::AutoTrichXuat,
+        AutoKind::AutoFarmQuai,
         AutoKind::AutoDoanhTrai,
         AutoKind::NpcMenuHelper,
     ];

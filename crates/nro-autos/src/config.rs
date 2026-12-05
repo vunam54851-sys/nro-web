@@ -32,6 +32,7 @@ pub struct ToolSettings {
     pub auto_do_kiep: AutoDoKiepConfig,
     pub auto_san_boss: AutoSanBossConfig,
     pub auto_trich_xuat: AutoTrichXuatConfig,
+    pub auto_farm_quai: AutoFarmQuaiConfig,
     pub auto_doanh_trai: AutoDoanhTraiConfig,
     pub npc_menu_helper: NpcMenuHelperConfig,
 }
@@ -61,6 +62,7 @@ impl Default for ToolSettings {
             auto_do_kiep: AutoDoKiepConfig::default(),
             auto_san_boss: AutoSanBossConfig::default(),
             auto_trich_xuat: AutoTrichXuatConfig::default(),
+            auto_farm_quai: AutoFarmQuaiConfig::default(),
             auto_doanh_trai: AutoDoanhTraiConfig::default(),
             npc_menu_helper: NpcMenuHelperConfig::default(),
         }
@@ -631,6 +633,77 @@ pub struct TrichXuatTelemetry {
     pub last_linh_khi: Option<i64>,
     pub last_req_linh_khi: Option<i64>,
     pub last_binh_count: Option<i64>,
+}
+
+/// Auto Farm Quái — xoay vòng đa skill theo cooldown riêng, Xmap + Capsule theo Map ID,
+/// né boss đổi khu, nhặt đồ, ăn đậu, hồi sinh tại chỗ và Auto Dùng Items có đếm ngược.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoFarmQuaiConfig {
+    pub selected_skill_ids: Vec<i8>,
+    pub attack_delay_ms: i32,
+    pub mob_template_filter: Vec<u8>,
+    pub switch_zone_on_boss: bool,
+    pub return_to_saved_map: bool,
+    pub saved_map_id: u8,
+    pub saved_map_name: String,
+    pub saved_zone_id: i8,
+    pub saved_x: i16,
+    pub saved_y: i16,
+    pub revive_in_place_on_dead: bool,
+    pub auto_pick: bool,
+    pub auto_eat_pean: bool,
+    pub eat_pean_percent: i32,
+    pub item_auto_enabled: bool,
+    pub items: Vec<TrichXuatItemEntry>,
+}
+
+impl Default for AutoFarmQuaiConfig {
+    fn default() -> Self {
+        Self {
+            selected_skill_ids: Vec::new(),
+            attack_delay_ms: 180,
+            mob_template_filter: Vec::new(),
+            switch_zone_on_boss: true,
+            return_to_saved_map: false,
+            saved_map_id: 5,
+            saved_map_name: String::new(),
+            saved_zone_id: -1,
+            saved_x: -1,
+            saved_y: -1,
+            revive_in_place_on_dead: true,
+            auto_pick: true,
+            auto_eat_pean: true,
+            eat_pean_percent: 30,
+            item_auto_enabled: false,
+            items: Vec::new(),
+        }
+    }
+}
+
+/// Đếm ngược của 1 item trong Auto Dùng Items trên tab Auto Farm Quái.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FarmItemCountdown {
+    pub item_id: i16,
+    pub item_name: String,
+    pub delay_seconds: i32,
+    pub remaining_secs: u32,
+    pub enabled: bool,
+    pub in_bag: i64,
+}
+
+/// Thống kê trực tiếp của Auto Farm Quái để hiển thị cố định trên UI Web.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FarmQuaiTelemetry {
+    pub killed_count: u64,
+    pub kills_per_min_x10: u32,
+    pub items_picked: u32,
+    pub items_used: u32,
+    pub boss_dodges: u32,
+    pub state_label: String,
+    pub item_timers: Vec<FarmItemCountdown>,
 }
 
 /// Auto Doanh Trại — đối chiếu `DecompiledSource/Game1.Mod/AutoDoanhTrai.cs`.

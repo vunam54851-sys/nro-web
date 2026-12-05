@@ -3,11 +3,13 @@
 use std::collections::VecDeque;
 
 use chrono::{DateTime, Local};
-use nro_autos::{AutoRunStatus, SanBossTelemetry, ToolSettings, TrichXuatTelemetry};
+use nro_autos::{
+    AutoRunStatus, FarmQuaiTelemetry, SanBossTelemetry, ToolSettings, TrichXuatTelemetry,
+};
 use nro_protocol::{
-    BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry, NpcEntry,
-    NpcMenuPacket, ShopPacket, SkillInfo, TopBossEntry, TradeEvent, ITEM_ID_PHIEU_GIAM_GIA,
-    ITEM_ID_RUONG_HONG_NGOC,
+    BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry, MapMobEntry,
+    MapWaypointEntry, NpcEntry, NpcMenuPacket, ShopPacket, SkillInfo, TopBossEntry, TradeEvent,
+    ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC,
 };
 use serde::{Deserialize, Serialize};
 
@@ -199,8 +201,14 @@ pub struct AccountSnapshot {
     pub san_boss_stats: SanBossTelemetry,
     #[serde(default)]
     pub trich_xuat_stats: TrichXuatTelemetry,
+    #[serde(default)]
+    pub farm_quai_stats: FarmQuaiTelemetry,
     #[serde(skip)]
     pub map_chars: Vec<MapCharEntry>,
+    #[serde(skip)]
+    pub mobs: Vec<MapMobEntry>,
+    #[serde(skip)]
+    pub waypoints: Vec<MapWaypointEntry>,
     #[serde(skip)]
     pub item_maps: Vec<MapItemEntry>,
     #[serde(default)]
@@ -281,7 +289,10 @@ impl AccountSnapshot {
             boss_list_vip: Vec::new(),
             san_boss_stats: SanBossTelemetry::default(),
             trich_xuat_stats: TrichXuatTelemetry::default(),
+            farm_quai_stats: FarmQuaiTelemetry::default(),
             map_chars: Vec::new(),
+            mobs: Vec::new(),
+            waypoints: Vec::new(),
             item_maps: Vec::new(),
             travel_retry_available: false,
             auto_restart_remaining_secs: None,

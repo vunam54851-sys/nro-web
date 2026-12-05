@@ -30,6 +30,8 @@ impl World {
         AutoContext {
             bag: &self.bag,
             npcs: &self.npcs,
+            mobs: &[],
+            waypoints: &[],
             x: 100,
             y: 200,
             map_id: 5,
