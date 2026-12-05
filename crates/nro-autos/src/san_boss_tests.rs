@@ -121,6 +121,7 @@ impl BossWorld {
             mp_full: self.mp_full,
             map_chars: &self.map_chars,
             item_maps: &self.item_maps,
+            active_item_times: &[],
             skills: &self.skills,
         }
     }

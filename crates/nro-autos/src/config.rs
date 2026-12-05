@@ -593,6 +593,8 @@ pub struct AutoTrichXuatConfig {
     pub menu_retry_delay_ms: i32,
     pub hide_ui: bool,
     pub item_auto_enabled: bool,
+    pub item_use_by_timer: bool,
+    pub item_reuse_on_reconnect: bool,
     pub items: Vec<TrichXuatItemEntry>,
     pub use_saved_location: bool,
     pub saved_map_id: u8,
@@ -610,6 +612,8 @@ impl Default for AutoTrichXuatConfig {
             menu_retry_delay_ms: 300,
             hide_ui: true,
             item_auto_enabled: false,
+            item_use_by_timer: true,
+            item_reuse_on_reconnect: false,
             items: Vec::new(),
             use_saved_location: false,
             saved_map_id: 5,
@@ -655,6 +659,8 @@ pub struct AutoFarmQuaiConfig {
     pub auto_eat_pean: bool,
     pub eat_pean_percent: i32,
     pub item_auto_enabled: bool,
+    pub item_use_by_timer: bool,
+    pub item_reuse_on_reconnect: bool,
     pub items: Vec<TrichXuatItemEntry>,
 }
 
@@ -676,6 +682,8 @@ impl Default for AutoFarmQuaiConfig {
             auto_eat_pean: true,
             eat_pean_percent: 30,
             item_auto_enabled: false,
+            item_use_by_timer: true,
+            item_reuse_on_reconnect: false,
             items: Vec::new(),
         }
     }

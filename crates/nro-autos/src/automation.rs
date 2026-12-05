@@ -25,6 +25,7 @@ pub struct AutoContext<'a> {
     pub mp_full: i32,
     pub map_chars: &'a [MapCharEntry],
     pub item_maps: &'a [MapItemEntry],
+    pub active_item_times: &'a [ActiveItemTime],
     pub skills: &'a [SkillInfo],
 }
 

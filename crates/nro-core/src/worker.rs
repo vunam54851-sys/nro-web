@@ -14,8 +14,8 @@ use nro_protocol::{
     build_request_update_skill, build_return_town_from_dead, build_set_client_type,
     build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
     parse_char_died, parse_char_stats, parse_item_dropped_slot, parse_item_map_add,
-    parse_item_map_drop_from_char, parse_item_map_id, parse_key_packet, parse_map_info,
-    parse_mob_die, parse_mob_hp, parse_mob_live, parse_player_add, parse_player_attack_damage,
+    parse_item_map_drop_from_char, parse_item_map_id, parse_item_text_time, parse_key_packet,
+    parse_map_info, parse_mob_die, parse_mob_hp, parse_mob_live, parse_player_add, parse_player_attack_damage,
     parse_player_move, parse_player_remove,
     parse_skill_catalog, parse_sub_command_char_info, parse_sub_command_me_load_skill,
     parse_sub_command_me_vitals, parse_sub_command_mp, parse_sub_command_other_char_hp,
@@ -671,6 +671,7 @@ async fn schedule_reconnect(
     snap.mobs.clear();
     snap.waypoints.clear();
     snap.item_maps.clear();
+    snap.active_item_times.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
 
     let started = Instant::now();
@@ -811,6 +812,7 @@ fn handle_offline_command(
             snap.mobs.clear();
     snap.waypoints.clear();
     snap.item_maps.clear();
+    snap.active_item_times.clear();
             snap.connection = ConnectionStatus::Offline;
         }
         AccountCommand::UpdateSettings {
@@ -1545,6 +1547,26 @@ fn handle_server_message(
             }
         }
 
+        // Thời gian hiệu lực item/buff dạng text từ server (cmd 65)
+        65 => {
+            if let Ok(pkt) = parse_item_text_time(msg) {
+                let now = now_millis();
+                snap.active_item_times.retain(|e| e.id != pkt.id);
+                if pkt.seconds != 0 {
+                    let expires_at_ms = if pkt.seconds < 0 {
+                        0
+                    } else {
+                        now.saturating_add((pkt.seconds as u64) * 1_000)
+                    };
+                    snap.active_item_times.push(nro_protocol::ActiveItemTime {
+                        id: pkt.id,
+                        text: pkt.text,
+                        expires_at_ms,
+                    });
+                }
+            }
+        }
+
         // Danh sách TOP / Boss (-96)
         -96 => match parse_top_list(msg) {
             Ok(top) => {
@@ -1847,6 +1869,7 @@ fn auto_context(snap: &AccountSnapshot) -> AutoContext<'_> {
         mp_full: snap.mp_full,
         map_chars: &snap.map_chars,
         item_maps: &snap.item_maps,
+        active_item_times: &snap.active_item_times,
         skills: &snap.skills,
     }
 }
@@ -1890,6 +1913,7 @@ fn disconnect_account_permanently(
     snap.mobs.clear();
     snap.waypoints.clear();
     snap.item_maps.clear();
+    snap.active_item_times.clear();
     snap.connection = ConnectionStatus::Offline;
     snap.push_log(LogLevel::Warn, reason.to_string());
 }
@@ -1994,6 +2018,7 @@ fn pause_auto_for_death_recovery(
     snap.mobs.clear();
     snap.waypoints.clear();
     snap.item_maps.clear();
+    snap.active_item_times.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
 }
 
@@ -2114,6 +2139,7 @@ fn auto_recovery_tick(
     snap.mobs.clear();
     snap.waypoints.clear();
     snap.item_maps.clear();
+    snap.active_item_times.clear();
     snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
     snap.auto_status = AutoRunStatus::Paused {
         kind,

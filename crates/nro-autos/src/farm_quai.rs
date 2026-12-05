@@ -10,6 +10,7 @@ use nro_protocol::{
 };
 
 use crate::automation::{AutoContext, AutoEvent};
+use crate::trich_xuat::{find_active_server_item_time, RECONNECT_ITEM_CHECK_DELAY_MS};
 use crate::xmap::{map_name_by_id, pick_capsule_packet, XmapNavigator};
 use crate::{
     AutoFarmQuaiConfig, AutoKind, AutoRunStatus, AutoTickOutput, FarmItemCountdown,
@@ -59,9 +60,12 @@ pub struct FarmQuaiRunner {
     last_pean_ms: u64,
     pick_attempts: HashMap<i16, u64>,
 
-    // Auto Dùng Nhiều Item (tái sử dụng cơ chế AutoTrichXuat + đếm ngược)
+    // Auto Dùng Nhiều Item (tái sử dụng cơ chế AutoTrichXuat + đếm ngược + kiểm tra cmd 65 sau reconnect)
     item_next_use: HashMap<i16, u64>,
     last_item_use_ms: u64,
+    pending_reconnect_item_check: bool,
+    reconnect_check_ready_at: Option<u64>,
+    reconnect_due_items: Vec<i16>,
 }
 
 impl FarmQuaiRunner {
@@ -89,6 +93,9 @@ impl FarmQuaiRunner {
             pick_attempts: HashMap::new(),
             item_next_use: HashMap::new(),
             last_item_use_ms: 0,
+            pending_reconnect_item_check: false,
+            reconnect_check_ready_at: None,
+            reconnect_due_items: Vec::new(),
         }
     }
 
@@ -121,6 +128,10 @@ impl FarmQuaiRunner {
         self.pick_attempts.clear();
         self.xmap.reset(self.cfg.saved_map_id);
         self.zone_return_attempts = 0;
+        if self.cfg.item_auto_enabled && self.cfg.item_reuse_on_reconnect {
+            self.pending_reconnect_item_check = true;
+            self.reconnect_check_ready_at = None;
+        }
     }
 
     pub fn on_map_changed(&mut self, new_map_id: u8) {
@@ -237,6 +248,48 @@ impl FarmQuaiRunner {
         if !self.cfg.item_auto_enabled || self.cfg.items.is_empty() {
             return;
         }
+        if !self.cfg.item_use_by_timer && !self.cfg.item_reuse_on_reconnect {
+            return;
+        }
+
+        // Đồng bộ thời gian hiệu lực thật từ server (cmd 65)
+        for entry in &self.cfg.items {
+            if !entry.enabled || entry.item_id <= 0 {
+                continue;
+            }
+            if let Some(rem_secs) =
+                find_active_server_item_time(entry, ctx.active_item_times, now)
+            {
+                if rem_secs > 0 {
+                    self.item_next_use
+                        .insert(entry.item_id, now.saturating_add(u64::from(rem_secs) * 1_000));
+                    self.reconnect_due_items.retain(|&id| id != entry.item_id);
+                }
+            }
+        }
+
+        // Sau reconnect: chờ 2.5s cho server gửi đủ cmd 65; item nào mất hiệu lực sẽ dùng lại ngay
+        if self.pending_reconnect_item_check && self.cfg.item_reuse_on_reconnect {
+            let ready_at = *self
+                .reconnect_check_ready_at
+                .get_or_insert_with(|| now.saturating_add(RECONNECT_ITEM_CHECK_DELAY_MS));
+            if now < ready_at {
+                return;
+            }
+            self.pending_reconnect_item_check = false;
+            self.reconnect_check_ready_at = None;
+            for entry in &self.cfg.items {
+                if !entry.enabled || entry.item_id <= 0 {
+                    continue;
+                }
+                let still_active =
+                    find_active_server_item_time(entry, ctx.active_item_times, now).is_some();
+                if !still_active && !self.reconnect_due_items.contains(&entry.item_id) {
+                    self.reconnect_due_items.push(entry.item_id);
+                }
+            }
+        }
+
         if now.saturating_sub(self.last_item_use_ms) < ITEM_USE_PACING_MS {
             return;
         }
@@ -244,14 +297,17 @@ impl FarmQuaiRunner {
             if !entry.enabled || entry.item_id <= 0 {
                 continue;
             }
+            let is_reconnect_due = self.reconnect_due_items.contains(&entry.item_id);
             let due = self.item_next_use.get(&entry.item_id).copied().unwrap_or(0);
-            if now < due {
+            let is_timer_due = self.cfg.item_use_by_timer && now >= due;
+            if !is_reconnect_due && !is_timer_due {
                 continue;
             }
             let delay_ms = (entry.delay_seconds.max(1) as u64) * 1_000;
             if let Some(pkt) = ctx.use_item(i32::from(entry.item_id)) {
                 packets.push(pkt);
                 self.item_next_use.insert(entry.item_id, now + delay_ms);
+                self.reconnect_due_items.retain(|&id| id != entry.item_id);
                 self.last_item_use_ms = now;
                 self.items_used += 1;
                 let label = if entry.item_name.trim().is_empty() {
@@ -259,12 +315,19 @@ impl FarmQuaiRunner {
                 } else {
                     format!("{} (ID {})", entry.item_name, entry.item_id)
                 };
-                logs.push(format!(
-                    "Auto Dùng Item: đã dùng {label} (lặp lại sau {}s)",
-                    entry.delay_seconds.max(1)
-                ));
+                if is_reconnect_due {
+                    logs.push(format!(
+                        "Auto Dùng Item: dùng lại {label} sau reconnect (hết hiệu lực)"
+                    ));
+                } else {
+                    logs.push(format!(
+                        "Auto Dùng Item: đã dùng {label} (lặp lại sau {}s)",
+                        entry.delay_seconds.max(1)
+                    ));
+                }
                 break; // 1 item mỗi nhịp pacing
             } else {
+                self.reconnect_due_items.retain(|&id| id != entry.item_id);
                 self.item_next_use
                     .insert(entry.item_id, now + ITEM_MISSING_RECHECK_MS);
             }
@@ -607,6 +670,7 @@ mod tests {
             mp_full: 1000,
             map_chars: chars,
             item_maps: items,
+            active_item_times: &[],
             skills,
         }
     }
@@ -767,5 +831,72 @@ mod tests {
 
         let out_die = runner.on_event(15_000, &ctx, AutoEvent::MobDied { mob_id: 0 });
         assert_eq!(out_die.farm_quai_stats.unwrap().killed_count, 1);
+    }
+
+    #[test]
+    fn reconnect_reuses_expired_item_and_skips_active_server_buff() {
+        let bag = vec![
+            Some(BagItem {
+                index_ui: 0,
+                template_id: 381,
+                quantity: 5,
+                info: String::new(),
+                content: String::new(),
+                options: Vec::new(),
+            }),
+            Some(BagItem {
+                index_ui: 1,
+                template_id: 382,
+                quantity: 5,
+                info: String::new(),
+                content: String::new(),
+                options: Vec::new(),
+            }),
+        ];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.item_auto_enabled = true;
+        cfg.item_use_by_timer = false; // chỉ dùng lại khi reconnect mất hiệu lực
+        cfg.item_reuse_on_reconnect = true;
+        cfg.items = vec![
+            TrichXuatItemEntry {
+                item_id: 381,
+                item_name: "Cuồng nộ".into(),
+                delay_seconds: 600,
+                enabled: true,
+            },
+            TrichXuatItemEntry {
+                item_id: 382,
+                item_name: "Bổ huyết".into(),
+                delay_seconds: 600,
+                enabled: true,
+            },
+        ];
+        let mut runner = FarmQuaiRunner::new(cfg);
+        runner.prepare_reconnect();
+
+        // Server gửi cmd 65 chỉ còn "Cuồng nộ" (300s), không còn "Bổ huyết"
+        let active_times = vec![nro_protocol::ActiveItemTime {
+            id: 1,
+            text: "Cuồng nộ".into(),
+            expires_at_ms: 10_000 + 300_000,
+        }];
+        let mut ctx = base_ctx(&bag, &[], &[], &[], &[]);
+        ctx.active_item_times = &active_times;
+
+        // Tick đầu sau reconnect (t=10_000): chờ 2.5s cho server gửi đủ cmd 65
+        let out_wait = runner.tick(10_000, &ctx);
+        assert!(out_wait.packets.is_empty());
+
+        // Sau 2.5s (t=12_600): "Bổ huyết" (slot 1) không có trong cmd 65 -> dùng lại ngay; "Cuồng nộ" giữ nguyên!
+        let out_use = runner.tick(12_600, &ctx);
+        let use_pkt = out_use.packets.iter().find(|p| p.cmd == -43).unwrap();
+        let mut r = use_pkt.reader();
+        assert_eq!(r.read_i8().unwrap(), 0);
+        assert_eq!(r.read_i8().unwrap(), 1);
+        assert_eq!(r.read_i8().unwrap(), 1); // slot 1 = Bổ huyết
+
+        // Tick kế tiếp: không dùng "Cuồng nộ" vì server vẫn báo còn hiệu lực
+        let out_next = runner.tick(13_000, &ctx);
+        assert!(!out_next.packets.iter().any(|p| p.cmd == -43));
     }
 }

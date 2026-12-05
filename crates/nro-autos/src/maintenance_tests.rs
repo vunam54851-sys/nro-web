@@ -213,6 +213,7 @@ impl World {
             mp_full: 1000,
             map_chars: &[],
             item_maps: &[],
+            active_item_times: &[],
             skills: &[],
         }
     }

@@ -7,9 +7,9 @@ use nro_autos::{
     AutoRunStatus, FarmQuaiTelemetry, SanBossTelemetry, ToolSettings, TrichXuatTelemetry,
 };
 use nro_protocol::{
-    BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry, MapMobEntry,
-    MapWaypointEntry, NpcEntry, NpcMenuPacket, ShopPacket, SkillInfo, TopBossEntry, TradeEvent,
-    ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC,
+    ActiveItemTime, BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry,
+    MapMobEntry, MapWaypointEntry, NpcEntry, NpcMenuPacket, ShopPacket, SkillInfo, TopBossEntry,
+    TradeEvent, ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC,
 };
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +212,8 @@ pub struct AccountSnapshot {
     #[serde(skip)]
     pub item_maps: Vec<MapItemEntry>,
     #[serde(default)]
+    pub active_item_times: Vec<ActiveItemTime>,
+    #[serde(default)]
     pub travel_retry_available: bool,
     #[serde(default)]
     pub auto_restart_remaining_secs: Option<u64>,
@@ -294,6 +296,7 @@ impl AccountSnapshot {
             mobs: Vec::new(),
             waypoints: Vec::new(),
             item_maps: Vec::new(),
+            active_item_times: Vec::new(),
             travel_retry_available: false,
             auto_restart_remaining_secs: None,
             auto_restart_attempts: 0,

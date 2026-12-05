@@ -4,11 +4,44 @@
 
 use nro_protocol::{
     build_char_move, build_confirm_menu, build_open_menu, build_request_change_zone,
-    build_use_item, Message, NpcEntry,
+    build_use_item, ActiveItemTime, Message, NpcEntry,
 };
 
 use crate::automation::{normalized, AutoContext, AutoEvent};
-use crate::{AutoKind, AutoRunStatus, AutoTickOutput, AutoTrichXuatConfig, TrichXuatTelemetry};
+use crate::travel::map_key;
+use crate::{
+    AutoKind, AutoRunStatus, AutoTickOutput, AutoTrichXuatConfig, TrichXuatItemEntry,
+    TrichXuatTelemetry,
+};
+
+pub const RECONNECT_ITEM_CHECK_DELAY_MS: u64 = 2_500;
+
+/// Kiểm tra xem item trong danh sách có còn thời gian hiệu lực do server gửi qua `cmd = 65` hay không.
+/// Trả về `Some(remaining_secs)` nếu còn hiệu lực, `None` nếu không còn hiển thị thời gian dùng.
+pub fn find_active_server_item_time(
+    entry: &TrichXuatItemEntry,
+    active_times: &[ActiveItemTime],
+    now: u64,
+) -> Option<u32> {
+    let item_norm = map_key(&strip_color_tags(&entry.item_name));
+    if item_norm.len() < 3 {
+        return None;
+    }
+    for active in active_times {
+        if !active.is_active(now) {
+            continue;
+        }
+        let text_norm = map_key(&strip_color_tags(&active.text));
+        if text_norm.len() < 3 {
+            continue;
+        }
+        if text_norm == item_norm || text_norm.contains(&item_norm) || item_norm.contains(&text_norm)
+        {
+            return Some(active.remaining_secs(now));
+        }
+    }
+    None
+}
 
 pub const DEFAULT_BA_HAT_MIT_NPC_ID: i16 = 21;
 pub const LOW_LINH_KHI_POLL_MS: u64 = 1_000;
@@ -467,6 +500,9 @@ pub struct TrichXuatRunner {
     at_npc_for_extract: bool,
     item_timers: Vec<ItemTimer>,
     last_item_use_sent_at_ms: u64,
+    pending_reconnect_item_check: bool,
+    reconnect_check_ready_at: Option<u64>,
+    reconnect_due_items: Vec<i16>,
 }
 
 impl TrichXuatRunner {
@@ -504,6 +540,9 @@ impl TrichXuatRunner {
             at_npc_for_extract: false,
             item_timers,
             last_item_use_sent_at_ms: 0,
+            pending_reconnect_item_check: false,
+            reconnect_check_ready_at: None,
+            reconnect_due_items: Vec::new(),
         }
     }
 
@@ -561,6 +600,10 @@ impl TrichXuatRunner {
     }
 
     pub fn prepare_reconnect(&mut self) {
+        if self.cfg.item_auto_enabled && self.cfg.item_reuse_on_reconnect {
+            self.pending_reconnect_item_check = true;
+            self.reconnect_check_ready_at = None;
+        }
         if matches!(
             self.phase,
             ExtractPhase::WaitMainMenu | ExtractPhase::WaitConfirmMenu | ExtractPhase::WaitResult
@@ -681,6 +724,10 @@ impl TrichXuatRunner {
         if !self.cfg.item_auto_enabled {
             return;
         }
+        if !self.cfg.item_use_by_timer && !self.cfg.item_reuse_on_reconnect {
+            self.item_status_label = "Chưa bật chế độ dùng (thời gian / reconnect)".to_string();
+            return;
+        }
         if self.cfg.items.is_empty() {
             self.item_status_label = "Danh sách item trống".to_string();
             return;
@@ -690,6 +737,47 @@ impl TrichXuatRunner {
             self.item_status_label = "Chưa tích chọn item nào".to_string();
             return;
         }
+
+        // Đồng bộ thời gian hiệu lực thật từ server (cmd 65)
+        for idx in 0..self.cfg.items.len() {
+            let entry = &self.cfg.items[idx];
+            if !entry.enabled {
+                continue;
+            }
+            if let Some(rem_secs) =
+                find_active_server_item_time(entry, ctx.active_item_times, now)
+            {
+                if rem_secs > 0 {
+                    self.item_timers[idx].next_use_at_ms =
+                        now.saturating_add(u64::from(rem_secs) * 1_000);
+                    self.reconnect_due_items.retain(|&id| id != entry.item_id);
+                }
+            }
+        }
+
+        // Sau reconnect: chờ 2.5s cho server gửi đủ cmd 65; item nào không còn hiệu lực sẽ dùng lại ngay
+        if self.pending_reconnect_item_check && self.cfg.item_reuse_on_reconnect {
+            let ready_at = *self
+                .reconnect_check_ready_at
+                .get_or_insert_with(|| now.saturating_add(RECONNECT_ITEM_CHECK_DELAY_MS));
+            if now < ready_at {
+                self.item_status_label = "Chờ server đồng bộ thời gian item sau reconnect...".into();
+                return;
+            }
+            self.pending_reconnect_item_check = false;
+            self.reconnect_check_ready_at = None;
+            for entry in &self.cfg.items {
+                if !entry.enabled || entry.item_id <= 0 {
+                    continue;
+                }
+                let still_active =
+                    find_active_server_item_time(entry, ctx.active_item_times, now).is_some();
+                if !still_active && !self.reconnect_due_items.contains(&entry.item_id) {
+                    self.reconnect_due_items.push(entry.item_id);
+                }
+            }
+        }
+
         if self.last_item_use_sent_at_ms > 0
             && now.saturating_sub(self.last_item_use_sent_at_ms) < ITEM_USE_PACING_MS
         {
@@ -701,8 +789,11 @@ impl TrichXuatRunner {
             if !entry.enabled {
                 continue;
             }
+            let is_reconnect_due = self.reconnect_due_items.contains(&entry.item_id);
             let timer = &mut self.item_timers[idx];
-            if timer.next_use_at_ms > 0 && now < timer.next_use_at_ms {
+            let is_timer_due =
+                self.cfg.item_use_by_timer && (timer.next_use_at_ms == 0 || now >= timer.next_use_at_ms);
+            if !is_reconnect_due && !is_timer_due {
                 continue;
             }
             let slot = ctx.bag.iter().position(|slot| {
@@ -710,6 +801,7 @@ impl TrichXuatRunner {
                     .is_some_and(|item| item.template_id == entry.item_id && item.quantity > 0)
             });
             let Some(slot) = slot else {
+                self.reconnect_due_items.retain(|&id| id != entry.item_id);
                 if !timer.notified_missing {
                     timer.notified_missing = true;
                     let label = if entry.item_name.trim().is_empty() {
@@ -728,6 +820,7 @@ impl TrichXuatRunner {
                 packets.push(build_use_item(0, 1, slot_i8, -1));
                 let delay_sec = u64::from(entry.delay_seconds.clamp(5, 86_400) as u32);
                 timer.next_use_at_ms = now.saturating_add(delay_sec * 1000);
+                self.reconnect_due_items.retain(|&id| id != entry.item_id);
                 self.last_item_use_sent_at_ms = now;
                 self.items_used = self.items_used.saturating_add(1);
                 let label = if entry.item_name.trim().is_empty() {
@@ -735,8 +828,16 @@ impl TrichXuatRunner {
                 } else {
                     entry.item_name.clone()
                 };
-                self.item_status_label = format!("Đã dùng {label} (delay {delay_sec}s)");
-                logs.push(format!("Đã dùng item {label} (#{}) tại ô {slot}", entry.item_id));
+                if is_reconnect_due {
+                    self.item_status_label = format!("Đã dùng lại {label} sau reconnect");
+                    logs.push(format!(
+                        "Auto Dùng Item: dùng lại {label} (#{}) sau reconnect vì hết tác dụng",
+                        entry.item_id
+                    ));
+                } else {
+                    self.item_status_label = format!("Đã dùng {label} (delay {delay_sec}s)");
+                    logs.push(format!("Đã dùng item {label} (#{}) tại ô {slot}", entry.item_id));
+                }
                 return;
             }
         }

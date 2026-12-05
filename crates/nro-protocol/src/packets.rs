@@ -157,6 +157,35 @@ pub struct NpcSayPacket {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTextTimePacket {
+    pub id: i8,
+    pub text: String,
+    pub seconds: i16,
+}
+
+/// Thời gian hiệu lực item/buff đang chạy do server gửi qua gói `65` (`GameScr.textTime`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveItemTime {
+    pub id: i8,
+    pub text: String,
+    /// Mốc unix ms khi hiệu lực hết hạn (`0` nếu `seconds < 0` tức vĩnh viễn / không rõ).
+    pub expires_at_ms: u64,
+}
+
+impl ActiveItemTime {
+    pub fn remaining_secs(&self, now_ms: u64) -> u32 {
+        if self.expires_at_ms == 0 {
+            return 0;
+        }
+        (self.expires_at_ms.saturating_sub(now_ms) / 1_000) as u32
+    }
+
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.expires_at_ms == 0 || self.expires_at_ms > now_ms
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientInputPacket {
     pub title: String,
     pub field_names: Vec<String>,
@@ -747,6 +776,15 @@ pub fn parse_map_info(msg: &Message) -> Result<MapInfo, ProtocolError> {
 
 pub fn parse_utf_message(msg: &Message) -> Result<String, ProtocolError> {
     msg.reader().read_utf()
+}
+
+/// Giải mã gói `65`: thời gian hiệu lực item/buff dạng text từ server (`Controller.cs:3711-3730`).
+pub fn parse_item_text_time(msg: &Message) -> Result<ItemTextTimePacket, ProtocolError> {
+    let mut r = msg.reader();
+    let id = r.read_i8()?;
+    let text = r.read_utf()?;
+    let seconds = r.read_i16()?;
+    Ok(ItemTextTimePacket { id, text, seconds })
 }
 
 pub fn parse_client_input(msg: &Message) -> Result<ClientInputPacket, ProtocolError> {

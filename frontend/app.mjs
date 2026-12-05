@@ -999,7 +999,10 @@ function renderTrichXuat(force=false){
       E('div',{class:'action-row',style:'margin:0'},
         E('button',{type:'button',onClick:()=>pickTxBagItemsDialog(detail,cfg)},'＋ Chọn từ túi'),
         E('button',{type:'button',disabled:!cfg.items.length,onClick:()=>{cfg.items=[];markTxDirty();renderTrichXuat(true);}},'Xóa hết'))),
-    txBool('item_auto_enabled','Bật Auto Dùng Item song song (dùng ngay lần đầu khi bật)'));
+    txBool('item_auto_enabled','Bật Auto Dùng Item song song'),
+    E('div',{class:'sanboss-check-grid'},
+      txBool('item_use_by_timer','Dùng items theo thời gian (lặp theo delay)'),
+      txBool('item_reuse_on_reconnect','Dùng lại sau reconnect nếu hết tác dụng (cmd 65)')));
 
   const addIdInput=E('input',{type:'number',min:0,max:32767,placeholder:'ID Item','aria-label':'ID item cần thêm',style:'width:95px;flex:0 0 95px'});
   const addNameInput=E('input',{type:'text',maxlength:128,placeholder:'Tên item (tùy chọn)','aria-label':'Tên item'});
@@ -1038,6 +1041,7 @@ function renderTrichXuat(force=false){
         E('label',{},cb,E('span',{},`#${item.item_id} · ${item.item_name||`ID ${item.item_id}`}`)),
         E('span',{class:'tx-bag-qty','data-tx-bag-id':String(item.item_id)},`Túi: ${fmt(bagItemCount(detail,item.item_id))}`),
         delayInp,
+        E('button',{type:'button',class:'accent-text',disabled:detail.connection!=='Online',title:'Dùng ngay vật phẩm này',onClick:()=>perform(async()=>{await send('use_item',[detail.account_id],{item:Number(item.item_id)});toast(`Đã gửi lệnh dùng #${item.item_id}`);})},'Dùng'),
         E('button',{type:'button',class:'icon-button danger-text',title:'Xóa item',onClick:()=>{cfg.items=removeTrichXuatItem(cfg.items,item.item_id);markTxDirty();renderTrichXuat(true);}},'✕')));
     }
   }
@@ -1349,7 +1353,10 @@ function renderFarmQuai(force=false){
       E('div',{class:'action-row',style:'margin:0'},
         E('button',{type:'button',onClick:()=>pickFqBagItemsDialog(detail,cfg)},'＋ Chọn từ túi'),
         E('button',{type:'button',disabled:!(cfg.items||[]).length,onClick:()=>{cfg.items=[];markFqDirty();renderFarmQuai(true);}},'Xóa hết'))),
-    fqBool('item_auto_enabled','Bật Auto Dùng Item song song khi farm (hiện thời gian đếm ngược)'));
+    fqBool('item_auto_enabled','Bật Auto Dùng Item song song khi farm (hiện thời gian đếm ngược)'),
+    E('div',{class:'sanboss-check-grid'},
+      fqBool('item_use_by_timer','Dùng items theo thời gian (lặp theo delay)'),
+      fqBool('item_reuse_on_reconnect','Dùng lại sau reconnect nếu hết tác dụng (cmd 65)')));
 
   const addIdInput=E('input',{type:'number',min:0,max:32767,placeholder:'ID Item','aria-label':'ID item cần thêm',style:'width:95px;flex:0 0 95px'});
   const addNameInput=E('input',{type:'text',maxlength:128,placeholder:'Tên item (tùy chọn)','aria-label':'Tên item'});
@@ -1389,6 +1396,7 @@ function renderFarmQuai(force=false){
         E('span',{class:'tx-bag-qty','data-fq-bag-id':String(item.item_id)},`Túi: ${fmt(bagItemCount(detail,item.item_id))}`),
         E('span',{class:'badge wait','data-fq-timer-id':String(item.item_id)},'Chưa bật'),
         delayInp,
+        E('button',{type:'button',class:'accent-text',disabled:detail.connection!=='Online',title:'Dùng ngay vật phẩm này',onClick:()=>perform(async()=>{await send('use_item',[detail.account_id],{item:Number(item.item_id)});toast(`Đã gửi lệnh dùng #${item.item_id}`);})},'Dùng'),
         E('button',{type:'button',class:'icon-button danger-text',title:'Xóa item',onClick:()=>{cfg.items=removeTrichXuatItem(cfg.items,item.item_id);markFqDirty();renderFarmQuai(true);}},'✕')));
     }
   }

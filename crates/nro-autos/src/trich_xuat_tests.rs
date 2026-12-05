@@ -55,6 +55,7 @@ fn ctx<'a>(
         mp_full: 50_000,
         map_chars: &[],
         item_maps: &[],
+        active_item_times: &[],
         skills: &[],
     }
 }
