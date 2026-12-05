@@ -651,6 +651,9 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     if !(1..=120).contains(&sb.boss_damage_timeout_sec) {
         return Err(bad("Invalid setting: auto_san_boss.boss_damage_timeout_sec"));
     }
+    if !(0..=15_000).contains(&sb.boss_teleport_lead_ms) {
+        return Err(bad("Invalid setting: auto_san_boss.boss_teleport_lead_ms"));
+    }
     if !(200..=60_000).contains(&sb.home_rescan_delay_ms) {
         return Err(bad("Invalid setting: auto_san_boss.home_rescan_delay_ms"));
     }

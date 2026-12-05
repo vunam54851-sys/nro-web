@@ -490,6 +490,7 @@ pub struct AutoSanBossConfig {
     pub use_detector_vip: bool,    // 1728
     pub delay_switch_boss_ms: i32,
     pub boss_damage_timeout_sec: i32,
+    pub boss_teleport_lead_ms: i32,
     pub home_rescan_delay_ms: i32,
     pub eat_pean_percent: i32,
     pub auto_pick: bool,
@@ -514,6 +515,7 @@ impl Default for AutoSanBossConfig {
             use_detector_vip: false,
             delay_switch_boss_ms: 1000,
             boss_damage_timeout_sec: 5,
+            boss_teleport_lead_ms: 1000,
             home_rescan_delay_ms: 1000,
             eat_pean_percent: 50,
             auto_pick: true,

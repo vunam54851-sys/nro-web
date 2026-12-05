@@ -101,6 +101,10 @@ async fn san_boss_bootstrap_settings_and_validation() {
     bad_timeout.auto_san_boss.boss_damage_timeout_sec = 0;
     assert!(validate_settings(&bad_timeout).is_err());
 
+    let mut bad_lead = ToolSettings::default();
+    bad_lead.auto_san_boss.boss_teleport_lead_ms = 20_000;
+    assert!(validate_settings(&bad_lead).is_err());
+
     let mut bad_rescan = ToolSettings::default();
     bad_rescan.auto_san_boss.home_rescan_delay_ms = 50;
     assert!(validate_settings(&bad_rescan).is_err());

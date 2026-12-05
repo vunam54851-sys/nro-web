@@ -545,6 +545,8 @@ function updateSanBossLiveSections(detail,cfg){
     else if(detail.auto_disconnect_remaining_secs!=null)discEl.textContent=`Còn ${formatCountdownSecs(detail.auto_disconnect_remaining_secs)}${detail.auto_disconnect_at_label?` (${detail.auto_disconnect_at_label})`:''}`;
     else discEl.textContent='Đang bật · đợi kết nối';
   }
+  const qTitle=$('sb-queue-title');
+  if(qTitle)qTitle.textContent=`Hàng đợi Boss (15s · bay khi ≤${cfg.boss_teleport_lead_ms??1000}ms)`;
   const q=stats.boss_queue||[];
   const qCount=$('sb-queue-count');
   if(qCount)qCount.textContent=q.length?`${q.length} boss`:'Trống';
@@ -554,7 +556,7 @@ function updateSanBossLiveSections(detail,cfg){
       ?q.map(b=>E('div',{class:'sanboss-queue-item',title:b.info||''},
         E('strong',{},b.name),
         E('span',{class:'muted'},b.is_vip?'VIP 1728':'1296'),
-        E('span',{class:`sanboss-queue-pill ${b.ready?'ready':'wait'}`},b.ready?(b.remaining_secs>0?'Sẵn sàng (≤1s)':'Sẵn sàng'):`Chờ ${b.remaining_secs}s`)))
+        E('span',{class:`sanboss-queue-pill ${b.ready?'ready':'wait'}`},b.ready?(b.remaining_secs>0?'Sẵn sàng (bay sớm)':'Sẵn sàng'):`Chờ ${b.remaining_secs}s`)))
       :[E('p',{class:'subtle-note',style:'margin:0'},'Chưa có boss đang chọn nào trong hàng đợi.')]));
   }
 
@@ -624,11 +626,13 @@ function renderSanBoss(force=false){
     return E('label',{class:'field'},E('span',{},label),input);
   };
   if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=true;
+  if(cfg.boss_teleport_lead_ms===undefined)cfg.boss_teleport_lead_ms=1000;
   configCol.append(
     E('div',{class:'sanboss-check-grid'},sbBool('use_detector_normal','Dùng máy dò Boss thường (1296)'),sbBool('use_detector_vip','Dùng máy dò Boss VIP (1728)')),
     E('div',{class:'sanboss-num-grid'},
       sbNum('delay_switch_boss_ms','Delay đổi boss (ms)',50,30000),
       sbNum('boss_damage_timeout_sec','Quá dame (giây)',1,120),
+      sbNum('boss_teleport_lead_ms','Bay trước hết 15s (ms)',0,15000),
       sbNum('home_rescan_delay_ms','Quét lại tại nhà (ms)',200,60000),
       sbNum('eat_pean_percent','Ăn đậu HP/KI (%)',5,95)),
     E('div',{class:'sanboss-check-grid'},
@@ -765,7 +769,7 @@ function renderSanBoss(force=false){
     E('button',{onClick:()=>perform(async()=>{await send('reset_san_boss_stats',[detail.account_id]);toast('Đã xóa danh sách skip & reset thống kê');})},'Xóa skip & Reset'));
 
   const queueCard=E('div',{class:'sanboss-queue-card'},
-    E('div',{class:'sanboss-col-head'},E('h3',{},'Hàng đợi Boss (15s · bay khi ≤1s)'),E('span',{id:'sb-queue-count',class:'count-chip'},'Trống')),
+    E('div',{class:'sanboss-col-head'},E('h3',{id:'sb-queue-title'},`Hàng đợi Boss (15s · bay khi ≤${cfg.boss_teleport_lead_ms??1000}ms)`),E('span',{id:'sb-queue-count',class:'count-chip'},'Trống')),
     E('div',{id:'sb-queue-list',class:'sanboss-queue-list'}));
 
   root.replaceChildren(

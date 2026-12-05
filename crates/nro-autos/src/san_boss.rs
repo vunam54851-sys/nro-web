@@ -245,6 +245,10 @@ impl SanBossRunner {
         self.pending_logs.push(msg.into());
     }
 
+    fn teleport_lead_ms(&self) -> u64 {
+        self.cfg.boss_teleport_lead_ms.clamp(0, 15_000) as u64
+    }
+
     fn telemetry(&self, now: u64) -> SanBossTelemetry {
         let active_skip_count = self
             .skip_cooldown_until
@@ -264,13 +268,14 @@ impl SanBossRunner {
             .map(|t| {
                 let rem_ms = t.ready_at_ms.saturating_sub(now);
                 let remaining_secs = rem_ms.div_ceil(1000) as u32;
+                let lead_ms = self.teleport_lead_ms();
                 (
                     t.ready_at_ms,
                     BossQueueEntry {
                         name: t.name.clone(),
                         is_vip: t.is_vip,
                         remaining_secs,
-                        ready: is_ready_to_teleport(t.ready_at_ms, now),
+                        ready: is_ready_to_teleport(t.ready_at_ms, now, lead_ms),
                         alive: t.alive,
                         info: t.info.clone(),
                     },
@@ -484,6 +489,7 @@ impl SanBossRunner {
             self.active_boss_char_id,
             &self.active_boss_name,
             self.cfg.auto_attack_ak,
+            self.cfg.skip_hao_tai,
         )
         .cloned()
         {
@@ -539,6 +545,7 @@ impl SanBossRunner {
             self.active_boss_char_id,
             &self.active_boss_name,
             self.cfg.auto_attack_ak,
+            self.cfg.skip_hao_tai,
         )
         .cloned()
         {
@@ -898,13 +905,14 @@ impl SanBossRunner {
 
     fn tick_wait_at_home(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
         let delay = self.cfg.home_rescan_delay_ms.clamp(200, 60_000) as u64;
+        let lead_ms = self.teleport_lead_ms();
         let ready_boss_waiting = now.saturating_sub(self.state_entered_at) >= 500
             && self
                 .tracked_bosses
                 .values()
                 .any(|t| {
                     t.alive
-                        && is_ready_to_teleport(t.ready_at_ms, now)
+                        && is_ready_to_teleport(t.ready_at_ms, now, lead_ms)
                         && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name))
                 });
         if !ready_boss_waiting && now.saturating_sub(self.state_entered_at) < delay {
@@ -1040,6 +1048,7 @@ impl SanBossRunner {
             self.last_alive_normal = new_alive;
         }
 
+        let lead_ms = self.teleport_lead_ms();
         if let Some(entry) = select_next_ready_boss(
             &top.entries,
             &selected_set,
@@ -1047,6 +1056,7 @@ impl SanBossRunner {
             &self.tracked_bosses,
             is_vip,
             self.cfg.skip_hao_tai,
+            lead_ms,
             now,
         ) {
             self.active_boss_name = entry.name.clone();
@@ -1080,7 +1090,7 @@ impl SanBossRunner {
         let earliest_wait = self
             .tracked_bosses
             .values()
-            .filter(|t| t.alive && !is_ready_to_teleport(t.ready_at_ms, now))
+            .filter(|t| t.alive && !is_ready_to_teleport(t.ready_at_ms, now, lead_ms))
             .min_by_key(|t| t.ready_at_ms)
             .map(|t| (t.name.clone(), t.ready_at_ms.saturating_sub(now).div_ceil(1000)));
 
@@ -1095,7 +1105,7 @@ impl SanBossRunner {
         } else {
             self.enter_go_home(now, ctx);
             if let Some((bname, sec)) = earliest_wait {
-                self.status_text = format!("Chờ {bname} còn {sec}s (bay khi <=1s)...");
+                self.status_text = format!("Chờ {bname} còn {sec}s (bay khi <={lead_ms}ms)...");
             }
         }
         self.output(now, vec![])
@@ -1338,8 +1348,8 @@ pub fn select_next_favorite_boss<'a>(
     })
 }
 
-fn is_ready_to_teleport(ready_at_ms: u64, now: u64) -> bool {
-    ready_at_ms.saturating_sub(now) <= BOSS_TELEPORT_LEAD_MS
+fn is_ready_to_teleport(ready_at_ms: u64, now: u64, lead_ms: u64) -> bool {
+    ready_at_ms.saturating_sub(now) <= lead_ms
 }
 
 fn select_next_ready_boss<'a>(
@@ -1349,6 +1359,7 @@ fn select_next_ready_boss<'a>(
     tracked_bosses: &HashMap<String, TrackedBoss>,
     is_vip: bool,
     skip_hao_tai: bool,
+    lead_ms: u64,
     now: u64,
 ) -> Option<&'a TopBossEntry> {
     if selected_names.is_empty() {
@@ -1377,7 +1388,7 @@ fn select_next_ready_boss<'a>(
             let qkey = queue_key(is_vip, &norm_name);
             tracked_bosses
                 .get(&qkey)
-                .is_some_and(|t| is_ready_to_teleport(t.ready_at_ms, now))
+                .is_some_and(|t| is_ready_to_teleport(t.ready_at_ms, now, lead_ms))
         })
         .min_by_key(|entry| {
             let qkey = queue_key(is_vip, &normalized(&entry.name));
@@ -1418,12 +1429,13 @@ fn is_home_map(map_id: u8) -> bool {
     matches!(map_id, 21..=23)
 }
 
-fn is_alive_boss_candidate(c: &MapCharEntry, allow_pre_pk: bool) -> bool {
+fn is_alive_boss_candidate(c: &MapCharEntry, allow_pre_pk: bool, skip_hao_tai: bool) -> bool {
     c.char_id < 0
         && (c.type_pk == 5 || allow_pre_pk)
         && c.hp > 0
         && !c.is_dead
         && !c.name.starts_with("Đệ")
+        && !(skip_hao_tai && is_hao_tai_boss_name(&c.name))
 }
 
 fn find_target_boss_in_map<'a>(
@@ -1431,13 +1443,12 @@ fn find_target_boss_in_map<'a>(
     active_boss_char_id: i32,
     active_boss_name: &str,
     allow_pre_pk: bool,
+    skip_hao_tai: bool,
 ) -> Option<&'a MapCharEntry> {
     if active_boss_char_id < 0 {
-        if let Some(exact) = ctx
-            .map_chars
-            .iter()
-            .find(|c| c.char_id == active_boss_char_id && is_alive_boss_candidate(c, false))
-        {
+        if let Some(exact) = ctx.map_chars.iter().find(|c| {
+            c.char_id == active_boss_char_id && is_alive_boss_candidate(c, false, skip_hao_tai)
+        }) {
             return Some(exact);
         }
     }
@@ -1448,7 +1459,7 @@ fn find_target_boss_in_map<'a>(
     let mut best_any_dist = i32::MAX;
 
     for c in ctx.map_chars {
-        if !is_alive_boss_candidate(c, false) {
+        if !is_alive_boss_candidate(c, false, skip_hao_tai) {
             continue;
         }
         let dist = (c.x as i32 - ctx.x as i32).abs() + (c.y as i32 - ctx.y as i32).abs();
@@ -1477,7 +1488,7 @@ fn find_target_boss_in_map<'a>(
     let mut pre_pk_match: Option<&'a MapCharEntry> = None;
     let mut best_pre_dist = i32::MAX;
     for c in ctx.map_chars {
-        if !is_alive_boss_candidate(c, true) {
+        if !is_alive_boss_candidate(c, true, skip_hao_tai) {
             continue;
         }
         let id_match = active_boss_char_id < 0 && c.char_id == active_boss_char_id;

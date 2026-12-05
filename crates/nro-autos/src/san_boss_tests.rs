@@ -386,6 +386,7 @@ fn legacy_tool_settings_json_without_san_boss_lists_deserializes() {
     assert!(!parsed.disconnect_on_hao_tai);
     assert!(!parsed.auto_san_boss.skip_hao_tai);
     assert!(parsed.auto_san_boss.auto_attack_ak);
+    assert_eq!(parsed.auto_san_boss.boss_teleport_lead_ms, 1000);
 }
 
 #[test]
@@ -588,4 +589,86 @@ fn auto_attack_ak_pre_attacks_during_last_second_and_respects_toggle() {
     assert!(enter_fight.packets.is_empty());
     let attack_out = off_runner.tick(1750, &w2.ctx(), &off_settings);
     assert!(attack_out.packets.iter().any(|p| p.cmd == -60));
+}
+
+#[test]
+fn skip_hao_tai_ignores_hao_tai_even_inside_same_map_and_respects_custom_lead_ms() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        go_home_when_empty: false,
+        home_rescan_delay_ms: 8500,
+        boss_teleport_lead_ms: 2500,
+        selected_bosses_normal: vec!["Boss Thường".into()],
+        skip_hao_tai: true,
+        auto_attack_ak: true,
+        auto_pick: false,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+
+    // Quét lần đầu để đánh dấu initial scan xong
+    runner.tick(1000, &w.ctx(), &settings);
+    let init_top = boss_top("Boss", vec![dead_entry(0, 1, "Boss Thường")]);
+    runner.on_event(1100, &w.ctx(), AutoEvent::TopList(&init_top), &settings);
+
+    // Boss Thường vừa xuất hiện ở t=2000 (ready_at = 17000). Với lead=2500ms -> sẵn sàng ở 14500!
+    runner.on_event(
+        2000,
+        &w.ctx(),
+        AutoEvent::Info("BOSS Boss Thường vừa xuất hiện tại Map 1"),
+        &settings,
+    );
+    let before = runner.tick(14_400, &w.ctx(), &settings);
+    assert!(!before.san_boss_stats.unwrap().boss_queue[0].ready);
+    let at_lead = runner.tick(14_500, &w.ctx(), &settings);
+    assert!(at_lead.san_boss_stats.unwrap().boss_queue[0].ready);
+
+    // Bay tới Boss Thường, nhưng khi tới map chỉ có Hao Tài 5 đứng cạnh -> TUYỆT ĐỐI không được đánh Hao Tài 5
+    runner.tick(14_520, &w.ctx(), &settings);
+    let live_top = boss_top("Boss", vec![alive_entry(0, 1, "Boss Thường")]);
+    runner.on_event(14_550, &w.ctx(), AutoEvent::TopList(&live_top), &settings);
+
+    w.map_id = 33;
+    w.zone_id = 4;
+    w.map_chars.push(MapCharEntry {
+        char_id: -950,
+        clan_id: -1,
+        name: "Hao Tài 5".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    let only_ht_arrive = runner.tick(14_700, &w.ctx(), &settings);
+    assert!(only_ht_arrive.packets.is_empty());
+    let only_ht_wait = runner.tick(14_900, &w.ctx(), &settings);
+    assert!(only_ht_wait.packets.is_empty());
+
+    // Nếu trong map có thêm Boss Thường -> chỉ đánh Boss Thường (-951), không đánh Hao Tài 5 (-950)
+    w.map_chars.push(MapCharEntry {
+        char_id: -951,
+        clan_id: -1,
+        name: "Boss Thường".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 115,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    runner.tick(15_000, &w.ctx(), &settings);
+    let atk = runner.tick(15_200, &w.ctx(), &settings);
+    let mut attacked_ids = Vec::new();
+    for p in atk.packets {
+        if p.cmd == -60 {
+            attacked_ids.push(p.reader().read_i32().unwrap());
+        }
+    }
+    assert_eq!(attacked_ids, vec![-951]);
 }
