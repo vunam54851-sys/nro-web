@@ -385,6 +385,7 @@ fn legacy_tool_settings_json_without_san_boss_lists_deserializes() {
     assert_eq!(parsed.auto_disconnect_minutes, 300);
     assert!(!parsed.disconnect_on_hao_tai);
     assert!(!parsed.auto_san_boss.skip_hao_tai);
+    assert!(parsed.auto_san_boss.auto_attack_ak);
 }
 
 #[test]
@@ -477,11 +478,17 @@ fn fifteen_second_queue_orders_soonest_and_blocks_teleport_until_ready() {
     let early_out = runner.on_event(10_000, &w.ctx(), AutoEvent::TopList(&live_early), &settings);
     assert!(early_out.packets.is_empty());
 
-    // Lúc t=17000: Boss B vừa hết 15s (Boss A còn 2s) -> bay tới Boss B (index 1) trước!
-    runner.tick(17_000, &w.ctx(), &settings);
-    let wake_out = runner.tick(17_020, &w.ctx(), &settings);
-    assert_eq!(wake_out.packets.len(), 1); // mở lại máy dò ngay khi tới giờ
-    let ready_out = runner.on_event(17_050, &w.ctx(), AutoEvent::TopList(&live_early), &settings);
+    // Lúc t=15500 (còn 1.5s > 1s): vẫn CHƯA được coi là sẵn sàng để bay sớm
+    let before_lead = runner.tick(15_500, &w.ctx(), &settings);
+    assert!(before_lead.packets.is_empty());
+    assert!(!before_lead.san_boss_stats.unwrap().boss_queue[0].ready);
+
+    // Lúc t=16000 (còn <= 1s tới mốc 17000 của Boss B, trong khi Boss A còn 3s) -> sẵn sàng bay tới Boss B (index 1) luôn!
+    let wake_trigger = runner.tick(16_000, &w.ctx(), &settings);
+    assert!(wake_trigger.san_boss_stats.unwrap().boss_queue[0].ready);
+    let wake_out = runner.tick(16_020, &w.ctx(), &settings);
+    assert_eq!(wake_out.packets.len(), 1); // mở lại máy dò ngay khi <= 1s
+    let ready_out = runner.on_event(16_050, &w.ctx(), AutoEvent::TopList(&live_early), &settings);
     assert_eq!(ready_out.packets.len(), 1);
     assert_eq!(ready_out.packets[0].cmd, -96);
     assert!(ready_out
@@ -489,4 +496,96 @@ fn fifteen_second_queue_orders_soonest_and_blocks_teleport_until_ready() {
         .unwrap()
         .state_label
         .contains("Boss B"));
+}
+
+#[test]
+fn auto_attack_ak_pre_attacks_during_last_second_and_respects_toggle() {
+    // Trường hợp 1: auto_attack_ak = true -> gặp boss còn type_pk = 0 vẫn vào FightBoss và đánh liên tục
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss AK".into()],
+        selected_skill_ids: vec![0],
+        auto_attack_ak: true,
+        auto_pick: false,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100; // <= ATTACK_PACING_MS (120) so continuous ticks attack
+
+    runner.tick(1000, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Boss AK")]);
+    runner.on_event(1100, &w.ctx(), AutoEvent::TopList(&top), &settings);
+
+    // Tới map khác khi boss vừa vào giây cuối (type_pk = 0)
+    w.map_id = 31;
+    w.zone_id = 2;
+    w.map_chars.push(MapCharEntry {
+        char_id: -901,
+        clan_id: -1,
+        name: "Boss AK".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 0,
+        is_dead: false,
+        is_invisible: false,
+    });
+    let arrive_out = runner.tick(1200, &w.ctx(), &settings);
+    assert!(arrive_out.packets.iter().any(|p| p.cmd == -60));
+    assert_eq!(
+        arrive_out.san_boss_stats.as_ref().unwrap().damage_elapsed_ms,
+        0
+    );
+
+    // Tick tiếp theo vẫn spam đánh khi type_pk == 0 mà không làm hao timeout quá dame
+    let spam_out = runner.tick(1400, &w.ctx(), &settings);
+    assert!(spam_out.packets.iter().any(|p| p.cmd == -60));
+    assert_eq!(spam_out.san_boss_stats.as_ref().unwrap().damage_elapsed_ms, 0);
+
+    // Khi server bật type_pk = 5 và boss tụt máu -> tính thời gian dame & kết thúc khi boss chết
+    w.map_chars[0].type_pk = 5;
+    w.map_chars[0].hp = 900_000;
+    let dmg_out = runner.tick(1600, &w.ctx(), &settings);
+    assert!(dmg_out.packets.iter().any(|p| p.cmd == -60));
+    let elapsed_out = runner.tick(1900, &w.ctx(), &settings);
+    assert!(elapsed_out.san_boss_stats.unwrap().damage_elapsed_ms > 0);
+    w.map_chars.clear();
+    let kill_out = runner.tick(2000, &w.ctx(), &settings);
+    assert_eq!(kill_out.san_boss_stats.unwrap().killed_count, 1);
+
+    // Trường hợp 2: tắt auto_attack_ak = false -> boss type_pk = 0 chưa đánh sớm
+    let mut off_settings = settings.clone();
+    off_settings.auto_san_boss.auto_attack_ak = false;
+    let mut off_runner = AutoRunner::new(AutoKind::AutoSanBoss, &off_settings).unwrap();
+    let mut w2 = BossWorld::new();
+    off_runner.tick(1000, &w2.ctx(), &off_settings);
+    off_runner.on_event(1100, &w2.ctx(), AutoEvent::TopList(&top), &off_settings);
+    w2.map_id = 31;
+    w2.zone_id = 2;
+    w2.map_chars.push(MapCharEntry {
+        char_id: -902,
+        clan_id: -1,
+        name: "Boss AK".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 0,
+        is_dead: false,
+        is_invisible: false,
+    });
+    let wait_out = off_runner.tick(1200, &w2.ctx(), &off_settings);
+    assert!(wait_out.packets.is_empty());
+    let still_wait = off_runner.tick(1400, &w2.ctx(), &off_settings);
+    assert!(still_wait.packets.is_empty());
+
+    // Khi type_pk đổi thành 5 -> bắt đầu vào đánh
+    w2.map_chars[0].type_pk = 5;
+    let enter_fight = off_runner.tick(1600, &w2.ctx(), &off_settings);
+    assert!(enter_fight.packets.is_empty());
+    let attack_out = off_runner.tick(1750, &w2.ctx(), &off_settings);
+    assert!(attack_out.packets.iter().any(|p| p.cmd == -60));
 }

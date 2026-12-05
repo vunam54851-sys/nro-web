@@ -402,6 +402,17 @@ pub fn parse_sub_command_other_char_hp(msg: &Message) -> Result<Option<CharHpSyn
     }
 }
 
+/// Giải mã gói `-30` sub `35` (`CHANGE_TYPE_PK`): server đổi `cTypePk` của nhân vật / boss trong map (`Controller.cs:5983-6019`).
+pub fn parse_sub_command_type_pk(msg: &Message) -> Result<Option<(i32, i8)>, ProtocolError> {
+    let mut r = msg.reader();
+    if r.read_i8()? != 35 {
+        return Ok(None);
+    }
+    let char_id = r.read_i32()?;
+    let type_pk = r.read_i8()?;
+    Ok(Some((char_id, type_pk)))
+}
+
 /// Giải mã gói `68`: vật phẩm mới rơi ra trên map (`Controller.cs:3723-3738`).
 pub fn parse_item_map_add(msg: &Message) -> Result<MapItemEntry, ProtocolError> {
     let mut r = msg.reader();
@@ -654,5 +665,18 @@ mod tests {
         let magic = build_magic_tree(1);
         assert_eq!(magic.cmd, -34);
         assert_eq!(magic.reader().read_i8().unwrap(), 1);
+
+        let mut w_pk = MsgWriter::new();
+        w_pk.write_i8(35).write_i32(-500).write_i8(5);
+        assert_eq!(
+            parse_sub_command_type_pk(&Message::from_writer(-30, w_pk)).unwrap(),
+            Some((-500, 5))
+        );
+        let mut w_other = MsgWriter::new();
+        w_other.write_i8(4).write_i64(0);
+        assert_eq!(
+            parse_sub_command_type_pk(&Message::from_writer(-30, w_other)).unwrap(),
+            None
+        );
     }
 }

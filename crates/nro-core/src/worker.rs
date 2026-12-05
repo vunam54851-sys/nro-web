@@ -18,7 +18,8 @@ use nro_protocol::{
     parse_player_add, parse_player_attack_damage, parse_player_move, parse_player_remove,
     parse_skill_catalog, parse_sub_command_char_info, parse_sub_command_me_load_skill,
     parse_sub_command_me_vitals, parse_sub_command_mp, parse_sub_command_other_char_hp,
-    parse_top_list, parse_trade_event, parse_utf_message, read_frame_async, BagUpdate, Message,
+    parse_sub_command_type_pk, parse_top_list, parse_trade_event, parse_utf_message, read_frame_async,
+    BagUpdate, Message,
     SessionCipher, SkillInfo, ITEM_ID_BOSS_DETECTOR_NORMAL, ITEM_ID_BOSS_DETECTOR_VIP,
 };
 use tokio::io::{AsyncRead, AsyncWriteExt};
@@ -1379,6 +1380,10 @@ fn handle_server_message(
                             ch.x = x;
                             ch.y = y;
                         }
+                    }
+                } else if let Ok(Some((char_id, type_pk))) = parse_sub_command_type_pk(msg) {
+                    if let Some(ch) = snap.map_chars.iter_mut().find(|c| c.char_id == char_id) {
+                        ch.type_pk = type_pk;
                     }
                 } else {
                     match nro_protocol::parse_sub_command_hp(msg) {

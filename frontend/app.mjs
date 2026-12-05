@@ -554,7 +554,7 @@ function updateSanBossLiveSections(detail,cfg){
       ?q.map(b=>E('div',{class:'sanboss-queue-item',title:b.info||''},
         E('strong',{},b.name),
         E('span',{class:'muted'},b.is_vip?'VIP 1728':'1296'),
-        E('span',{class:`sanboss-queue-pill ${b.ready?'ready':'wait'}`},b.ready?'Sẵn sàng':`Chờ ${b.remaining_secs}s`)))
+        E('span',{class:`sanboss-queue-pill ${b.ready?'ready':'wait'}`},b.ready?(b.remaining_secs>0?'Sẵn sàng (≤1s)':'Sẵn sàng'):`Chờ ${b.remaining_secs}s`)))
       :[E('p',{class:'subtle-note',style:'margin:0'},'Chưa có boss đang chọn nào trong hàng đợi.')]));
   }
 
@@ -623,6 +623,7 @@ function renderSanBoss(force=false){
     input.addEventListener('input',sync);input.addEventListener('change',sync);
     return E('label',{class:'field'},E('span',{},label),input);
   };
+  if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=true;
   configCol.append(
     E('div',{class:'sanboss-check-grid'},sbBool('use_detector_normal','Dùng máy dò Boss thường (1296)'),sbBool('use_detector_vip','Dùng máy dò Boss VIP (1728)')),
     E('div',{class:'sanboss-num-grid'},
@@ -631,6 +632,7 @@ function renderSanBoss(force=false){
       sbNum('home_rescan_delay_ms','Quét lại tại nhà (ms)',200,60000),
       sbNum('eat_pean_percent','Ăn đậu HP/KI (%)',5,95)),
     E('div',{class:'sanboss-check-grid'},
+      sbBool('auto_attack_ak','Tự đánh liên tục (ak)'),
       sbBool('auto_pick','Nhặt đồ boss rơi'),
       sbBool('verify_loot_pickup','Xác minh nhặt sạch đồ'),
       sbBool('auto_eat_pean','Ăn đậu & thu hoạch đậu'),
@@ -763,7 +765,7 @@ function renderSanBoss(force=false){
     E('button',{onClick:()=>perform(async()=>{await send('reset_san_boss_stats',[detail.account_id]);toast('Đã xóa danh sách skip & reset thống kê');})},'Xóa skip & Reset'));
 
   const queueCard=E('div',{class:'sanboss-queue-card'},
-    E('div',{class:'sanboss-col-head'},E('h3',{},'Hàng đợi Boss (15s nhận dame)'),E('span',{id:'sb-queue-count',class:'count-chip'},'Trống')),
+    E('div',{class:'sanboss-col-head'},E('h3',{},'Hàng đợi Boss (15s · bay khi ≤1s)'),E('span',{id:'sb-queue-count',class:'count-chip'},'Trống')),
     E('div',{id:'sb-queue-list',class:'sanboss-queue-list'}));
 
   root.replaceChildren(

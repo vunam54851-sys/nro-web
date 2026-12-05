@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub const BOSS_SPAWN_IMMUNITY_MS: u64 = 15_000;
+pub const BOSS_TELEPORT_LEAD_MS: u64 = 1_000;
 const WAIT_BOSS_LIST_TIMEOUT_MS: u64 = 3000;
 const WAIT_ARRIVE_TIMEOUT_MS: u64 = 4500;
 const FIGHT_NO_DAMAGE_EXTRA_MS: u64 = 8000;
@@ -269,7 +270,7 @@ impl SanBossRunner {
                         name: t.name.clone(),
                         is_vip: t.is_vip,
                         remaining_secs,
-                        ready: rem_ms == 0,
+                        ready: is_ready_to_teleport(t.ready_at_ms, now),
                         alive: t.alive,
                         info: t.info.clone(),
                     },
@@ -277,8 +278,9 @@ impl SanBossRunner {
             })
             .collect();
         boss_queue.sort_by(|a, b| {
-            a.1.remaining_secs
-                .cmp(&b.1.remaining_secs)
+            b.1.ready
+                .cmp(&a.1.ready)
+                .then_with(|| a.1.remaining_secs.cmp(&b.1.remaining_secs))
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.name.cmp(&b.1.name))
         });
@@ -481,10 +483,12 @@ impl SanBossRunner {
             ctx,
             self.active_boss_char_id,
             &self.active_boss_name,
+            self.cfg.auto_attack_ak,
         )
         .cloned()
         {
-            if changed || now.saturating_sub(self.state_entered_at) >= 500 {
+            let settle_ms = if self.cfg.auto_attack_ak { 300 } else { 500 };
+            if changed || now.saturating_sub(self.state_entered_at) >= settle_ms {
                 self.active_boss_char_id = boss.char_id;
                 self.active_boss_initial_hp = boss.hp;
                 self.boss_seen_in_map = true;
@@ -495,11 +499,17 @@ impl SanBossRunner {
                 let name = if boss.name.is_empty() {
                     self.active_boss_name.clone()
                 } else {
-                    boss.name
+                    boss.name.clone()
                 };
-                self.status_text = format!("Đang đánh: {name}");
+                let mut packets = Vec::new();
+                if self.cfg.auto_attack_ak && boss.type_pk != 5 {
+                    self.attack_char(now, ctx, &boss, true, &mut packets);
+                    self.status_text = format!("AK chờ nhận dame: {name}...");
+                } else {
+                    self.status_text = format!("Đang đánh: {name}");
+                }
                 self.push_log(format!("Đã tới map {} khu {} — đánh {name}.", ctx.map_id, ctx.zone_id));
-                return self.output(now, vec![]);
+                return self.output(now, packets);
             }
         }
         if now.saturating_sub(self.state_entered_at) >= WAIT_ARRIVE_TIMEOUT_MS {
@@ -528,6 +538,7 @@ impl SanBossRunner {
             ctx,
             self.active_boss_char_id,
             &self.active_boss_name,
+            self.cfg.auto_attack_ak,
         )
         .cloned()
         {
@@ -588,7 +599,7 @@ impl SanBossRunner {
             }
 
             let attacked = self.attack_char(now, ctx, &boss, true, packets);
-            if attacked && self.damage_started_at.is_none() {
+            if attacked && boss.type_pk == 5 && self.damage_started_at.is_none() {
                 self.damage_started_at = Some(now);
             }
             if !attacked && self.cfg.tan_sat_nguoi {
@@ -607,6 +618,8 @@ impl SanBossRunner {
                     "Đánh {bname} ({sec:.1}/{}s)",
                     self.cfg.boss_damage_timeout_sec
                 );
+            } else if boss.type_pk != 5 {
+                self.status_text = format!("AK đánh sớm {bname} (chờ nhận dame)...");
             } else {
                 self.status_text = format!("Áp sát {bname}...");
             }
@@ -889,7 +902,11 @@ impl SanBossRunner {
             && self
                 .tracked_bosses
                 .values()
-                .any(|t| t.alive && t.ready_at_ms <= now && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name)));
+                .any(|t| {
+                    t.alive
+                        && is_ready_to_teleport(t.ready_at_ms, now)
+                        && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name))
+                });
         if !ready_boss_waiting && now.saturating_sub(self.state_entered_at) < delay {
             return self.output(now, vec![]);
         }
@@ -1063,7 +1080,7 @@ impl SanBossRunner {
         let earliest_wait = self
             .tracked_bosses
             .values()
-            .filter(|t| t.alive && t.ready_at_ms > now)
+            .filter(|t| t.alive && !is_ready_to_teleport(t.ready_at_ms, now))
             .min_by_key(|t| t.ready_at_ms)
             .map(|t| (t.name.clone(), t.ready_at_ms.saturating_sub(now).div_ceil(1000)));
 
@@ -1078,7 +1095,7 @@ impl SanBossRunner {
         } else {
             self.enter_go_home(now, ctx);
             if let Some((bname, sec)) = earliest_wait {
-                self.status_text = format!("Chờ {bname} hết 15s ({sec}s)...");
+                self.status_text = format!("Chờ {bname} còn {sec}s (bay khi <=1s)...");
             }
         }
         self.output(now, vec![])
@@ -1321,6 +1338,10 @@ pub fn select_next_favorite_boss<'a>(
     })
 }
 
+fn is_ready_to_teleport(ready_at_ms: u64, now: u64) -> bool {
+    ready_at_ms.saturating_sub(now) <= BOSS_TELEPORT_LEAD_MS
+}
+
 fn select_next_ready_boss<'a>(
     entries: &'a [TopBossEntry],
     selected_names: &HashSet<String>,
@@ -1356,7 +1377,7 @@ fn select_next_ready_boss<'a>(
             let qkey = queue_key(is_vip, &norm_name);
             tracked_bosses
                 .get(&qkey)
-                .is_some_and(|t| t.ready_at_ms <= now)
+                .is_some_and(|t| is_ready_to_teleport(t.ready_at_ms, now))
         })
         .min_by_key(|entry| {
             let qkey = queue_key(is_vip, &normalized(&entry.name));
@@ -1397,9 +1418,9 @@ fn is_home_map(map_id: u8) -> bool {
     matches!(map_id, 21..=23)
 }
 
-fn is_alive_boss_char(c: &MapCharEntry) -> bool {
+fn is_alive_boss_candidate(c: &MapCharEntry, allow_pre_pk: bool) -> bool {
     c.char_id < 0
-        && c.type_pk == 5
+        && (c.type_pk == 5 || allow_pre_pk)
         && c.hp > 0
         && !c.is_dead
         && !c.name.starts_with("Đệ")
@@ -1409,12 +1430,13 @@ fn find_target_boss_in_map<'a>(
     ctx: &'a AutoContext<'_>,
     active_boss_char_id: i32,
     active_boss_name: &str,
+    allow_pre_pk: bool,
 ) -> Option<&'a MapCharEntry> {
     if active_boss_char_id < 0 {
         if let Some(exact) = ctx
             .map_chars
             .iter()
-            .find(|c| c.char_id == active_boss_char_id && is_alive_boss_char(c))
+            .find(|c| c.char_id == active_boss_char_id && is_alive_boss_candidate(c, false))
         {
             return Some(exact);
         }
@@ -1426,7 +1448,7 @@ fn find_target_boss_in_map<'a>(
     let mut best_any_dist = i32::MAX;
 
     for c in ctx.map_chars {
-        if !is_alive_boss_char(c) {
+        if !is_alive_boss_candidate(c, false) {
             continue;
         }
         let dist = (c.x as i32 - ctx.x as i32).abs() + (c.y as i32 - ctx.y as i32).abs();
@@ -1446,7 +1468,33 @@ fn find_target_boss_in_map<'a>(
             nearest_any = Some(c);
         }
     }
-    by_name.or(nearest_any)
+    if let Some(found) = by_name.or(nearest_any) {
+        return Some(found);
+    }
+    if !allow_pre_pk {
+        return None;
+    }
+    let mut pre_pk_match: Option<&'a MapCharEntry> = None;
+    let mut best_pre_dist = i32::MAX;
+    for c in ctx.map_chars {
+        if !is_alive_boss_candidate(c, true) {
+            continue;
+        }
+        let id_match = active_boss_char_id < 0 && c.char_id == active_boss_char_id;
+        let name_match = !norm_target.is_empty() && {
+            let norm_c = normalized(&c.name);
+            norm_c == norm_target || norm_c.contains(&norm_target) || norm_target.contains(&norm_c)
+        };
+        if !id_match && !name_match {
+            continue;
+        }
+        let dist = (c.x as i32 - ctx.x as i32).abs() + (c.y as i32 - ctx.y as i32).abs();
+        if dist < best_pre_dist {
+            best_pre_dist = dist;
+            pre_pk_match = Some(c);
+        }
+    }
+    pre_pk_match
 }
 
 fn find_enemy_player_in_map<'a>(

@@ -516,3 +516,24 @@ fn hao_tai_trigger_and_disconnect_timer_stop_auto_and_keep_account_offline() {
     assert_eq!(snap.connection, ConnectionStatus::Offline);
     assert!(snap.auto_disconnect_remaining_secs.is_none());
 }
+
+#[test]
+fn sub_command_35_updates_target_char_type_pk_in_map() {
+    let (mut snap, config, _, mut active, mut runner) = setup(AutoKind::AutoSanBoss);
+    snap.map_chars.push(nro_protocol::MapCharEntry {
+        char_id: -500,
+        clan_id: -1,
+        name: "Boss B".into(),
+        hp: 100_000,
+        hp_full: 100_000,
+        x: 120,
+        y: 220,
+        type_pk: 0,
+        is_dead: false,
+        is_invisible: false,
+    });
+    let mut w = MsgWriter::new();
+    w.write_i8(35).write_i32(-500).write_i8(5);
+    deliver(&Message::from_writer(-30, w), &mut snap, &config, &mut active, &mut runner);
+    assert_eq!(snap.map_chars[0].type_pk, 5);
+}
