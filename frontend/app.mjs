@@ -1099,7 +1099,7 @@ function markFqDirty(){
 function pickFqBagItemsDialog(detail,cfg){
   const consumables=groupBagConsumables(detail);
   const existing=new Set((cfg.items||[]).map(it=>Number(it.item_id)));
-  const wrap=E('div',{class:'check-list'});
+  const wrap=E('div',{class:'dialog-form'});
   if(!consumables.length){
     wrap.append(E('p',{class:'subtle-note'},'Hành trang đang trống hoặc chưa kết nối acc.'));
   }else{
@@ -1116,7 +1116,8 @@ function pickFqBagItemsDialog(detail,cfg){
       wrap.append(E('label',{class:'check'},cb,`#${item.template_id} · ${item.name} (Túi: ${fmt(item.total_quantity)})`));
     }
   }
-  openDialog('Chọn vật phẩm từ hành trang (Farm Quái)',[wrap,E('div',{class:'dialog-actions'},E('button',{class:'primary',onClick:()=>$('dialog').close()},'Xong'))]);
+  wrap.append(E('div',{class:'dialog-actions'},E('button',{type:'button',class:'primary',onClick:()=>$('dialog').close()},'Xong')));
+  openDialog('Chọn vật phẩm từ hành trang (Farm Quái)',wrap);
 }
 function updateFqLiveSections(detail,cfg){
   const sel=$('fq-account-select');
