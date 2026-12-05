@@ -199,6 +199,9 @@ impl FarmQuaiRunner {
     fn has_boss_in_zone(ctx: &AutoContext<'_>) -> Option<String> {
         for ch in ctx.map_chars {
             if ch.char_id != ctx.char_id && !ch.is_dead && (ch.type_pk == 5 || ch.char_id < 0) {
+                if crate::san_boss::is_hao_tai_boss_name(&ch.name) {
+                    continue;
+                }
                 let name = if ch.name.trim().is_empty() {
                     format!("Boss #{}", ch.char_id)
                 } else {
@@ -898,5 +901,32 @@ mod tests {
         // Tick kế tiếp: không dùng "Cuồng nộ" vì server vẫn báo còn hiệu lực
         let out_next = runner.tick(13_000, &ctx);
         assert!(!out_next.packets.iter().any(|p| p.cmd == -43));
+    }
+
+    #[test]
+    fn hao_tai_alone_does_not_trigger_boss_zone_switch() {
+        let skills = vec![skill(17, "Liên hoàn", 330, 60)];
+        let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
+        let hao_tai = vec![MapCharEntry {
+            char_id: -777,
+            clan_id: -1,
+            name: "Hao Tài 16".into(),
+            hp: 1_000_000,
+            hp_full: 1_000_000,
+            x: 400,
+            y: 336,
+            type_pk: 5,
+            is_dead: false,
+            is_invisible: false,
+        }];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.switch_zone_on_boss = true;
+        let mut runner = FarmQuaiRunner::new(cfg);
+
+        let ctx = base_ctx(&[], &mobs, &hao_tai, &[], &skills);
+        let out = runner.tick(5000, &ctx);
+        // Phải đánh quái bình thường (54), KHÔNG gửi đổi khu (21)
+        assert!(out.packets.iter().any(|p| p.cmd == 54));
+        assert!(!out.packets.iter().any(|p| p.cmd == 21));
     }
 }

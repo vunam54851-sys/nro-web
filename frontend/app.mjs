@@ -1313,7 +1313,7 @@ function renderFarmQuai(force=false){
     locCard,
     skillWrap,
     E('div',{class:'sanboss-check-grid'},
-      fqBool('switch_zone_on_boss','Tự chuyển khu khi có Boss (ở lại khu mới farm)'),
+      fqBool('switch_zone_on_boss','Tự chuyển khu khi có Boss (trừ Hao Tài · ở lại khu mới farm)'),
       fqBool('revive_in_place_on_dead','Tự hồi sinh tại chỗ khi chết'),
       fqBool('auto_pick','Tự nhặt đồ (của mình + đồ tự do)'),
       fqBool('auto_eat_pean','Tự ăn đậu thần khi thiếu HP/MP'),
