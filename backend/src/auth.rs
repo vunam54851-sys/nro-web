@@ -1,6 +1,6 @@
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2,
+    Algorithm, Argon2, Params, Version,
 };
 use axum::http::HeaderMap;
 use rand::{rngs::OsRng, RngCore};
@@ -35,7 +35,9 @@ pub fn password_hash(password: &str) -> Result<String, String> {
         return Err("Mật khẩu dashboard cần từ 12 đến 256 ký tự".into());
     }
     let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
+    let params = Params::new(4096, 2, 1, None)
+        .map_err(|_| "Không thể thiết lập cấu hình bảo mật".to_string())?;
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
         .map_err(|_| "Không thể thiết lập đăng nhập".into())
