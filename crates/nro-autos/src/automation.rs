@@ -1,6 +1,7 @@
 use crate::{
     buy_many::BuyManyRunner, farm_quai::FarmQuaiRunner, gop::GopRunner,
-    npc_exchange::NpcExchangeRunner, san_boss::SanBossRunner, trich_xuat::TrichXuatRunner,
+    npc_exchange::NpcExchangeRunner, rong_than::RongThanRunner, san_boss::SanBossRunner,
+    trich_xuat::TrichXuatRunner,
 };
 use crate::{AutoDungNhanhRunner, AutoKind, AutoRunStatus, AutoTickOutput, ToolSettings};
 use nro_protocol::*;
@@ -73,9 +74,11 @@ impl AutoContext<'_> {
 pub enum AutoEvent<'a> {
     ItemAction(&'a ItemActionRequest),
     CapsuleMaps(&'a [CapsuleDestination]),
+    ZoneList(&'a [ZoneInfo]),
     TopList(&'a TopListPacket),
     MobDied { mob_id: u8 },
     ItemRemoved { item_map_id: i16, by_me: bool },
+    DragonEffect(&'a DragonEffectEvent),
     Menu(&'a NpcMenuPacket),
     NpcSay(&'a NpcSayPacket),
     Shop(&'a ShopPacket),
@@ -143,6 +146,7 @@ enum AutoEngine {
     SanBoss(SanBossRunner),
     TrichXuat(TrichXuatRunner),
     FarmQuai(FarmQuaiRunner),
+    RongThan(RongThanRunner),
 }
 
 pub struct AutoRunner {
@@ -197,6 +201,9 @@ impl AutoRunner {
             AutoKind::AutoFarmQuai => {
                 AutoEngine::FarmQuai(FarmQuaiRunner::new(settings.auto_farm_quai.clone()))
             }
+            AutoKind::AutoRongThan => {
+                AutoEngine::RongThan(RongThanRunner::new(settings.auto_rong_than.clone()))
+            }
             _ => return None,
         };
         Some(Self {
@@ -240,6 +247,7 @@ impl AutoRunner {
                 }
             }
             AutoEngine::FarmQuai(runner) => runner.sync_config(&settings.auto_farm_quai),
+            AutoEngine::RongThan(runner) => runner.sync_config(&settings.auto_rong_than),
             _ => {}
         }
     }
@@ -262,6 +270,26 @@ impl AutoRunner {
         }
     }
 
+    pub fn reset_rong_than_stats(&mut self) {
+        if let AutoEngine::RongThan(runner) = &mut self.engine {
+            runner.reset_stats();
+        }
+    }
+
+    pub fn seed_rong_than_count(&mut self, count: u64) {
+        if let AutoEngine::RongThan(runner) = &mut self.engine {
+            runner.seed_success_count(count);
+        }
+    }
+
+    pub fn prepare_dragon_sleep(&mut self) {
+        if let AutoEngine::RongThan(runner) = &mut self.engine {
+            runner.prepare_dragon_sleep();
+        }
+        self.reconnecting = false;
+        self.ready_since = None;
+    }
+
     pub fn prepare_reconnect(&mut self, ctx: &AutoContext<'_>) {
         self.discard.reset();
         self.coupons.disconnected();
@@ -276,6 +304,7 @@ impl AutoRunner {
                 AutoEngine::SanBoss(r) => r.prepare_reconnect(),
                 AutoEngine::TrichXuat(r) => r.prepare_reconnect(),
                 AutoEngine::FarmQuai(r) => r.prepare_reconnect(),
+                AutoEngine::RongThan(r) => r.prepare_reconnect(),
                 AutoEngine::DungNhanh(_) => {}
             }
         }
@@ -292,6 +321,9 @@ impl AutoRunner {
         if let AutoEngine::FarmQuai(r) = &mut self.engine {
             r.on_map_changed(new_map_id);
         }
+        if let AutoEngine::RongThan(r) = &mut self.engine {
+            r.on_map_changed(new_map_id);
+        }
     }
 
     pub fn prepare_map_change(&mut self, ctx: &AutoContext<'_>) {
@@ -299,7 +331,7 @@ impl AutoRunner {
             r.on_map_changed();
             return;
         }
-        if let AutoEngine::FarmQuai(_) = &mut self.engine {
+        if let AutoEngine::FarmQuai(_) | AutoEngine::RongThan(_) = &mut self.engine {
             return;
         }
         if !self.reconnecting {
@@ -355,6 +387,7 @@ impl AutoRunner {
             AutoEngine::SanBoss(r) => r.prepare_reconnect(),
             AutoEngine::TrichXuat(r) => r.prepare_reconnect(),
             AutoEngine::FarmQuai(r) => r.prepare_reconnect(),
+            AutoEngine::RongThan(r) => r.prepare_reconnect(),
             AutoEngine::DungNhanh(_) => {}
         }
     }
@@ -433,7 +466,8 @@ impl AutoRunner {
                     AutoEngine::TrichXuat(r) => r.resume_npc(),
                     AutoEngine::DungNhanh(_)
                     | AutoEngine::SanBoss(_)
-                    | AutoEngine::FarmQuai(_) => None,
+                    | AutoEngine::FarmQuai(_)
+                    | AutoEngine::RongThan(_) => None,
                 }
             };
             if let Some(id) = required_npc.filter(|_| self.wait_for_recovery_npc) {
@@ -471,6 +505,7 @@ impl AutoRunner {
                 AutoEngine::SanBoss(r) => r.tick(now, ctx),
                 AutoEngine::TrichXuat(r) => r.resume(now, ctx),
                 AutoEngine::FarmQuai(r) => r.tick(now, ctx),
+                AutoEngine::RongThan(r) => r.tick(now, ctx),
             };
             if !out.stopped {
                 out.log =
@@ -492,6 +527,7 @@ impl AutoRunner {
             AutoEngine::SanBoss(r) => r.tick(now, ctx),
             AutoEngine::TrichXuat(r) => r.tick(now, ctx),
             AutoEngine::FarmQuai(r) => r.tick(now, ctx),
+            AutoEngine::RongThan(r) => r.tick(now, ctx),
         }
     }
 
@@ -563,6 +599,7 @@ impl AutoRunner {
             AutoEngine::SanBoss(r) => r.on_event(now, ctx, event),
             AutoEngine::TrichXuat(r) => r.on_event(now, ctx, event),
             AutoEngine::FarmQuai(r) => r.on_event(now, ctx, event),
+            AutoEngine::RongThan(r) => r.on_event(now, ctx, event),
         }
     }
 
@@ -575,6 +612,7 @@ impl AutoRunner {
             AutoEngine::SanBoss(_) => AutoKind::AutoSanBoss,
             AutoEngine::TrichXuat(_) => AutoKind::AutoTrichXuat,
             AutoEngine::FarmQuai(_) => AutoKind::AutoFarmQuai,
+            AutoEngine::RongThan(_) => AutoKind::AutoRongThan,
         }
     }
 }

@@ -20,3 +20,4 @@ pub use trade_coordinator::{
 
 pub mod account_transfer;
 mod auto_recovery;
+pub mod rong_than_store;

@@ -465,6 +465,12 @@
             "type": "number",
             "min": 1,
             "max": 2147483647
+          },
+          {
+            "key": "parallel_ruby_box_banh",
+            "label": "Vừa mua Bánh vừa dùng Rương HN song song",
+            "type": "boolean",
+            "help": "Khi thiếu Hồng Ngọc, mở Rương HN song song với nhịp mua Bánh (khóa bộ đếm in_flight, không dùng lố)."
           }
         ]
       },
@@ -855,6 +861,97 @@
             "type": "number",
             "min": 50,
             "max": 60000
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "key": "auto_rong_than",
+    "title": "Auto gọi Rồng Thần",
+    "groups": [
+      {
+        "title": "Địa điểm & Điều ước",
+        "fields": [
+          {
+            "key": "target_map_id",
+            "label": "ID Map gọi Rồng",
+            "type": "number",
+            "min": 0,
+            "max": 255
+          },
+          {
+            "key": "target_map_name",
+            "label": "Tên Map gọi Rồng",
+            "type": "string"
+          },
+          {
+            "key": "switch_to_empty_zone",
+            "label": "Tự chuyển sang khu vắng trước khi gọi",
+            "type": "boolean"
+          },
+          {
+            "key": "wish",
+            "label": "Điều ước muốn chọn",
+            "type": "string",
+            "options": [
+              ["KhiVan20", "+20 Khí Vận (Panel B)"],
+              ["GiauCo2TyVang", "Giàu có +2 Tỷ Vàng (Panel A)"],
+              ["GangTayLen1Cap", "Găng tay đang mang lên 1 cấp (Panel A)"],
+              ["ChiMangGoc2Pct", "Chí mạng Gốc +2% (Panel A)"],
+              ["ThayChieu23DeTu", "Thay Chiêu 2-3 Đệ tử (Panel A)"],
+              ["DepTraiNhatVuTru", "Đẹp trai nhất Vũ trụ (Panel B)"],
+              ["ThayChieu4DeTu", "Thay Chiêu 4 Đệ tử (Panel B)"],
+              ["SucManhTiemNang2Ty", "+2 Tỷ Sức mạnh và tiềm năng (Panel B)"],
+              ["GangTayDeLen1Cap", "Găng tay đệ đang mang lên 1 cấp (Panel B)"]
+            ]
+          }
+        ]
+      },
+      {
+        "title": "Nhịp ngủ, đăng nhập & spam",
+        "fields": [
+          {
+            "key": "pre_login_secs",
+            "label": "Tự đăng nhập trước khi hết hồi chiêu (giây)",
+            "type": "number",
+            "min": 3,
+            "max": 120
+          },
+          {
+            "key": "spam_delay_ms",
+            "label": "Delay spam dùng NR 1 sao (ms)",
+            "type": "number",
+            "min": 20,
+            "max": 5000
+          },
+          {
+            "key": "post_wish_delay_ms",
+            "label": "Delay kiểm tra lại sau khi ước (ms)",
+            "type": "number",
+            "min": 1000,
+            "max": 30000
+          },
+          {
+            "key": "spam_timeout_secs",
+            "label": "Timeout spam tối đa trước khi dò lại (giây)",
+            "type": "number",
+            "min": 10,
+            "max": 180
+          },
+          {
+            "key": "menu_timeout_secs",
+            "label": "Timeout chờ menu Rồng Thần (giây)",
+            "type": "number",
+            "min": 2,
+            "max": 60
+          },
+          {
+            "key": "target_wishes",
+            "label": "Số lần ước mục tiêu (0 = vô hạn)",
+            "type": "number",
+            "min": 0,
+            "max": 10000
           }
         ]
       }

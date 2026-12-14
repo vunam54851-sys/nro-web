@@ -148,6 +148,14 @@ impl Vault {
         })
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     pub fn load(&self) -> Result<Stored, String> {
         let bytes = fs::read(&self.path)
             .map_err(|_| "Chưa thiết lập dashboard hoặc không đọc được dữ liệu")?;

@@ -7,6 +7,7 @@ pub mod dung_nhanh;
 pub mod farm_quai;
 pub mod gop;
 pub mod npc_exchange;
+pub mod rong_than;
 pub mod san_boss;
 pub mod trich_xuat;
 pub mod xmap;
@@ -18,6 +19,8 @@ mod san_boss_tests;
 mod travel_tests;
 #[cfg(test)]
 mod trich_xuat_tests;
+#[cfg(test)]
+mod rong_than_tests;
 
 pub use automation::{AutoContext, AutoEvent, AutoRunner};
 pub use config::*;
@@ -49,6 +52,7 @@ pub enum AutoKind {
     AutoSanBoss,
     AutoTrichXuat,
     AutoFarmQuai,
+    AutoRongThan,
     AutoDoanhTrai,
     NpcMenuHelper,
 }
@@ -68,6 +72,7 @@ impl AutoKind {
             AutoKind::AutoSanBoss => "Auto Săn Boss",
             AutoKind::AutoTrichXuat => "Auto Trích Xuất TT",
             AutoKind::AutoFarmQuai => "Auto Farm Quái",
+            AutoKind::AutoRongThan => "Auto Gọi Rồng Thần",
             AutoKind::AutoDoanhTrai => "Auto Doanh Trại",
             AutoKind::NpcMenuHelper => "NPC Menu Helper (2 Tab)",
         }
@@ -85,6 +90,7 @@ impl AutoKind {
         AutoKind::AutoSanBoss,
         AutoKind::AutoTrichXuat,
         AutoKind::AutoFarmQuai,
+        AutoKind::AutoRongThan,
         AutoKind::AutoDoanhTrai,
         AutoKind::NpcMenuHelper,
     ];

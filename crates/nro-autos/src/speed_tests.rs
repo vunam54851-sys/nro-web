@@ -345,3 +345,179 @@ fn gop_pipeline_buy_sends_buy_and_input_together_and_ignores_late_form() {
     );
     assert!(out2.stopped);
 }
+
+#[test]
+fn gop_parallel_ruby_box_never_overuses_and_buys_concurrently() {
+    let legacy: AutoGopConfig = serde_json::from_str(r#"{"auto_use_ruby_box_banh":true}"#).unwrap();
+    assert!(!legacy.parallel_ruby_box_banh);
+
+    let mut world = World::new();
+    world.item(1581, 20);
+    let mut settings = ToolSettings::default();
+    settings.auto_dung_nhanh.follow_banh = true;
+    settings.auto_gop.run_tab = 1;
+    settings.auto_gop.auto_chat_mua_nhieu = false;
+    settings.auto_gop.pipeline_buy_banh_hn = true;
+    settings.auto_gop.delay_buy_banh_ms = 520;
+    settings.auto_gop.delay_use_banh_ms = 5;
+    settings.auto_gop.use_banh_batch_size = 2;
+    settings.auto_gop.auto_use_ruby_box_banh = true;
+    settings.auto_gop.ruby_box_use_quantity_banh = 5;
+    settings.auto_gop.parallel_ruby_box_banh = true;
+    settings.auto_gop.stop_condition_banh = 2;
+    settings.auto_gop.target_item_count_banh = 10_000;
+
+    let mut runner = AutoRunner::new(AutoKind::AutoGop, &settings).unwrap();
+    runner.tick(0, &world.ctx(), &settings);
+    runner.tick(1, &world.ctx(), &settings);
+    runner.on_event(2, &world.ctx(), AutoEvent::Menu(&menu(92, &["Cửa hàng"])), &settings);
+    let mut items = shop();
+    items.tabs[0].items[0].as_mut().unwrap().template_id = 1337;
+    assert_eq!(
+        runner.on_event(3, &world.ctx(), AutoEvent::Shop(&items), &settings).packets,
+        vec![build_buy_item(3, 1337, 0), build_client_input(&["1000"])]
+    );
+
+    // Server báo thiếu Hồng Ngọc tại t=10 -> nạp 5 rương, tạm lùi nhịp mua tới t=1010.
+    assert!(runner
+        .on_event(10, &world.ctx(), AutoEvent::Info("Bạn không đủ hồng ngọc"), &settings)
+        .packets
+        .is_empty());
+
+    // Bắn 2 + 2 + 1 = 5 gói use_item(1581), sau đó khóa cứng dù -36 chưa về.
+    assert_eq!(runner.tick(15, &world.ctx(), &settings).packets, vec![build_use_item(0, 1, 0, -1); 2]);
+    assert_eq!(runner.tick(20, &world.ctx(), &settings).packets, vec![build_use_item(0, 1, 0, -1); 2]);
+    assert_eq!(runner.tick(25, &world.ctx(), &settings).packets, vec![build_use_item(0, 1, 0, -1); 1]);
+    assert!(runner.tick(30, &world.ctx(), &settings).packets.is_empty());
+
+    // Chưa tới t=1010 không gửi mua dù đã qua delay_buy_banh_ms (520ms).
+    assert!(runner.tick(600, &world.ctx(), &settings).packets.is_empty());
+
+    // Xác nhận dùng hết 5 rương trong túi -> vẫn không bắn thêm gói thứ 6.
+    world.item(1581, 15);
+    assert!(runner.tick(650, &world.ctx(), &settings).packets.is_empty());
+
+    // Tới t=1010 tự mua bánh tiếp bình thường.
+    assert_eq!(
+        runner.tick(1010, &world.ctx(), &settings).packets,
+        vec![build_buy_item(3, 1337, 0), build_client_input(&["1000"])]
+    );
+}
+
+#[test]
+fn gop_parallel_ruby_box_ignores_duplicate_ruby_errors_and_cancels_on_drain() {
+    let mut world = World::new();
+    world.item(1581, 20);
+    let mut settings = ToolSettings::default();
+    settings.auto_dung_nhanh.follow_banh = true;
+    settings.auto_gop.run_tab = 1;
+    settings.auto_gop.auto_chat_mua_nhieu = false;
+    settings.auto_gop.pipeline_buy_banh_hn = true;
+    settings.auto_gop.delay_buy_banh_ms = 520;
+    settings.auto_gop.delay_use_banh_ms = 5;
+    settings.auto_gop.use_banh_batch_size = 2;
+    settings.auto_gop.auto_use_ruby_box_banh = true;
+    settings.auto_gop.ruby_box_use_quantity_banh = 10;
+    settings.auto_gop.parallel_ruby_box_banh = true;
+    settings.auto_gop.stop_condition_banh = 2;
+    settings.auto_gop.target_item_count_banh = 500;
+
+    let mut runner = AutoRunner::new(AutoKind::AutoGop, &settings).unwrap();
+    runner.tick(0, &world.ctx(), &settings);
+    runner.tick(1, &world.ctx(), &settings);
+    runner.on_event(2, &world.ctx(), AutoEvent::Menu(&menu(92, &["Cửa hàng"])), &settings);
+    let mut items = shop();
+    items.tabs[0].items[0].as_mut().unwrap().template_id = 1337;
+    runner.on_event(3, &world.ctx(), AutoEvent::Shop(&items), &settings);
+    runner.on_event(10, &world.ctx(), AutoEvent::Info("Bạn không đủ hồng ngọc"), &settings);
+
+    let mut total_use_1581 = 0usize;
+    total_use_1581 += runner.tick(15, &world.ctx(), &settings).packets.len();
+    total_use_1581 += runner.tick(20, &world.ctx(), &settings).packets.len();
+    // Server xác nhận đã dùng 4 rương -> còn 6 rương cần dùng.
+    world.item(1581, 16);
+    total_use_1581 += runner.tick(25, &world.ctx(), &settings).packets.len();
+
+    // Tới t=1010: vẫn còn rương đang mở song song -> cùng 1 nhịp tick bắn cả mua bánh lẫn dùng rương 1581!
+    let concurrent = runner.tick(1010, &world.ctx(), &settings);
+    assert_eq!(
+        concurrent.packets,
+        vec![
+            build_buy_item(3, 1337, 0),
+            build_client_input(&["1000"]),
+            build_use_item(0, 1, 0, -1),
+            build_use_item(0, 1, 0, -1),
+        ]
+    );
+    total_use_1581 += 2;
+
+    // Lượt mua ở t=1010 bị báo thiếu HN lần nữa khi refill_left > 0 -> không được reset lại 10.
+    runner.on_event(1015, &world.ctx(), AutoEvent::Info("Bạn không đủ hồng ngọc"), &settings);
+    world.item(1581, 12);
+    total_use_1581 += runner.tick(1020, &world.ctx(), &settings).packets.len();
+    assert_eq!(total_use_1581, 10);
+    assert!(runner.tick(1025, &world.ctx(), &settings).packets.is_empty());
+
+    // Bắt đầu đợt refill thứ 2 (còn 12 rương, nạp 10), nhưng bánh đạt mốc 500 -> hủy refill ngay, chuyển sang Drain ăn bánh 1337.
+    world.item(1581, 10);
+    assert!(runner.tick(1030, &world.ctx(), &settings).packets.is_empty());
+    runner.on_event(2020, &world.ctx(), AutoEvent::Info("Bạn không đủ hồng ngọc"), &settings);
+    assert_eq!(runner.tick(2025, &world.ctx(), &settings).packets.len(), 2);
+
+    world.item(1337, 500);
+    // Đủ delay_buy_banh_ms từ t=1010 -> chuyển Drain, không bắn thêm 1581.
+    let to_drain = runner.tick(2030, &world.ctx(), &settings);
+    assert!(to_drain.packets.is_empty());
+    assert!(!to_drain.stopped);
+    assert!(matches!(
+        &to_drain.status,
+        AutoRunStatus::Running { step, .. } if step == "Tab 1 / Dùng bánh đạt mốc"
+    ));
+
+    let drain_use = runner.tick(2035, &world.ctx(), &settings);
+    assert_eq!(drain_use.packets, vec![build_use_item(0, 1, 0, -1); 2]);
+}
+
+#[test]
+fn gop_parallel_ruby_box_handles_empty_boxes_and_non_pipelined_buy() {
+    let mut world = World::new();
+    world.item(1581, 1);
+    let mut settings = ToolSettings::default();
+    settings.auto_dung_nhanh.follow_banh = true;
+    settings.auto_gop.run_tab = 1;
+    settings.auto_gop.auto_chat_mua_nhieu = false;
+    settings.auto_gop.pipeline_buy_banh_hn = false;
+    settings.auto_gop.delay_buy_banh_ms = 520;
+    settings.auto_gop.delay_use_banh_ms = 5;
+    settings.auto_gop.use_banh_batch_size = 1;
+    settings.auto_gop.auto_use_ruby_box_banh = true;
+    settings.auto_gop.ruby_box_use_quantity_banh = 5;
+    settings.auto_gop.parallel_ruby_box_banh = true;
+    settings.auto_gop.stop_condition_banh = 1;
+    settings.auto_gop.target_batches_banh = 0;
+
+    let mut runner = AutoRunner::new(AutoKind::AutoGop, &settings).unwrap();
+    runner.tick(0, &world.ctx(), &settings);
+    runner.tick(1, &world.ctx(), &settings);
+    runner.on_event(2, &world.ctx(), AutoEvent::Menu(&menu(92, &["Cửa hàng"])), &settings);
+    let mut items = shop();
+    items.tabs[0].items[0].as_mut().unwrap().template_id = 1337;
+    assert_eq!(
+        runner.on_event(3, &world.ctx(), AutoEvent::Shop(&items), &settings).packets,
+        vec![build_buy_item(3, 1337, 0)]
+    );
+
+    // Server báo thiếu HN ngay khi đang ở Phase::Input.
+    runner.on_event(10, &world.ctx(), AutoEvent::Info("Bạn không đủ hồng ngọc"), &settings);
+    assert_eq!(runner.tick(15, &world.ctx(), &settings).packets, vec![build_use_item(0, 1, 0, -1)]);
+
+    // Hết rương (về 0) -> nhánh refill tự dừng, tới t=1010 vẫn mua nốt số HN còn lại.
+    world.item(1581, 0);
+    assert!(runner.tick(20, &world.ctx(), &settings).packets.is_empty());
+    assert_eq!(runner.tick(1010, &world.ctx(), &settings).packets, vec![build_buy_item(3, 1337, 0)]);
+
+    // Lại báo thiếu HN khi rương đã 0 -> dừng sạch.
+    let stop_out = runner.on_event(1020, &world.ctx(), AutoEvent::Info("Bạn không đủ hồng ngọc"), &settings);
+    assert!(stop_out.stopped);
+    assert!(stop_out.packets.is_empty());
+}

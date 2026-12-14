@@ -3,8 +3,8 @@
 use nro_protocol::{build_use_item, BagItem, Message};
 
 use crate::{
-    AutoDungNhanhConfig, AutoKind, AutoRunStatus, FarmQuaiTelemetry, SanBossTelemetry,
-    TrichXuatTelemetry,
+    AutoDungNhanhConfig, AutoKind, AutoRunStatus, DragonWishCompleted, FarmQuaiTelemetry,
+    RongThanTelemetry, SanBossTelemetry, TrichXuatTelemetry,
 };
 
 #[derive(Debug, Default)]
@@ -17,6 +17,10 @@ pub struct AutoTickOutput {
     pub san_boss_stats: Option<SanBossTelemetry>,
     pub trich_xuat_stats: Option<TrichXuatTelemetry>,
     pub farm_quai_stats: Option<FarmQuaiTelemetry>,
+    pub rong_than_stats: Option<RongThanTelemetry>,
+    pub dragon_cooldown_secs: Option<u64>,
+    pub dragon_sleep_secs: Option<u64>,
+    pub dragon_wish_completed: Option<DragonWishCompleted>,
 }
 
 #[derive(Debug, Clone)]

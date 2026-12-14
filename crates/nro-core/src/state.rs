@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 
 use chrono::{DateTime, Local};
 use nro_autos::{
-    AutoRunStatus, FarmQuaiTelemetry, SanBossTelemetry, ToolSettings, TrichXuatTelemetry,
+    AutoRunStatus, DragonWishCompleted, FarmQuaiTelemetry, RongThanTelemetry, SanBossTelemetry,
+    ToolSettings, TrichXuatTelemetry,
 };
 use nro_protocol::{
     ActiveItemTime, BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry,
@@ -29,6 +30,10 @@ pub enum ConnectionStatus {
     ReconnectWaiting {
         remaining_secs: u64,
     },
+    DragonWaiting {
+        remaining_secs: u64,
+        login_in_secs: u64,
+    },
     Error(String),
 }
 
@@ -51,6 +56,18 @@ impl ConnectionStatus {
                     "Đợi reconnect {:02}:{:02}",
                     remaining_secs / 60,
                     remaining_secs % 60
+                )
+            }
+            ConnectionStatus::DragonWaiting {
+                remaining_secs,
+                login_in_secs,
+            } => {
+                format!(
+                    "Chờ Rồng {:02}:{:02} (login {:02}:{:02})",
+                    remaining_secs / 60,
+                    remaining_secs % 60,
+                    login_in_secs / 60,
+                    login_in_secs % 60
                 )
             }
             ConnectionStatus::Error(msg) => format!("Lỗi: {msg}"),
@@ -203,6 +220,8 @@ pub struct AccountSnapshot {
     pub trich_xuat_stats: TrichXuatTelemetry,
     #[serde(default)]
     pub farm_quai_stats: FarmQuaiTelemetry,
+    #[serde(default)]
+    pub rong_than_stats: RongThanTelemetry,
     #[serde(skip)]
     pub map_chars: Vec<MapCharEntry>,
     #[serde(skip)]
@@ -244,6 +263,12 @@ pub struct AccountSnapshot {
     pub last_capsule_maps: Vec<CapsuleDestination>,
     #[serde(skip)]
     pub bag_seq: u64,
+    #[serde(skip)]
+    pub(crate) pending_dragon_sleep_secs: Option<u64>,
+    #[serde(skip)]
+    pub(crate) pending_dragon_cooldown_secs: Option<u64>,
+    #[serde(skip)]
+    pub(crate) pending_dragon_wish: Option<DragonWishCompleted>,
 }
 
 impl AccountSnapshot {
@@ -292,6 +317,7 @@ impl AccountSnapshot {
             san_boss_stats: SanBossTelemetry::default(),
             trich_xuat_stats: TrichXuatTelemetry::default(),
             farm_quai_stats: FarmQuaiTelemetry::default(),
+            rong_than_stats: RongThanTelemetry::default(),
             map_chars: Vec::new(),
             mobs: Vec::new(),
             waypoints: Vec::new(),
@@ -314,6 +340,9 @@ impl AccountSnapshot {
             capsule_seq: 0,
             last_capsule_maps: Vec::new(),
             bag_seq: 0,
+            pending_dragon_sleep_secs: None,
+            pending_dragon_cooldown_secs: None,
+            pending_dragon_wish: None,
         }
     }
 

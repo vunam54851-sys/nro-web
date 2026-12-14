@@ -1,29 +1,384 @@
 <!doctype html>
 <html lang="vi">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101822"><meta name="description" content="NRO Control: quản lý tài khoản và Auto trên máy chủ của bạn.">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090d14">
+  <meta name="description" content="NRO Control: quản lý tài khoản và Auto trên máy chủ của bạn.">
   <title>NRO Control · Dashboard</title>
-  <link rel="stylesheet" href="./styles.css"><script src="./config.js"></script><script type="module" src="./app.mjs"></script>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./config.js"></script>
+  <script type="module" src="./app.mjs"></script>
 </head>
 <body>
   <section id="login-view" class="login-shell">
-    <div class="login-story"><a class="brand" href="./"><span class="brand-mark">N</span><span>NRO <b>CONTROL</b></span></a><div><p class="eyebrow">KHÔNG GIAN ĐIỀU KHIỂN CỦA BẠN</p><h1>Mọi tài khoản.<br>Một điểm điều khiển.</h1><p class="story-copy">Theo dõi trạng thái, quản lý cấu hình và giữ Auto hoạt động trên máy chủ — ngay cả khi bạn đóng trình duyệt.</p><div class="story-lines"><span>Đồng bộ trực tiếp</span><span>Preset dùng chung</span><span>Tự khôi phục kết nối</span></div></div><p class="muted">NRO Rust · Web Control Center</p></div>
-    <form id="login-form" class="login-card"><p class="eyebrow">DASHBOARD RIÊNG TƯ</p><h2>Chào mừng trở lại</h2><p class="muted">Đăng nhập tài khoản quản trị để bắt đầu.</p><label>Tên đăng nhập<input id="login-user" name="username" autocomplete="username" required maxlength="64" autofocus></label><label>Mật khẩu<input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256"></label><p id="login-error" class="error-text" role="alert"></p><button class="primary" type="submit">Đăng nhập dashboard</button><p class="login-note">Tài khoản quản trị được tạo bằng lệnh thiết lập trên máy chủ.</p></form>
+    <div class="login-story">
+      <a class="brand" href="./">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 6.5v11L12 22l8-4.5v-11L12 2z"></path>
+            <path d="M9 15.5V8.5l6 7v-7"></path>
+          </svg>
+        </span>
+        <span class="brand-text">NRO <b>CONTROL</b></span>
+      </a>
+
+      <div class="login-hero">
+        <p class="eyebrow">KHÔNG GIAN ĐIỀU KHIỂN RUST WORKER</p>
+        <h1>Mọi tài khoản.<br>Một điểm điều khiển.</h1>
+        <p class="story-copy">Theo dõi trạng thái thời gian thực, quản lý cấu hình đa tầng và giữ các luồng Auto hoạt động bền bỉ trên máy chủ — ngay cả khi bạn đóng trình duyệt.</p>
+        <div class="story-features">
+          <div class="story-feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
+            </span>
+            <div>
+              <strong>Đồng bộ trực tiếp</strong>
+              <span>WebSocket realtime từ backend Rust</span>
+            </div>
+          </div>
+          <div class="story-feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect></svg>
+            </span>
+            <div>
+              <strong>Preset dùng chung</strong>
+              <span>Áp dụng cấu hình nhanh cho hàng loạt acc</span>
+            </div>
+          </div>
+          <div class="story-feature">
+            <span class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>
+            </span>
+            <div>
+              <strong>Tự khôi phục kết nối</strong>
+              <span>Giữ nguyên tiến độ và vòng Auto khi reconnect</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <p class="muted story-foot">NRO Rust · Web Control Center</p>
+    </div>
+
+    <div class="login-card-wrap">
+      <form id="login-form" class="login-card">
+        <p class="eyebrow">DASHBOARD RIÊNG TƯ</p>
+        <h2>Chào mừng trở lại</h2>
+        <p class="muted">Đăng nhập tài khoản quản trị để điều khiển các worker.</p>
+        <label class="field-label">
+          <span>Tên đăng nhập</span>
+          <input id="login-user" name="username" autocomplete="username" required maxlength="64" autofocus placeholder="admin">
+        </label>
+        <label class="field-label">
+          <span>Mật khẩu</span>
+          <div class="password-field">
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="••••••••••••">
+            <button id="toggle-password" type="button" class="password-toggle" aria-label="Hiện mật khẩu" aria-pressed="false" title="Hiện / ẩn mật khẩu">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+            </button>
+          </div>
+        </label>
+        <p id="login-error" class="error-text" role="alert"></p>
+        <button class="primary" type="submit">Đăng nhập dashboard</button>
+        <p class="login-note">Tài khoản quản trị được tạo bằng lệnh thiết lập trên máy chủ.</p>
+      </form>
+    </div>
   </section>
+
   <div id="app-view" class="app-shell" hidden>
-    <aside class="sidebar"><a class="brand" href="./"><span class="brand-mark">N</span><span>NRO <b>CONTROL</b></span></a><div class="workspace-label">KHÔNG GIAN LÀM VIỆC</div><nav><button class="nav-item active" data-nav="dashboard"><span class="nav-icon">▦</span>Tài khoản<span id="nav-count" class="nav-count">0</span></button><button class="nav-item" data-nav="trade"><span class="nav-icon">⇄</span>Auto giao dịch</button><button class="nav-item" data-nav="sanboss"><span class="nav-icon">⚔</span>Auto săn boss</button><button class="nav-item" data-nav="trichxuat"><span class="nav-icon">✦</span>Auto trích xuất TT</button><button class="nav-item" data-nav="farmquai"><span class="nav-icon">⚡</span>Auto farm quái</button><button class="nav-item" data-nav="presets"><span class="nav-icon">≡</span>Preset cấu hình</button><button class="nav-item" data-nav="servers"><span class="nav-icon">▤</span>Máy chủ game</button><button class="nav-item" data-nav="guide"><span class="nav-icon">?</span>Hướng dẫn</button></nav><div class="sidebar-bottom"><div class="server-badge"><span id="connection-dot" class="status-dot"></span><span id="connection-text">Đang kết nối…</span></div><p>Auto chạy trên backend.<br>Đóng tab vẫn tiếp tục.</p><button id="logout" class="logout">Đăng xuất <span id="owner-name"></span></button></div></aside>
-    <main class="main-content"><header class="page-header"><div><p class="eyebrow">CONTROL CENTER</p><h1>Tài khoản &amp; Auto</h1><p class="muted">Trạng thái trực tiếp từ máy chủ của bạn.</p></div><button id="add-account" class="primary">＋ Thêm tài khoản</button></header>
-      <section class="metrics" aria-label="Tổng quan"><article><span>Trực tuyến</span><strong id="metric-online">0<span>/ 0</span></strong><small>tài khoản kết nối</small></article><article><span>Auto đang chạy</span><strong id="metric-running">0</strong><small>đang thực hiện tác vụ</small></article><article><span>Tạm dừng</span><strong id="metric-paused">0</strong><small>đang chờ khôi phục / dữ liệu</small></article><article class="metric-ruby"><span>Rương Hồng Ngọc</span><strong id="metric-ruby">0</strong><small>vật phẩm 1581 trong túi</small></article><article class="metric-coupon"><span>Phiếu Giảm Giá</span><strong id="metric-coupon">0</strong><small>vật phẩm 459 trong túi</small></article></section>
-      <div id="dashboard-view" class="workspace-grid"><section class="accounts-panel panel"><div class="panel-top"><h2>Danh sách tài khoản <span id="account-count" class="count-chip">0</span></h2><input id="search" class="search" placeholder="Tìm tài khoản…" aria-label="Tìm tài khoản"></div><div class="filters" id="filters"><button data-filter="all" class="active">Tất cả</button><button data-filter="online">Online</button><button data-filter="running">Đang chạy</button><button data-filter="paused">Tạm dừng</button><button data-filter="error">Chết / Lỗi</button><button data-filter="offline">Offline</button></div><div class="bulk-toolbar"><span id="selected-count">0 đã tick</span><button data-bulk="connect">Kết nối</button><button data-bulk="disconnect">Ngắt</button><select id="bulk-auto" aria-label="Loại Auto hàng loạt"><option value="AutoDungNhanh">Dùng Nhanh</option><option value="AutoMuaNhieu">Mua Nhiều</option><option value="AutoGop">Gộp</option><option value="NpcMenuHelper">NPC Menu</option><option value="AutoSanBoss">Săn Boss</option><option value="AutoTrichXuat">Trích Xuất TT</option><option value="AutoFarmQuai">Farm Quái</option></select><button data-bulk="start" class="accent-text">Chạy Auto</button><button data-bulk="stop">Dừng</button><button data-bulk="delete" class="danger-text">Xóa</button></div><div class="table-scroll"><table class="accounts-table"><thead><tr><th><input id="check-all" type="checkbox" aria-label="Tick tất cả tài khoản đang hiển thị"></th><th>TÀI KHOẢN / NHÂN VẬT</th><th>TRẠNG THÁI</th><th>HP / KI</th><th>MAP · KHU</th><th>TÚI</th><th>1581 / 459</th></tr></thead><tbody id="account-rows"></tbody></table><div id="accounts-empty" class="empty-state"><div class="empty-symbol">＋</div><h3>Bắt đầu với tài khoản đầu tiên</h3><p>Thêm tài khoản game, chọn server và áp dụng preset của bạn.</p><button id="add-first" class="primary">Thêm tài khoản</button></div><p id="no-results" class="empty-message" hidden>Không có tài khoản phù hợp bộ lọc.</p></div><footer class="table-footer"><span id="visible-count">0 tài khoản</span><span>Chọn một dòng để xem chi tiết</span></footer></section>
-      <aside id="detail-panel" class="detail-panel panel"><div id="detail-empty" class="detail-empty"><span class="empty-symbol">▤</span><h2>Một góc nhìn đầy đủ</h2><p>Chọn tài khoản để xem trạng thái, chỉnh Auto, mở NPC và theo dõi log.</p></div><div id="detail-active" hidden><header class="detail-heading"><div><p id="detail-server" class="eyebrow"></p><h2 id="detail-title"></h2></div><div class="detail-heading-actions"><button id="edit-account" class="icon-button" title="Sửa tài khoản">Sửa</button><button id="delete-account" class="icon-button danger-text" title="Xóa tài khoản">Xóa</button></div></header><div id="detail-status" class="detail-status"></div><nav id="detail-tabs" class="tabs"><button data-tab="overview" class="active">Tổng quan</button><button data-tab="settings">Cài đặt</button><button data-tab="bag">Túi</button><button data-tab="npc">NPC / Shop</button><button data-tab="log">Log</button></nav><div id="detail-content" class="detail-content"></div></div></aside></div>
+    <aside class="sidebar">
+      <a class="brand" href="./">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 6.5v11L12 22l8-4.5v-11L12 2z"></path>
+            <path d="M9 15.5V8.5l6 7v-7"></path>
+          </svg>
+        </span>
+        <span class="brand-text">NRO <b>CONTROL</b></span>
+      </a>
+
+      <div class="sidebar-nav-groups">
+        <div class="nav-group">
+          <div class="workspace-label">TỔNG QUAN</div>
+          <nav aria-label="Điều hướng chính">
+            <button class="nav-item active" data-nav="dashboard">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect></svg>
+              <span>Tài khoản</span>
+              <span id="nav-count" class="nav-count">0</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="nav-group">
+          <div class="workspace-label">TỰ ĐỘNG HÓA</div>
+          <nav aria-label="Điều hướng Auto">
+            <button class="nav-item" data-nav="trade">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 16V4m0 0L3 8m4-4l4 4"></path><path d="M17 8v12m0 0l4-4m-4 4l-4-4"></path></svg>
+              <span>Auto giao dịch</span>
+            </button>
+            <button class="nav-item" data-nav="sanboss">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 3v4M12 17v4M3 12h4M17 12h4"></path><circle cx="12" cy="12" r="2"></circle></svg>
+              <span>Auto săn boss</span>
+            </button>
+            <button class="nav-item" data-nav="trichxuat">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 4.9L19 9.8l-5.1 1.9L12 16.6l-1.9-4.9L5 9.8l5.1-1.9L12 3z"></path><path d="M5 19l.9 2.1L8 22l-2.1.9L5 25l-.9-2.1L2 22l2.1-.9L5 19z" transform="translate(0 -3) scale(.75)"></path></svg>
+              <span>Auto trích xuất TT</span>
+            </button>
+            <button class="nav-item" data-nav="farmquai">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"></path></svg>
+              <span>Auto farm quái</span>
+            </button>
+            <button class="nav-item" data-nav="rongthan">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7l1.4 3.4 3.6.3-2.8 2.3.9 3.5L12 14.6 8.9 16.5l.9-3.5-2.8-2.3 3.6-.3z"></path></svg>
+              <span>Auto gọi Rồng Thần</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="nav-group">
+          <div class="workspace-label">QUẢN TRỊ</div>
+          <nav aria-label="Cấu hình hệ thống">
+            <button class="nav-item" data-nav="presets">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="17" x2="20" y2="17"></line><circle cx="9" cy="7" r="2" fill="currentColor"></circle><circle cx="15" cy="12" r="2" fill="currentColor"></circle><circle cx="11" cy="17" r="2" fill="currentColor"></circle></svg>
+              <span>Preset cấu hình</span>
+            </button>
+            <button class="nav-item" data-nav="servers">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"></rect><rect x="3" y="14" width="18" height="6" rx="1.5"></rect><circle cx="7" cy="7" r="1" fill="currentColor"></circle><circle cx="7" cy="17" r="1" fill="currentColor"></circle></svg>
+              <span>Máy chủ game</span>
+            </button>
+            <button class="nav-item" data-nav="guide">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M9.5 9a2.5 2.5 0 0 1 4.9.8c0 1.7-2.4 2.2-2.4 3.7"></path><circle cx="12" cy="17.2" r=".8" fill="currentColor"></circle></svg>
+              <span>Hướng dẫn</span>
+            </button>
+          </nav>
+        </div>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div class="server-badge">
+          <span id="connection-dot" class="status-dot"></span>
+          <span id="connection-text">Đang kết nối…</span>
+        </div>
+        <p class="sidebar-hint">Auto chạy trên backend.<br>Đóng tab vẫn tiếp tục.</p>
+        <div class="sidebar-actions">
+          <button id="theme-toggle" type="button" class="theme-toggle" title="Đổi giao diện Sáng / Tối">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg>
+            <span id="theme-label">Giao diện sáng</span>
+          </button>
+          <button id="logout" class="logout">
+            <span>Đăng xuất</span>
+            <span id="owner-name" class="owner-name"></span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="page-header">
+        <div>
+          <p id="page-eyebrow" class="eyebrow">CONTROL CENTER</p>
+          <h1 id="page-title">Tài khoản &amp; Auto</h1>
+          <p id="page-subtitle" class="muted">Trạng thái trực tiếp từ các Rust worker trên máy chủ của bạn.</p>
+        </div>
+        <div class="page-header-actions">
+          <button id="transfer-btn" type="button" class="btn-secondary">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+            <span>Import / Export JSON</span>
+          </button>
+          <button id="add-account" class="primary">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            <span>Thêm tài khoản</span>
+          </button>
+        </div>
+      </header>
+
+      <section id="metrics-bar" class="metrics" aria-label="Tổng quan">
+        <article class="metric-card metric-online">
+          <div class="metric-head">
+            <span>Trực tuyến</span>
+            <span class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"></path><path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path><circle cx="12" cy="19" r="1" fill="currentColor"></circle></svg>
+            </span>
+          </div>
+          <strong id="metric-online">0<span>/ 0</span></strong>
+          <small>tài khoản kết nối</small>
+        </article>
+        <article class="metric-card metric-running">
+          <div class="metric-head">
+            <span>Auto đang chạy</span>
+            <span class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+            </span>
+          </div>
+          <strong id="metric-running">0</strong>
+          <small>đang thực hiện tác vụ</small>
+        </article>
+        <article class="metric-card metric-paused">
+          <div class="metric-head">
+            <span>Tạm dừng</span>
+            <span class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
+            </span>
+          </div>
+          <strong id="metric-paused">0</strong>
+          <small>đang chờ khôi phục / dữ liệu</small>
+        </article>
+        <article class="metric-card metric-ruby">
+          <div class="metric-head">
+            <span>Rương Hồng Ngọc</span>
+            <span class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12l4 6-10 12L2 9z"></path><path d="M2 9h20"></path></svg>
+            </span>
+          </div>
+          <strong id="metric-ruby">0</strong>
+          <small>vật phẩm 1581 trong túi</small>
+        </article>
+        <article class="metric-card metric-coupon">
+          <div class="metric-head">
+            <span>Phiếu Giảm Giá</span>
+            <span class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 0 0 4v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 0 0-4V7z"></path><path d="M13 5v14"></path></svg>
+            </span>
+          </div>
+          <strong id="metric-coupon">0</strong>
+          <small>vật phẩm 459 trong túi</small>
+        </article>
+      </section>
+
+      <div id="dashboard-view" class="workspace-grid">
+        <section class="accounts-panel panel">
+          <div class="panel-top">
+            <h2>Danh sách tài khoản <span id="account-count" class="count-chip">0</span></h2>
+            <div class="search-box">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+              <input id="search" class="search" placeholder="Tìm tài khoản…" aria-label="Tìm tài khoản">
+              <kbd class="kbd-hint" aria-hidden="true">/</kbd>
+            </div>
+          </div>
+
+          <div class="filters" id="filters">
+            <button data-filter="all" class="active">Tất cả <span class="filter-count" data-filter-count="all">0</span></button>
+            <button data-filter="online">Online <span class="filter-count" data-filter-count="online">0</span></button>
+            <button data-filter="running">Đang chạy <span class="filter-count" data-filter-count="running">0</span></button>
+            <button data-filter="paused">Tạm dừng <span class="filter-count" data-filter-count="paused">0</span></button>
+            <button data-filter="error">Chết / Lỗi <span class="filter-count" data-filter-count="error">0</span></button>
+            <button data-filter="offline">Offline <span class="filter-count" data-filter-count="offline">0</span></button>
+          </div>
+
+          <div id="bulk-toolbar" class="bulk-toolbar">
+            <span id="selected-count" class="selected-pill">0 đã tick</span>
+            <div class="bulk-group">
+              <button data-bulk="connect" class="btn-sm">Kết nối</button>
+              <button data-bulk="disconnect" class="btn-sm">Ngắt</button>
+            </div>
+            <div class="bulk-group">
+              <select id="bulk-auto" aria-label="Loại Auto hàng loạt">
+                <option value="AutoDungNhanh">Dùng Nhanh</option>
+                <option value="AutoMuaNhieu">Mua Nhiều</option>
+                <option value="AutoGop">Gộp</option>
+                <option value="NpcMenuHelper">NPC Menu</option>
+                <option value="AutoSanBoss">Săn Boss</option>
+                <option value="AutoTrichXuat">Trích Xuất TT</option>
+                <option value="AutoFarmQuai">Farm Quái</option>
+                <option value="AutoRongThan">Gọi Rồng Thần</option>
+              </select>
+              <button data-bulk="start" class="btn-sm accent-text">Chạy Auto</button>
+              <button data-bulk="stop" class="btn-sm">Dừng</button>
+            </div>
+            <button data-bulk="delete" class="btn-sm danger-text">Xóa</button>
+          </div>
+
+          <div class="table-scroll">
+            <table class="accounts-table">
+              <thead>
+                <tr>
+                  <th><input id="check-all" type="checkbox" aria-label="Tick tất cả tài khoản đang hiển thị"></th>
+                  <th>TÀI KHOẢN / NHÂN VẬT</th>
+                  <th>TRẠNG THÁI</th>
+                  <th>HP / KI</th>
+                  <th>MAP · KHU</th>
+                  <th>TÚI</th>
+                  <th>1581 / 459</th>
+                </tr>
+              </thead>
+              <tbody id="account-rows"></tbody>
+            </table>
+
+            <div id="accounts-empty" class="empty-state">
+              <div class="empty-symbol" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+              </div>
+              <h3>Bắt đầu với tài khoản đầu tiên</h3>
+              <p>Thêm tài khoản game, chọn server và áp dụng preset cấu hình của bạn.</p>
+              <button id="add-first" class="primary">Thêm tài khoản</button>
+            </div>
+
+            <p id="no-results" class="empty-message" hidden>Không có tài khoản phù hợp bộ lọc hoặc từ khóa tìm kiếm.</p>
+          </div>
+
+          <footer class="table-footer">
+            <span id="visible-count">0 tài khoản</span>
+            <span>Chọn một dòng để xem chi tiết · Nhấn / để tìm nhanh</span>
+          </footer>
+        </section>
+
+        <aside id="detail-panel" class="detail-panel panel">
+          <div id="detail-empty" class="detail-empty">
+            <span class="empty-symbol" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line></svg>
+            </span>
+            <h2>Một góc nhìn đầy đủ</h2>
+            <p>Chọn tài khoản bên trái để xem thông số nhân vật, chỉnh Auto, mở NPC / Shop và theo dõi log thời gian thực.</p>
+          </div>
+
+          <div id="detail-active" hidden>
+            <header class="detail-heading">
+              <div>
+                <p id="detail-server" class="eyebrow"></p>
+                <h2 id="detail-title"></h2>
+              </div>
+              <div class="detail-heading-actions">
+                <button id="edit-account" class="icon-button" title="Sửa tài khoản">Sửa</button>
+                <button id="delete-account" class="icon-button danger-text" title="Xóa tài khoản">Xóa</button>
+              </div>
+            </header>
+            <div id="detail-status" class="detail-status"></div>
+            <nav id="detail-tabs" class="tabs">
+              <button data-tab="overview" class="active">Tổng quan</button>
+              <button data-tab="settings">Cài đặt</button>
+              <button data-tab="bag">Túi</button>
+              <button data-tab="npc">NPC / Shop</button>
+              <button data-tab="log">Log</button>
+            </nav>
+            <div id="detail-content" class="detail-content"></div>
+          </div>
+        </aside>
+      </div>
+
       <section id="trade-view" class="panel trade-shell" hidden></section>
       <section id="sanboss-view" class="panel sanboss-shell" hidden></section>
       <section id="trichxuat-view" class="panel sanboss-shell" hidden></section>
       <section id="farmquai-view" class="panel sanboss-shell" hidden></section>
-      <footer class="page-footer"><span>NRO Control · Rust workers</span><span id="last-update">Đang chờ dữ liệu</span></footer>
+      <section id="rongthan-view" class="panel sanboss-shell" hidden></section>
+
+      <footer class="page-footer">
+        <span>NRO Control · Rust workers</span>
+        <span id="last-update">Đang chờ dữ liệu</span>
+      </footer>
     </main>
   </div>
-  <dialog id="dialog"><div class="dialog-header"><h2 id="dialog-title"></h2><button id="dialog-close" class="icon-button" aria-label="Đóng">✕</button></div><div id="dialog-content"></div></dialog>
+
+  <dialog id="dialog">
+    <div class="dialog-header">
+      <h2 id="dialog-title"></h2>
+      <button id="dialog-close" class="icon-button" aria-label="Đóng">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+    <div id="dialog-content"></div>
+  </dialog>
+
   <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
-</body></html>
+</body>
+</html>

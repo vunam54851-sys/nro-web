@@ -1,4 +1,23 @@
-export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss', AutoTrichXuat: 'Trích Xuất TT', AutoFarmQuai: 'Farm Quái' };
+export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss', AutoTrichXuat: 'Trích Xuất TT', AutoFarmQuai: 'Farm Quái', AutoRongThan: 'Gọi Rồng Thần' };
+export const DRAGON_VILLAGE_PRESETS = [
+  { map_id: 7, map_name: 'Làng Mori' },
+  { map_id: 0, map_name: 'Làng Aru' },
+  { map_id: 14, map_name: 'Làng Kakarot' },
+  { map_id: 5, map_name: 'Đảo Kamê' },
+  { map_id: 9, map_name: 'Thị trấn Moori' },
+  { map_id: 16, map_name: 'Làng Plant' },
+];
+export const DRAGON_WISH_OPTIONS = [
+  ['KhiVan20', '+20 Khí Vận (Panel B)'],
+  ['GiauCo2TyVang', 'Giàu có +2 Tỷ Vàng (Panel A)'],
+  ['GangTayLen1Cap', 'Găng tay đang mang lên 1 cấp (Panel A)'],
+  ['ChiMangGoc2Pct', 'Chí mạng Gốc +2% (Panel A)'],
+  ['ThayChieu23DeTu', 'Thay Chiêu 2-3 Đệ tử (Panel A)'],
+  ['DepTraiNhatVuTru', 'Đẹp trai nhất Vũ trụ (Panel B)'],
+  ['ThayChieu4DeTu', 'Thay Chiêu 4 Đệ tử (Panel B)'],
+  ['SucManhTiemNang2Ty', '+2 Tỷ Sức mạnh và tiềm năng (Panel B)'],
+  ['GangTayDeLen1Cap', 'Găng tay đệ đang mang lên 1 cấp (Panel B)'],
+];
 export const ITEM_BOSS_DETECTOR_NORMAL = 1296;
 export const ITEM_BOSS_DETECTOR_VIP = 1728;
 export const clone = value => structuredClone(value);
@@ -161,6 +180,10 @@ export function isFarmQuaiActive(autoStatus) {
   const tag = autoTag(autoStatus);
   return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoFarmQuai';
 }
+export function isRongThanActive(autoStatus) {
+  const tag = autoTag(autoStatus);
+  return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoRongThan';
+}
 export function captureFarmQuaiLocation(draft, detail) {
   if (!canCaptureLocation(detail)) throw new Error('Cần acc Online với dữ liệu Map, Khu và tọa độ (X, Y) hợp lệ');
   Object.assign(draft.auto_farm_quai, {
@@ -295,4 +318,36 @@ export function toggleDisconnectOnHaoTai(settings, enabled) {
     settings.auto_san_boss.skip_hao_tai = false;
   }
   return settings;
+}
+export function filterCounts(accounts = []) {
+  const counts = { all: 0, online: 0, running: 0, paused: 0, error: 0, offline: 0 };
+  for (const a of accounts || []) {
+    counts.all++;
+    const tag = autoTag(a.auto_status);
+    if (a.online) {
+      counts.online++;
+      if (tag === 'Running') counts.running++;
+    } else {
+      counts.offline++;
+    }
+    if (tag === 'Paused') counts.paused++;
+    if (a.is_dead || stateTag(a.connection) === 'Error') counts.error++;
+  }
+  return counts;
+}
+export function hpPercent(current, max) {
+  const c = Number(current);
+  const m = Number(max);
+  if (!Number.isFinite(c) || !Number.isFinite(m) || m <= 0 || c <= 0) return 0;
+  if (c >= m) return 100;
+  return Math.max(0, Math.min(100, Math.round((c / m) * 100)));
+}
+export function statusTone(account) {
+  if (!account) return 'neutral';
+  const conn = stateTag(account.connection);
+  const auto = autoTag(account.auto_status);
+  if (account.is_dead || conn === 'Error') return 'bad';
+  if (account.online && auto !== 'Paused') return 'good';
+  if (account.online || ['Connecting', 'Reconnecting', 'ReconnectWaiting', 'DragonWaiting', 'Waiting'].includes(conn)) return 'wait';
+  return 'neutral';
 }

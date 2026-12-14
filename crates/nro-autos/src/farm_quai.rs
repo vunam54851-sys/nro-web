@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 
 use nro_protocol::{
-    build_attack_mobs, build_char_move, build_pick_item, build_request_change_zone,
-    build_select_skill, build_use_item, is_pean_item_id, MapMobEntry, Message, SkillInfo,
+    build_attack_mobs, build_char_move, build_open_ui_zone, build_pick_item,
+    build_request_change_zone, build_select_skill, build_use_item, is_pean_item_id, MapMobEntry,
+    Message, SkillInfo, ZoneInfo,
 };
 
 use crate::automation::{AutoContext, AutoEvent};
@@ -19,12 +20,23 @@ use crate::{
 
 const BOSS_DODGE_COOLDOWN_MS: u64 = 2_500;
 const ZONE_RETURN_RETRY_MS: u64 = 3_000;
+const ZONE_LIST_TIMEOUT_MS: u64 = 1_500;
+const PLAYER_DODGE_SCAN_COOLDOWN_MS: u64 = 8_000;
+const ZONE_SWITCH_COOLDOWN_MS: u64 = 3_000;
+const RECENT_BOSS_ZONE_TTL_MS: u64 = 25_000;
 const MAX_ZONE_RETURN_ATTEMPTS: u8 = 5;
 const PEAN_COOLDOWN_MS: u64 = 1_500;
 const PICK_ITEM_RETRY_MS: u64 = 1_500;
 const ITEM_USE_PACING_MS: u64 = 250;
 const ITEM_MISSING_RECHECK_MS: u64 = 5_000;
 const MAX_ZONE_ID: i8 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZoneScanReason {
+    BossDodge,
+    AvoidPlayers,
+    ReturnSavedZone,
+}
 
 #[derive(Debug, Clone)]
 struct ResolvedSkill {
@@ -50,9 +62,14 @@ pub struct FarmQuaiRunner {
     skill_next_ready: HashMap<i8, u64>,
     last_attack_ms: u64,
 
-    // Boss dodge & saved-zone state
+    // Boss dodge, empty-zone & saved-zone state
     dodged_boss_in_map: bool,
+    settled_zone_in_map: bool,
     last_boss_dodge_ms: u64,
+    last_zone_switch_ms: u64,
+    last_zone_scan_ms: u64,
+    pending_zone_scan: Option<(ZoneScanReason, u64)>,
+    recent_boss_zones: HashMap<i8, u64>,
     zone_return_attempts: u8,
     last_zone_return_ms: u64,
 
@@ -86,7 +103,12 @@ impl FarmQuaiRunner {
             skill_next_ready: HashMap::new(),
             last_attack_ms: 0,
             dodged_boss_in_map: false,
+            settled_zone_in_map: false,
             last_boss_dodge_ms: 0,
+            last_zone_switch_ms: 0,
+            last_zone_scan_ms: 0,
+            pending_zone_scan: None,
+            recent_boss_zones: HashMap::new(),
             zone_return_attempts: 0,
             last_zone_return_ms: 0,
             last_pean_ms: 0,
@@ -102,14 +124,20 @@ impl FarmQuaiRunner {
     pub fn sync_config(&mut self, cfg: &AutoFarmQuaiConfig) {
         let map_changed = self.cfg.saved_map_id != cfg.saved_map_id;
         let zone_changed = self.cfg.saved_zone_id != cfg.saved_zone_id;
+        let prefer_changed = self.cfg.prefer_empty_zone != cfg.prefer_empty_zone;
         self.cfg = cfg.clone();
         if map_changed {
             self.xmap.reset(cfg.saved_map_id);
             self.dodged_boss_in_map = false;
+            self.settled_zone_in_map = false;
+            self.pending_zone_scan = None;
+            self.recent_boss_zones.clear();
             self.zone_return_attempts = 0;
         }
-        if zone_changed {
+        if zone_changed || prefer_changed {
             self.dodged_boss_in_map = false;
+            self.settled_zone_in_map = false;
+            self.pending_zone_scan = None;
             self.zone_return_attempts = 0;
         }
     }
@@ -127,6 +155,9 @@ impl FarmQuaiRunner {
         self.current_skill = None;
         self.pick_attempts.clear();
         self.xmap.reset(self.cfg.saved_map_id);
+        self.pending_zone_scan = None;
+        self.settled_zone_in_map = false;
+        self.recent_boss_zones.clear();
         self.zone_return_attempts = 0;
         if self.cfg.item_auto_enabled && self.cfg.item_reuse_on_reconnect {
             self.pending_reconnect_item_check = true;
@@ -137,9 +168,12 @@ impl FarmQuaiRunner {
     pub fn on_map_changed(&mut self, new_map_id: u8) {
         self.target_mob_id = None;
         self.pick_attempts.clear();
+        self.pending_zone_scan = None;
         self.xmap.on_map_changed(new_map_id);
         if new_map_id != self.cfg.saved_map_id {
             self.dodged_boss_in_map = false;
+            self.settled_zone_in_map = false;
+            self.recent_boss_zones.clear();
             self.zone_return_attempts = 0;
         }
     }
@@ -216,6 +250,92 @@ impl FarmQuaiRunner {
             }
         }
         None
+    }
+
+    /// Đếm số người chơi thật khác trong khu hiện tại (bỏ qua bản thân, đệ tử có char_id < 0 và Boss).
+    fn other_players_in_zone(ctx: &AutoContext<'_>) -> usize {
+        ctx.map_chars
+            .iter()
+            .filter(|ch| ch.char_id > 0 && ch.char_id != ctx.char_id && ch.type_pk != 5)
+            .count()
+    }
+
+    /// Chọn khu trống hoặc ít người nhất từ danh sách khu (cmd 29).
+    /// - `BossDodge`: bắt buộc rời khu hiện tại, ưu tiên khu chưa có boss gần đây, chưa đầy, ít người nhất.
+    /// - `AvoidPlayers`: so sánh số người chơi KHÁC (`candidate.num_players` vs `current.num_players - 1`);
+    ///   chỉ đổi nếu tìm được khu ít người hơn hẳn để tránh đổi khu vòng lặp.
+    /// - `ReturnSavedZone`: ưu tiên `saved_zone_id` nếu khu đó đang trống (0 người); ngược lại chọn khu trống/ít người nhất.
+    fn pick_best_zone(
+        zones: &[ZoneInfo],
+        current_zone_id: i8,
+        reason: ZoneScanReason,
+        saved_zone_id: i8,
+        recent_boss_zones: &HashMap<i8, u64>,
+        now: u64,
+    ) -> Option<ZoneInfo> {
+        let is_available = |z: &ZoneInfo| z.max_players == 0 || z.num_players < z.max_players;
+        let is_recent_boss = |z: &ZoneInfo| {
+            recent_boss_zones
+                .get(&z.zone_id)
+                .is_some_and(|&t| now.saturating_sub(t) < RECENT_BOSS_ZONE_TTL_MS)
+        };
+
+        let current_other_players = zones
+            .iter()
+            .find(|z| z.zone_id == current_zone_id)
+            .map(|z| z.num_players.saturating_sub(1))
+            .unwrap_or(u8::MAX);
+
+        match reason {
+            ZoneScanReason::BossDodge => zones
+                .iter()
+                .filter(|z| z.zone_id != current_zone_id && is_available(z))
+                .min_by_key(|z| (is_recent_boss(z), z.num_players, z.zone_id))
+                .cloned(),
+            ZoneScanReason::ReturnSavedZone => {
+                if saved_zone_id >= 0 {
+                    if saved_zone_id == current_zone_id && current_other_players == 0 {
+                        return None;
+                    }
+                    if let Some(saved) = zones.iter().find(|z| {
+                        z.zone_id == saved_zone_id
+                            && is_available(z)
+                            && !is_recent_boss(z)
+                            && z.num_players == 0
+                    }) {
+                        return Some(saved.clone());
+                    }
+                }
+                if current_other_players == 0 {
+                    return None;
+                }
+                zones
+                    .iter()
+                    .filter(|z| {
+                        z.zone_id != current_zone_id
+                            && is_available(z)
+                            && !is_recent_boss(z)
+                            && z.num_players < current_other_players
+                    })
+                    .min_by_key(|z| (z.num_players, z.zone_id))
+                    .cloned()
+            }
+            ZoneScanReason::AvoidPlayers => {
+                if current_other_players == 0 {
+                    return None;
+                }
+                zones
+                    .iter()
+                    .filter(|z| {
+                        z.zone_id != current_zone_id
+                            && is_available(z)
+                            && !is_recent_boss(z)
+                            && z.num_players < current_other_players
+                    })
+                    .min_by_key(|z| (z.num_players, z.zone_id))
+                    .cloned()
+            }
+        }
     }
 
     fn pick_target_mob<'a>(&self, ctx: &'a AutoContext<'a>) -> Option<&'a MapMobEntry> {
@@ -476,14 +596,47 @@ impl FarmQuaiRunner {
             return self.make_output(now, ctx, packets, logs);
         }
 
-        // 4. Tự chuyển khu khi có Boss (và ở lại khu mới farm tiếp)
+        // Dọn cache khu có boss đã hết hạn
+        self.recent_boss_zones
+            .retain(|_, &mut t| now.saturating_sub(t) < RECENT_BOSS_ZONE_TTL_MS);
+
+        // 4. Tự chuyển khu khi có Boss (ưu tiên khu trống / ít người nhất nếu bật)
         if self.cfg.switch_zone_on_boss {
             if let Some(boss_name) = Self::has_boss_in_zone(ctx) {
+                self.recent_boss_zones.insert(ctx.zone_id, now);
                 self.state_label = format!("Phát hiện {boss_name} -> né sang khu khác");
-                if now.saturating_sub(self.last_boss_dodge_ms) >= BOSS_DODGE_COOLDOWN_MS {
+                if self.cfg.prefer_empty_zone {
+                    if let Some((ZoneScanReason::BossDodge, req_at)) = self.pending_zone_scan {
+                        if now.saturating_sub(req_at) >= ZONE_LIST_TIMEOUT_MS {
+                            // Server không phản hồi danh sách khu -> fallback đổi khu +1
+                            self.pending_zone_scan = None;
+                            let next_zone = (ctx.zone_id.max(0) + 1) % MAX_ZONE_ID;
+                            self.last_boss_dodge_ms = now;
+                            self.last_zone_switch_ms = now;
+                            self.dodged_boss_in_map = true;
+                            self.settled_zone_in_map = true;
+                            self.boss_dodges += 1;
+                            self.target_mob_id = None;
+                            packets.push(build_request_change_zone(next_zone, -1));
+                            logs.push(format!(
+                                "Né Boss ({boss_name}) tại khu {} -> chuyển sang khu {next_zone} (timeout ds khu)",
+                                ctx.zone_id
+                            ));
+                        }
+                    } else if self.last_boss_dodge_ms == 0
+                        || now.saturating_sub(self.last_boss_dodge_ms) >= BOSS_DODGE_COOLDOWN_MS
+                    {
+                        self.pending_zone_scan = Some((ZoneScanReason::BossDodge, now));
+                        packets.push(build_open_ui_zone());
+                        self.state_label =
+                            format!("Phát hiện {boss_name} -> tìm khu trống / ít người...");
+                    }
+                } else if now.saturating_sub(self.last_boss_dodge_ms) >= BOSS_DODGE_COOLDOWN_MS {
                     let next_zone = (ctx.zone_id.max(0) + 1) % MAX_ZONE_ID;
                     self.last_boss_dodge_ms = now;
+                    self.last_zone_switch_ms = now;
                     self.dodged_boss_in_map = true;
+                    self.settled_zone_in_map = true;
                     self.boss_dodges += 1;
                     self.target_mob_id = None;
                     packets.push(build_request_change_zone(next_zone, -1));
@@ -496,16 +649,34 @@ impl FarmQuaiRunner {
             }
         }
 
-        // 5. Nếu đã về đúng map đã lưu và chưa từng né boss ở map này -> chuyển về khu đã lưu (nếu có)
+        // 5. Nếu đã về đúng map đã lưu và chưa chọn khu ổn định ở map này -> về khu đã lưu (hoặc khu trống/ít người nhất)
         if self.cfg.return_to_saved_map
             && !self.dodged_boss_in_map
+            && !self.settled_zone_in_map
             && self.cfg.saved_zone_id >= 0
             && ctx.zone_id != self.cfg.saved_zone_id
             && self.zone_return_attempts < MAX_ZONE_RETURN_ATTEMPTS
         {
+            if self.cfg.prefer_empty_zone {
+                if let Some((ZoneScanReason::ReturnSavedZone, req_at)) = self.pending_zone_scan {
+                    if now.saturating_sub(req_at) >= ZONE_LIST_TIMEOUT_MS {
+                        self.pending_zone_scan = None;
+                    }
+                } else if self.last_zone_return_ms == 0
+                    || now.saturating_sub(self.last_zone_return_ms) >= ZONE_RETURN_RETRY_MS
+                {
+                    self.last_zone_return_ms = now;
+                    self.zone_return_attempts += 1;
+                    self.pending_zone_scan = Some((ZoneScanReason::ReturnSavedZone, now));
+                    packets.push(build_open_ui_zone());
+                }
+                self.state_label = "Đang tìm khu trống / ít người...".into();
+                return self.make_output(now, ctx, packets, logs);
+            }
             self.state_label = format!("Đang về khu {} đã lưu...", self.cfg.saved_zone_id);
             if now.saturating_sub(self.last_zone_return_ms) >= ZONE_RETURN_RETRY_MS {
                 self.last_zone_return_ms = now;
+                self.last_zone_switch_ms = now;
                 self.zone_return_attempts += 1;
                 packets.push(build_request_change_zone(self.cfg.saved_zone_id, -1));
                 logs.push(format!(
@@ -517,6 +688,27 @@ impl FarmQuaiRunner {
                 ));
             }
             return self.make_output(now, ctx, packets, logs);
+        }
+
+        // 5.5. Chủ động quét khu trống / ít người nhất khi khu hiện tại có người chơi khác (chạy nền, không gián đoạn đánh quái)
+        if self.cfg.prefer_empty_zone {
+            if let Some((_, req_at)) = self.pending_zone_scan {
+                if now.saturating_sub(req_at) >= ZONE_LIST_TIMEOUT_MS {
+                    self.pending_zone_scan = None;
+                }
+            }
+            let other_players = Self::other_players_in_zone(ctx);
+            if other_players > 0
+                && self.pending_zone_scan.is_none()
+                && (self.last_zone_switch_ms == 0
+                    || now.saturating_sub(self.last_zone_switch_ms) >= ZONE_SWITCH_COOLDOWN_MS)
+                && (self.last_zone_scan_ms == 0
+                    || now.saturating_sub(self.last_zone_scan_ms) >= PLAYER_DODGE_SCAN_COOLDOWN_MS)
+            {
+                self.pending_zone_scan = Some((ZoneScanReason::AvoidPlayers, now));
+                self.last_zone_scan_ms = now;
+                packets.push(build_open_ui_zone());
+            }
         }
 
         // 6. Tự nhặt đồ (đồ của mình + đồ tự do)
@@ -621,6 +813,95 @@ impl FarmQuaiRunner {
                     logs.push(l);
                 }
                 packets.extend(step.packets);
+            }
+            AutoEvent::ZoneList(zones) => {
+                if let Some((reason, _)) = self.pending_zone_scan.take() {
+                    let best = Self::pick_best_zone(
+                        zones,
+                        ctx.zone_id,
+                        reason,
+                        self.cfg.saved_zone_id,
+                        &self.recent_boss_zones,
+                        now,
+                    );
+                    match (reason, best) {
+                        (ZoneScanReason::BossDodge, Some(z)) => {
+                            self.last_boss_dodge_ms = now;
+                            self.last_zone_switch_ms = now;
+                            self.last_zone_scan_ms = 0;
+                            self.dodged_boss_in_map = true;
+                            self.settled_zone_in_map = true;
+                            self.boss_dodges += 1;
+                            self.target_mob_id = None;
+                            packets.push(build_request_change_zone(z.zone_id, -1));
+                            self.state_label = format!(
+                                "Né Boss -> sang khu {} ({}/{} người)",
+                                z.zone_id, z.num_players, z.max_players
+                            );
+                            logs.push(format!(
+                                "Né Boss tại khu {} -> chuyển sang khu {} ({}/{} người)",
+                                ctx.zone_id, z.zone_id, z.num_players, z.max_players
+                            ));
+                        }
+                        (ZoneScanReason::BossDodge, None) => {
+                            if zones.len() != 1 {
+                                let next_zone = (ctx.zone_id.max(0) + 1) % MAX_ZONE_ID;
+                                self.last_boss_dodge_ms = now;
+                                self.last_zone_switch_ms = now;
+                                self.last_zone_scan_ms = 0;
+                                self.dodged_boss_in_map = true;
+                                self.settled_zone_in_map = true;
+                                self.boss_dodges += 1;
+                                self.target_mob_id = None;
+                                packets.push(build_request_change_zone(next_zone, -1));
+                                logs.push(format!(
+                                    "Né Boss tại khu {} -> không còn khu trống, chuyển sang khu {next_zone}",
+                                    ctx.zone_id
+                                ));
+                            }
+                        }
+                        (ZoneScanReason::AvoidPlayers, Some(z)) => {
+                            self.last_zone_switch_ms = now;
+                            self.last_zone_scan_ms = 0;
+                            self.settled_zone_in_map = true;
+                            self.target_mob_id = None;
+                            packets.push(build_request_change_zone(z.zone_id, -1));
+                            self.state_label = format!(
+                                "Khu có người -> sang khu {} ({}/{} người)",
+                                z.zone_id, z.num_players, z.max_players
+                            );
+                            logs.push(format!(
+                                "Khu {} có người -> chuyển sang khu {} ({}/{} người)",
+                                ctx.zone_id, z.zone_id, z.num_players, z.max_players
+                            ));
+                        }
+                        (ZoneScanReason::AvoidPlayers, None) => {
+                            self.last_zone_scan_ms = now;
+                            self.settled_zone_in_map = true;
+                        }
+                        (ZoneScanReason::ReturnSavedZone, Some(z)) => {
+                            self.last_zone_switch_ms = now;
+                            self.last_zone_scan_ms = 0;
+                            self.settled_zone_in_map = true;
+                            self.target_mob_id = None;
+                            packets.push(build_request_change_zone(z.zone_id, -1));
+                            self.state_label = format!(
+                                "Chọn khu {} ({}/{} người)",
+                                z.zone_id, z.num_players, z.max_players
+                            );
+                            logs.push(format!(
+                                "Chuyển sang khu {} ({}/{} người) tại {}",
+                                z.zone_id,
+                                z.num_players,
+                                z.max_players,
+                                map_name_by_id(ctx.map_id)
+                            ));
+                        }
+                        (ZoneScanReason::ReturnSavedZone, None) => {
+                            self.settled_zone_in_map = true;
+                        }
+                    }
+                }
             }
             AutoEvent::MobDied { mob_id } => {
                 self.killed_count += 1;
@@ -746,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn boss_in_zone_triggers_zone_switch_and_stays_in_new_zone() {
+    fn boss_in_zone_legacy_mode_switches_to_next_zone_and_stays() {
         let skills = vec![skill(17, "Liên hoàn", 330, 60)];
         let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
         let boss = vec![MapCharEntry {
@@ -763,6 +1044,7 @@ mod tests {
         }];
         let mut cfg = AutoFarmQuaiConfig::default();
         cfg.switch_zone_on_boss = true;
+        cfg.prefer_empty_zone = false;
         cfg.return_to_saved_map = true;
         cfg.saved_map_id = 81;
         cfg.saved_zone_id = 5;
@@ -781,6 +1063,182 @@ mod tests {
         let out2 = runner.tick(6000, &ctx_safe);
         assert!(out2.packets.iter().any(|p| p.cmd == 54));
         assert!(!out2.packets.iter().any(|p| p.cmd == 21));
+    }
+
+    fn zone(zone_id: i8, num_players: u8, max_players: u8) -> ZoneInfo {
+        ZoneInfo {
+            zone_id,
+            pts: 0,
+            num_players,
+            max_players,
+        }
+    }
+
+    fn player(char_id: i32, name: &str) -> MapCharEntry {
+        MapCharEntry {
+            char_id,
+            clan_id: -1,
+            name: name.into(),
+            hp: 50_000,
+            hp_full: 50_000,
+            x: 350,
+            y: 336,
+            type_pk: 0,
+            is_dead: false,
+            is_invisible: false,
+        }
+    }
+
+    #[test]
+    fn boss_in_zone_prefers_empty_or_least_crowded_zone_from_zone_list() {
+        let skills = vec![skill(17, "Liên hoàn", 330, 60)];
+        let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
+        let boss = vec![MapCharEntry {
+            char_id: -999,
+            clan_id: -1,
+            name: "Broly".into(),
+            hp: 1_000_000,
+            hp_full: 1_000_000,
+            x: 400,
+            y: 336,
+            type_pk: 5,
+            is_dead: false,
+            is_invisible: false,
+        }];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.switch_zone_on_boss = true;
+        cfg.prefer_empty_zone = true;
+        cfg.return_to_saved_map = true;
+        cfg.saved_map_id = 81;
+        cfg.saved_zone_id = 5;
+        let mut runner = FarmQuaiRunner::new(cfg);
+
+        // Boss in zone 5 -> requests zone list (cmd 29)
+        let ctx_boss = base_ctx(&[], &mobs, &boss, &[], &skills);
+        let out = runner.tick(5_000, &ctx_boss);
+        assert_eq!(out.packets.len(), 1);
+        assert_eq!(out.packets[0].cmd, 29);
+
+        // Server returns zone list: zone 6 has 3 players, zone 7 is full (15/15), zone 9 is empty (0/15)
+        let zones = vec![
+            zone(5, 1, 15),
+            zone(6, 3, 15),
+            zone(7, 15, 15),
+            zone(8, 1, 15),
+            zone(9, 0, 15),
+        ];
+        let out_switch = runner.on_event(5_100, &ctx_boss, AutoEvent::ZoneList(&zones));
+        assert_eq!(out_switch.packets.len(), 1);
+        assert_eq!(out_switch.packets[0].cmd, 21);
+        assert_eq!(out_switch.packets[0].reader().read_i8().unwrap(), 9);
+
+        // Now in zone 9 with no boss & no other players -> stays in zone 9 and farms
+        let mut ctx_safe = base_ctx(&[], &mobs, &[], &[], &skills);
+        ctx_safe.zone_id = 9;
+        let out2 = runner.tick(6_000, &ctx_safe);
+        assert!(out2.packets.iter().any(|p| p.cmd == 54));
+        assert!(!out2.packets.iter().any(|p| p.cmd == 21));
+    }
+
+    #[test]
+    fn boss_dodge_falls_back_to_next_zone_on_zone_list_timeout() {
+        let skills = vec![skill(17, "Liên hoàn", 330, 60)];
+        let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
+        let boss = vec![MapCharEntry {
+            char_id: -999,
+            clan_id: -1,
+            name: "Broly".into(),
+            hp: 1_000_000,
+            hp_full: 1_000_000,
+            x: 400,
+            y: 336,
+            type_pk: 5,
+            is_dead: false,
+            is_invisible: false,
+        }];
+        let mut runner = FarmQuaiRunner::new(AutoFarmQuaiConfig::default());
+        let ctx_boss = base_ctx(&[], &mobs, &boss, &[], &skills);
+
+        let out1 = runner.tick(5_000, &ctx_boss);
+        assert_eq!(out1.packets[0].cmd, 29);
+
+        // Before timeout -> waits
+        let out_wait = runner.tick(6_000, &ctx_boss);
+        assert!(out_wait.packets.is_empty());
+
+        // After 1.5s timeout -> falls back to zone 6
+        let out_fb = runner.tick(6_600, &ctx_boss);
+        assert_eq!(out_fb.packets.len(), 1);
+        assert_eq!(out_fb.packets[0].cmd, 21);
+        assert_eq!(out_fb.packets[0].reader().read_i8().unwrap(), 6);
+    }
+
+    #[test]
+    fn avoids_other_players_and_ignores_own_pet_without_ping_pong() {
+        let skills = vec![skill(17, "Liên hoàn", 330, 60)];
+        let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
+        let mut runner = FarmQuaiRunner::new(AutoFarmQuaiConfig::default());
+
+        // Own pet (char_id < 0) should NOT trigger player avoidance (Wait: char_id < 0 is boss if not dead, so test with no other real player)
+        let own_char = vec![player(1841, "Me")];
+        let ctx_alone = base_ctx(&[], &mobs, &own_char, &[], &skills);
+        let out_alone = runner.tick(5_000, &ctx_alone);
+        assert!(!out_alone.packets.iter().any(|p| p.cmd == 29));
+        assert!(out_alone.packets.iter().any(|p| p.cmd == 54));
+
+        // Another real player enters zone 5 -> triggers background cmd 29 while still attacking
+        let other = vec![player(9001, "Stranger")];
+        let ctx_crowded = base_ctx(&[], &mobs, &other, &[], &skills);
+        let out_scan = runner.tick(5_500, &ctx_crowded);
+        assert!(out_scan.packets.iter().any(|p| p.cmd == 29));
+        assert!(out_scan.packets.iter().any(|p| p.cmd == 54));
+
+        // Case 1: All other zones also have >= 1 player (zone 5 has 2 = us + 1 other -> other_in_current = 1)
+        // Must STAY in zone 5 (no cmd 21) to avoid ping-pong!
+        let tied_zones = vec![zone(5, 2, 15), zone(6, 1, 15), zone(7, 2, 15)];
+        let out_stay = runner.on_event(5_600, &ctx_crowded, AutoEvent::ZoneList(&tied_zones));
+        assert!(!out_stay.packets.iter().any(|p| p.cmd == 21));
+
+        // Cooldown prevents immediate re-scan
+        let out_cd = runner.tick(8_000, &ctx_crowded);
+        assert!(!out_cd.packets.iter().any(|p| p.cmd == 29));
+
+        // After 8s cooldown, scan again -> zone 3 is now empty (0/15) -> switches to zone 3!
+        let out_scan2 = runner.tick(14_000, &ctx_crowded);
+        assert!(out_scan2.packets.iter().any(|p| p.cmd == 29));
+        let better_zones = vec![zone(3, 0, 15), zone(5, 2, 15), zone(6, 1, 15)];
+        let out_switch = runner.on_event(14_100, &ctx_crowded, AutoEvent::ZoneList(&better_zones));
+        assert_eq!(out_switch.packets.len(), 1);
+        assert_eq!(out_switch.packets[0].cmd, 21);
+        assert_eq!(out_switch.packets[0].reader().read_i8().unwrap(), 3);
+    }
+
+    #[test]
+    fn return_to_saved_map_prefers_empty_zone_when_saved_zone_has_players() {
+        let skills = vec![skill(17, "Liên hoàn", 330, 60)];
+        let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.return_to_saved_map = true;
+        cfg.prefer_empty_zone = true;
+        cfg.saved_map_id = 81;
+        cfg.saved_zone_id = 5;
+        let mut runner = FarmQuaiRunner::new(cfg);
+
+        // Arrived in map 81, currently in zone 0 (with 1 other player)
+        let other = vec![player(9001, "Stranger")];
+        let mut ctx = base_ctx(&[], &mobs, &other, &[], &skills);
+        ctx.zone_id = 0;
+
+        let out = runner.tick(5_000, &ctx);
+        assert_eq!(out.packets.len(), 1);
+        assert_eq!(out.packets[0].cmd, 29);
+
+        // Saved zone 5 has 2 players, zone 8 is empty -> should choose zone 8!
+        let zones = vec![zone(0, 2, 15), zone(5, 2, 15), zone(8, 0, 15)];
+        let out_pick = runner.on_event(5_100, &ctx, AutoEvent::ZoneList(&zones));
+        assert_eq!(out_pick.packets.len(), 1);
+        assert_eq!(out_pick.packets[0].cmd, 21);
+        assert_eq!(out_pick.packets[0].reader().read_i8().unwrap(), 8);
     }
 
     #[test]

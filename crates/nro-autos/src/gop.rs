@@ -39,6 +39,8 @@ pub struct GopRunner {
     points: Option<i64>,
     refill_left: u64,
     in_flight: u64,
+    refill_at: u64,
+    buy_backoff_until: u64,
     pending_use: Option<(i32, i64, u64)>,
     enable_attempts: u8,
     resume_bulk_until: Option<u64>,
@@ -95,6 +97,8 @@ impl GopRunner {
             points: None,
             refill_left: 0,
             in_flight: 0,
+            refill_at: 0,
+            buy_backoff_until: 0,
             pending_use: None,
             enable_attempts: 0,
             resume_bulk_until: None,
@@ -115,10 +119,13 @@ impl GopRunner {
             self.phase = Phase::Open;
         }
         self.resume_bulk_until = None;
+        self.buy_backoff_until = 0;
         self.points = None;
     }
     pub fn resume(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
         self.at = now;
+        self.refill_at = now;
+        self.buy_backoff_until = 0;
         self.retries = 0;
         self.enable_attempts = 0;
         self.in_flight = 0;
@@ -174,35 +181,65 @@ impl GopRunner {
         }
         .clamp(50, 60_000) as u64
     }
+    fn is_parallel_refill_active(&self) -> bool {
+        self.tab == 1
+            && self.cfg.parallel_ruby_box_banh
+            && self.refill_left > 0
+            && !matches!(
+                self.phase,
+                Phase::Refill | Phase::Drain | Phase::Transition | Phase::Done
+            )
+    }
+    fn cancel_refill(&mut self) {
+        self.refill_left = 0;
+        self.in_flight = 0;
+        self.buy_backoff_until = 0;
+        if matches!(self.pending_use, Some((1581, _, _))) {
+            self.pending_use = None;
+        }
+    }
     fn output(&self, packets: Vec<Message>) -> AutoTickOutput {
+        let parallel = self.is_parallel_refill_active();
         let phase = match self.phase {
             Phase::Start | Phase::Open => "Chuẩn bị",
             Phase::Root => "Chờ menu NPC",
             Phase::Choices => "Chờ menu đổi",
             Phase::Shop => "Chờ cửa hàng",
+            Phase::Input if parallel => "Chờ ô nhập + Dùng Rương HN song song",
             Phase::Input => "Chờ ô nhập số lượng",
             Phase::HnUse => "Chờ HN vào túi để dùng",
+            Phase::Cooldown if parallel => "Mua Bánh + Dùng Rương HN song song",
             Phase::Cooldown => "Chờ đợt tiếp theo",
             Phase::Drain => "Dùng bánh đạt mốc",
             Phase::Refill => "Dùng Rương HN tiếp tài nguyên",
             Phase::Transition => "Chờ chuyển tab",
             Phase::Done => "Đã dừng",
         };
-        running(
-            AutoKind::AutoGop,
-            format!("Tab {} / {phase}", self.tab),
+        let progress = if self.refill_left > 0 {
+            format!(
+                "Vòng {} | Đã gửi {} đợt ở tab này | Còn {} Rương HN",
+                self.loops, self.batches, self.refill_left
+            )
+        } else {
             format!(
                 "Vòng {} | Đã gửi {} đợt ở tab này",
                 self.loops, self.batches
-            ),
+            )
+        };
+        running(
+            AutoKind::AutoGop,
+            format!("Tab {} / {phase}", self.tab),
+            progress,
             packets,
         )
     }
     fn stop(&mut self, reason: impl Into<String>) -> AutoTickOutput {
+        self.cancel_refill();
         self.phase = Phase::Done;
         stopped(AutoKind::AutoGop, reason)
     }
     fn schedule(&mut self, now: u64, tab: u8, delay: i32) -> AutoTickOutput {
+        self.cancel_refill();
         self.next_tab = tab;
         self.wait_ms = delay.clamp(50, 60_000) as u64;
         self.phase = Phase::Transition;
@@ -224,6 +261,7 @@ impl GopRunner {
         self.schedule(now, self.queue[0], self.cfg.delay_between_tabs_ms)
     }
     fn complete(&mut self, now: u64) -> AutoTickOutput {
+        self.cancel_refill();
         if self.cfg.run_tab != 0 {
             return self.stop(format!("Đã hoàn tất Tab {}", self.tab));
         }
@@ -274,13 +312,12 @@ impl GopRunner {
         self.schedule(now, target as u8, delay)
     }
     fn start_tab(&mut self, now: u64, tab: u8, ctx: &AutoContext<'_>) -> AutoTickOutput {
+        self.cancel_refill();
         self.tab = tab;
         self.batches = 0;
         self.retries = 0;
         self.points = None;
         self.buy_type = 3;
-        self.pending_use = None;
-        self.in_flight = 0;
         if tab == 1
             && self.cfg.stop_condition_banh == 2
             && ctx.count(self.cfg.target_item_id_banh)
@@ -368,6 +405,59 @@ impl GopRunner {
     fn pipelined_use_mode(&self) -> bool {
         self.cfg.delay_use_banh_ms < 50 || self.cfg.use_banh_batch_size > 1
     }
+    fn step_parallel_refill(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        pipelined: bool,
+    ) -> Vec<Message> {
+        if !self.is_parallel_refill_active() || !matches!(self.phase, Phase::Cooldown | Phase::Input)
+        {
+            return vec![];
+        }
+        if self.cfg.stop_condition_banh == 2
+            && ctx.count(self.cfg.target_item_id_banh)
+                >= i64::from(self.cfg.target_item_count_banh.max(1))
+        {
+            self.cancel_refill();
+            return vec![];
+        }
+        if now.saturating_sub(self.refill_at) < self.cfg.delay_use_banh_ms.clamp(5, 60_000) as u64
+        {
+            return vec![];
+        }
+        if !pipelined && self.pending_use.is_some() {
+            return vec![];
+        }
+        self.refill_at = now;
+        let count = ctx.count(1581);
+        if count <= 0 {
+            self.cancel_refill();
+            return vec![];
+        }
+        let budget = if pipelined {
+            self.refill_left.saturating_sub(self.in_flight)
+        } else {
+            self.refill_left
+        };
+        if budget == 0 {
+            return vec![];
+        }
+        if let Some(packet) = ctx.use_item(1581) {
+            let batch = (self.cfg.use_banh_batch_size.clamp(1, 4) as u64)
+                .min(count as u64)
+                .min(budget) as usize;
+            if self.pending_use.is_none() {
+                self.pending_use = Some((1581, count, now));
+            }
+            if pipelined {
+                self.in_flight = self.in_flight.saturating_add(batch as u64);
+            }
+            return vec![packet; batch];
+        }
+        self.cancel_refill();
+        vec![]
+    }
 
     pub fn tick(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
         if let Some(until) = self.resume_bulk_until {
@@ -379,8 +469,10 @@ impl GopRunner {
         let pipelined = self.pipelined_use_mode();
         if let Some((id, before, at)) = self.pending_use {
             let current = ctx.count(id);
+            let is_refill_use =
+                self.phase == Phase::Refill || (self.is_parallel_refill_active() && id == 1581);
             if current < before {
-                if self.phase == Phase::Refill {
+                if is_refill_use {
                     let used = (before - current) as u64;
                     self.refill_left = self.refill_left.saturating_sub(used);
                     self.in_flight = self.in_flight.saturating_sub(used);
@@ -388,8 +480,7 @@ impl GopRunner {
                 self.progress = true;
                 if pipelined
                     && current > 0
-                    && (self.phase == Phase::Drain
-                        || (self.phase == Phase::Refill && self.refill_left > 0))
+                    && (self.phase == Phase::Drain || (is_refill_use && self.refill_left > 0))
                 {
                     self.pending_use = Some((id, current, now));
                 } else {
@@ -397,8 +488,11 @@ impl GopRunner {
                     self.in_flight = 0;
                 }
             } else if now.saturating_sub(at) >= 3500 {
-                return self.stop("Không nhận được cập nhật hành trang sau khi dùng vật phẩm; dừng để tránh gửi lặp.");
-            } else if !pipelined {
+                if matches!(self.phase, Phase::Drain | Phase::Refill) {
+                    return self.stop("Không nhận được cập nhật hành trang sau khi dùng vật phẩm; dừng để tránh gửi lặp.");
+                }
+                self.cancel_refill();
+            } else if !pipelined && matches!(self.phase, Phase::Drain | Phase::Refill) {
                 return self.output(vec![]);
             }
         }
@@ -523,6 +617,7 @@ impl GopRunner {
                     && ctx.count(self.cfg.target_item_id_banh)
                         >= i64::from(self.cfg.target_item_count_banh.max(1))
                 {
+                    self.cancel_refill();
                     self.phase = Phase::Drain;
                     self.at = now;
                     return self.output(vec![]);
@@ -530,10 +625,20 @@ impl GopRunner {
                 if self.tab == 4 && ctx.count(1583) < i64::from(self.cfg.batch_qty_zeno) {
                     return self.route(now, self.cfg.route_target_when_lack_zeno);
                 }
-                if self.tab == 1 || self.tab == 2 {
+                if self.tab == 1 {
+                    if now >= self.buy_backoff_until {
+                        let mut out = self.buy(now);
+                        if !out.stopped {
+                            let mut extra = self.step_parallel_refill(now, ctx, pipelined);
+                            out.packets.append(&mut extra);
+                        }
+                        return out;
+                    }
+                } else if self.tab == 2 {
                     return self.buy(now);
+                } else {
+                    return self.open(now, ctx);
                 }
-                return self.open(now, ctx);
             }
             Phase::Root | Phase::Choices | Phase::Shop | Phase::Input
                 if now.saturating_sub(self.at) >= 3500 =>
@@ -550,12 +655,13 @@ impl GopRunner {
             Phase::Done => return self.stop("Đã dừng Auto Gộp"),
             _ => {}
         }
-        self.output(vec![])
+        let packets = self.step_parallel_refill(now, ctx, pipelined);
+        self.output(packets)
     }
     pub fn on_event(
         &mut self,
         now: u64,
-        _ctx: &AutoContext<'_>,
+        ctx: &AutoContext<'_>,
         event: AutoEvent<'_>,
     ) -> AutoTickOutput {
         match event {
@@ -665,6 +771,16 @@ impl GopRunner {
                     }
                     return self.output(vec![build_chat("muanhieu")]);
                 }
+                if self.is_parallel_refill_active() {
+                    let lower = normalized(text);
+                    if lower.contains("đạt giới hạn")
+                        || lower.contains("vượt quá giới hạn")
+                        || lower.contains("tối đa")
+                    {
+                        self.cancel_refill();
+                        return self.output(vec![]);
+                    }
+                }
                 if resource_error(text)
                     && !matches!(self.phase, Phase::Transition | Phase::Start | Phase::Done)
                 {
@@ -672,12 +788,35 @@ impl GopRunner {
                         && normalized(text).contains("không đủ hồng ngọc")
                         && self.cfg.auto_use_ruby_box_banh
                         && self.follow_banh
-                        && self.phase != Phase::Refill
                     {
-                        self.refill_left = self.cfg.ruby_box_use_quantity_banh.max(1) as u64;
-                        self.phase = Phase::Refill;
-                        self.at = now;
-                        return self.output(vec![]);
+                        if self.cfg.parallel_ruby_box_banh {
+                            if self.phase == Phase::Drain {
+                                return self.output(vec![]);
+                            }
+                            if self.refill_left == 0 {
+                                if ctx.count(1581) <= 0 {
+                                    return self.stop("Hết Rương Hồng Ngọc khi tiếp tài nguyên Tab Bánh");
+                                }
+                                self.refill_left =
+                                    self.cfg.ruby_box_use_quantity_banh.max(1) as u64;
+                                self.in_flight = 0;
+                                self.pending_use = None;
+                                self.refill_at = now;
+                            }
+                            self.buy_backoff_until = now.saturating_add(1000);
+                            if self.phase == Phase::Input {
+                                self.phase = Phase::Cooldown;
+                                self.at = now;
+                            }
+                            return self.output(vec![]);
+                        }
+                        if self.phase != Phase::Refill {
+                            self.refill_left = self.cfg.ruby_box_use_quantity_banh.max(1) as u64;
+                            self.in_flight = 0;
+                            self.phase = Phase::Refill;
+                            self.at = now;
+                            return self.output(vec![]);
+                        }
                     }
                     return match self.tab {
                         2 if self.cfg.enable_routing_hn

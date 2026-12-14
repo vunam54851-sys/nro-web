@@ -1,13 +1,14 @@
 //! Quản lý tập trung nhiều `AccountWorker` chạy song song trong 1 `tokio` runtime.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use nro_autos::{AutoKind, ToolSettings};
 use tokio::sync::{mpsc, watch};
 
 use crate::config_store::{AccountConfig, AppConfigStore, ServerEndpoint};
 use crate::state::AccountSnapshot;
-use crate::worker::spawn_account_worker;
+use crate::worker::spawn_account_worker_with_data_dir;
 
 #[derive(Debug, Clone)]
 pub enum AccountCommand {
@@ -31,6 +32,7 @@ pub enum AccountCommand {
     ResetSanBossStats,
     ResetTrichXuatStats,
     ResetFarmQuaiStats,
+    ResetRongThanStats,
     RefreshSkills,
     ReviveOnSpot,
     ReturnTown,
@@ -69,12 +71,22 @@ struct WorkerHandle {
 
 pub struct AccountManager {
     workers: BTreeMap<String, WorkerHandle>,
+    data_dir: Option<PathBuf>,
 }
 
 impl AccountManager {
     pub fn from_store(store: &AppConfigStore) -> Self {
+        Self::from_store_opt(store, None)
+    }
+
+    pub fn from_store_with_data_dir(store: &AppConfigStore, data_dir: PathBuf) -> Self {
+        Self::from_store_opt(store, Some(data_dir))
+    }
+
+    fn from_store_opt(store: &AppConfigStore, data_dir: Option<PathBuf>) -> Self {
         let mut mgr = Self {
             workers: BTreeMap::new(),
+            data_dir,
         };
         for acc in &store.accounts_file.accounts {
             mgr.add_account(acc.clone(), store);
@@ -98,7 +110,14 @@ impl AccountManager {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = watch::channel(initial_snap);
 
-        let task = spawn_account_worker(acc.clone(), endpoint, settings, cmd_rx, state_tx);
+        let task = spawn_account_worker_with_data_dir(
+            acc.clone(),
+            endpoint,
+            settings,
+            cmd_rx,
+            state_tx,
+            self.data_dir.clone(),
+        );
 
         self.remove_account(&acc.id);
         self.workers.insert(

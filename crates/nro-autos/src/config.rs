@@ -33,6 +33,7 @@ pub struct ToolSettings {
     pub auto_san_boss: AutoSanBossConfig,
     pub auto_trich_xuat: AutoTrichXuatConfig,
     pub auto_farm_quai: AutoFarmQuaiConfig,
+    pub auto_rong_than: AutoRongThanConfig,
     pub auto_doanh_trai: AutoDoanhTraiConfig,
     pub npc_menu_helper: NpcMenuHelperConfig,
 }
@@ -63,6 +64,7 @@ impl Default for ToolSettings {
             auto_san_boss: AutoSanBossConfig::default(),
             auto_trich_xuat: AutoTrichXuatConfig::default(),
             auto_farm_quai: AutoFarmQuaiConfig::default(),
+            auto_rong_than: AutoRongThanConfig::default(),
             auto_doanh_trai: AutoDoanhTraiConfig::default(),
             npc_menu_helper: NpcMenuHelperConfig::default(),
         }
@@ -141,6 +143,7 @@ pub struct AutoGopConfig {
     pub use_banh_batch_size: u32,
     pub auto_use_ruby_box_banh: bool,
     pub ruby_box_use_quantity_banh: i32,
+    pub parallel_ruby_box_banh: bool,
 
     // Tab 2: HN (NPC 56, Item 1581)
     pub target_item_id_hn: i32,
@@ -202,6 +205,7 @@ impl Default for AutoGopConfig {
             use_banh_batch_size: 1,
             auto_use_ruby_box_banh: false,
             ruby_box_use_quantity_banh: 400_000,
+            parallel_ruby_box_banh: false,
 
             target_item_id_hn: 1581,
             batch_qty_hn: 1000,
@@ -648,6 +652,7 @@ pub struct AutoFarmQuaiConfig {
     pub attack_delay_ms: i32,
     pub mob_template_filter: Vec<u8>,
     pub switch_zone_on_boss: bool,
+    pub prefer_empty_zone: bool,
     pub return_to_saved_map: bool,
     pub saved_map_id: u8,
     pub saved_map_name: String,
@@ -671,6 +676,7 @@ impl Default for AutoFarmQuaiConfig {
             attack_delay_ms: 180,
             mob_template_filter: Vec::new(),
             switch_zone_on_boss: true,
+            prefer_empty_zone: true,
             return_to_saved_map: false,
             saved_map_id: 5,
             saved_map_name: String::new(),
@@ -787,4 +793,135 @@ impl Default for NpcMenuHelperConfig {
             delay_zeno_ms: 350,
         }
     }
+}
+
+/// Điều ước Rồng Thần 1 sao (Panel A & Panel B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DragonWishKind {
+    // Panel A
+    GiauCo2TyVang,
+    GangTayLen1Cap,
+    ChiMangGoc2Pct,
+    ThayChieu23DeTu,
+    // Panel B
+    DepTraiNhatVuTru,
+    ThayChieu4DeTu,
+    SucManhTiemNang2Ty,
+    GangTayDeLen1Cap,
+    #[default]
+    KhiVan20,
+}
+
+impl DragonWishKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::GiauCo2TyVang => "Giàu có +2 Tỷ Vàng",
+            Self::GangTayLen1Cap => "Găng tay đang mang lên 1 cấp",
+            Self::ChiMangGoc2Pct => "Chí mạng Gốc +2%",
+            Self::ThayChieu23DeTu => "Thay Chiêu 2-3 Đệ tử",
+            Self::DepTraiNhatVuTru => "Đẹp trai nhất Vũ trụ",
+            Self::ThayChieu4DeTu => "Thay Chiêu 4 Đệ tử",
+            Self::SucManhTiemNang2Ty => "+2 Tỷ Sức mạnh và tiềm năng",
+            Self::GangTayDeLen1Cap => "Găng tay đệ đang mang lên 1 cấp",
+            Self::KhiVan20 => "+20 Khí Vận",
+        }
+    }
+
+    pub fn matches_option(self, folded_opt: &str) -> bool {
+        match self {
+            Self::GiauCo2TyVang => {
+                folded_opt.contains("giau co")
+                    || (folded_opt.contains("2 ty") && folded_opt.contains("vang"))
+            }
+            Self::GangTayLen1Cap => {
+                folded_opt.contains("gang tay")
+                    && folded_opt.contains("dang mang")
+                    && !folded_opt.contains("de")
+            }
+            Self::ChiMangGoc2Pct => {
+                folded_opt.contains("chi mang") && folded_opt.contains("2%")
+            }
+            Self::ThayChieu23DeTu => {
+                folded_opt.contains("thay chieu") && folded_opt.contains("2-3")
+            }
+            Self::DepTraiNhatVuTru => {
+                folded_opt.contains("dep trai") && folded_opt.contains("vu tru")
+            }
+            Self::ThayChieu4DeTu => {
+                folded_opt.contains("thay chieu") && folded_opt.contains("chieu 4")
+            }
+            Self::SucManhTiemNang2Ty => {
+                folded_opt.contains("suc manh") && folded_opt.contains("tiem nang")
+            }
+            Self::GangTayDeLen1Cap => {
+                folded_opt.contains("gang tay") && folded_opt.contains("de")
+            }
+            Self::KhiVan20 => folded_opt.contains("khi van"),
+        }
+    }
+}
+
+/// Cấu hình Auto Gọi Rồng Thần (headless worker).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoRongThanConfig {
+    pub target_map_id: u8,
+    pub target_map_name: String,
+    pub switch_to_empty_zone: bool,
+    pub wish: DragonWishKind,
+    pub pre_login_secs: u32,
+    pub spam_delay_ms: u32,
+    pub post_wish_delay_ms: u32,
+    pub spam_timeout_secs: u32,
+    pub menu_timeout_secs: u32,
+    pub target_wishes: u32,
+}
+
+impl Default for AutoRongThanConfig {
+    fn default() -> Self {
+        Self {
+            target_map_id: 7,
+            target_map_name: "Làng Mori".into(),
+            switch_to_empty_zone: false,
+            wish: DragonWishKind::KhiVan20,
+            pre_login_secs: 12,
+            spam_delay_ms: 100,
+            post_wish_delay_ms: 5000,
+            spam_timeout_secs: 30,
+            menu_timeout_secs: 8,
+            target_wishes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RongThanHistoryEntry {
+    pub timestamp: String,
+    pub wish_label: String,
+    pub map_name: String,
+    pub zone_id: i8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RongThanTelemetry {
+    pub success_count: u64,
+    pub spam_count: u64,
+    pub cooldown_remaining_secs: Option<u64>,
+    pub login_in_secs: Option<u64>,
+    pub state_label: String,
+    pub last_wish_at: String,
+    pub last_wish_name: String,
+    pub last_map_name: String,
+    pub recent_history: Vec<RongThanHistoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragonWishCompleted {
+    pub wish_label: String,
+    pub map_id: u8,
+    pub map_name: String,
+    pub zone_id: i8,
+    pub success_count: u64,
 }

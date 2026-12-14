@@ -280,6 +280,47 @@ pub fn build_request_change_zone(zone_id: i8, index_ui: i8) -> Message {
     Message::from_writer(21, w)
 }
 
+/// Yêu cầu server trả danh sách khu vực & số người từng khu (`Service.openUIZone`, cmd `29`).
+pub fn build_open_ui_zone() -> Message {
+    Message::empty(29)
+}
+
+/// Thông tin 1 khu vực từ gói `29` (`GameScr.openUIZone`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneInfo {
+    pub zone_id: i8,
+    pub pts: i8,
+    pub num_players: u8,
+    pub max_players: u8,
+}
+
+/// Giải mã gói `29`: danh sách khu vực & số người từng khu (`GameScr.openUIZone`).
+pub fn parse_open_ui_zone(msg: &Message) -> Result<Vec<ZoneInfo>, ProtocolError> {
+    let mut r = msg.reader();
+    let count = usize::from(r.read_u8()?);
+    let mut zones = Vec::with_capacity(count);
+    for _ in 0..count {
+        let zone_id = r.read_i8()?;
+        let pts = r.read_i8()?;
+        let num_players = r.read_u8()?;
+        let max_players = r.read_u8()?;
+        let has_rank = r.read_i8()?;
+        if has_rank == 1 {
+            let _rank_name_1 = r.read_utf()?;
+            let _rank_1 = r.read_i32()?;
+            let _rank_name_2 = r.read_utf()?;
+            let _rank_2 = r.read_i32()?;
+        }
+        zones.push(ZoneInfo {
+            zone_id,
+            pts,
+            num_players,
+            max_players,
+        });
+    }
+    Ok(zones)
+}
+
 pub fn build_open_menu(npc_id: i16) -> Message {
     let mut w = MsgWriter::new();
     w.write_i16(npc_id);
@@ -827,6 +868,44 @@ pub fn parse_trade_event(msg: &Message) -> Result<TradeEvent, ProtocolError> {
     }
 }
 
+/// Sự kiện hiệu ứng Rồng Thần (`cmd = -83`, đối chiếu `Controller.cs:838-891`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DragonEffectEvent {
+    Summoned {
+        map_id: i16,
+        zone_id: u8,
+        char_id: i32,
+        is_namek: bool,
+    },
+    Hidden,
+    Other(i8),
+}
+
+pub fn parse_dragon_effect(msg: &Message) -> Result<DragonEffectEvent, ProtocolError> {
+    let mut r = msg.reader();
+    let action = r.read_i8()?;
+    match action {
+        0 => {
+            let map_id = r.read_i16()?;
+            let _bg_id = r.read_i16()?;
+            let zone_id = r.read_u8()?;
+            let char_id = r.read_i32()?;
+            let _ = r.read_utf();
+            let _x = r.read_i16().unwrap_or(0);
+            let _y = r.read_i16().unwrap_or(0);
+            let is_namek = r.read_i8().unwrap_or(0) == 1;
+            Ok(DragonEffectEvent::Summoned {
+                map_id,
+                zone_id,
+                char_id,
+                is_namek,
+            })
+        }
+        1 => Ok(DragonEffectEvent::Hidden),
+        other => Ok(DragonEffectEvent::Other(other)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,5 +1060,100 @@ mod tests {
         assert_eq!(build_finish_update().cmd, -38);
         assert_eq!(build_update_caption(1).cmd, -41);
         assert_eq!(build_finish_load_map().cmd, -39);
+    }
+
+    #[test]
+    fn parse_open_ui_zone_handles_plain_and_ranked_entries() {
+        assert_eq!(build_open_ui_zone().cmd, 29);
+        assert!(build_open_ui_zone().data.is_empty());
+
+        let mut w = MsgWriter::new();
+        w.write_u8(2)
+            // Zone 0: 2/15 players, no rank
+            .write_i8(0)
+            .write_i8(0)
+            .write_u8(2)
+            .write_u8(15)
+            .write_i8(0)
+            // Zone 1: 0/15 players, with rank info
+            .write_i8(1)
+            .write_i8(0)
+            .write_u8(0)
+            .write_u8(15)
+            .write_i8(1)
+            .write_utf("PlayerA")
+            .write_i32(100)
+            .write_utf("PlayerB")
+            .write_i32(90);
+
+        let zones = parse_open_ui_zone(&Message::from_writer(29, w)).unwrap();
+        assert_eq!(
+            zones,
+            vec![
+                ZoneInfo {
+                    zone_id: 0,
+                    pts: 0,
+                    num_players: 2,
+                    max_players: 15,
+                },
+                ZoneInfo {
+                    zone_id: 1,
+                    pts: 0,
+                    num_players: 0,
+                    max_players: 15,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_dragon_effect_handles_summoned_hidden_and_short_payload() {
+        let mut w0 = MsgWriter::new();
+        w0.write_i8(0)
+            .write_i16(7)
+            .write_i16(2)
+            .write_u8(4)
+            .write_i32(9988)
+            .write_utf("Whis")
+            .write_i16(300)
+            .write_i16(336)
+            .write_i8(0);
+        assert_eq!(
+            parse_dragon_effect(&Message::from_writer(-83, w0)).unwrap(),
+            DragonEffectEvent::Summoned {
+                map_id: 7,
+                zone_id: 4,
+                char_id: 9988,
+                is_namek: false,
+            }
+        );
+
+        let mut w1 = MsgWriter::new();
+        w1.write_i8(1);
+        assert_eq!(
+            parse_dragon_effect(&Message::from_writer(-83, w1)).unwrap(),
+            DragonEffectEvent::Hidden
+        );
+
+        let w_short = MsgWriter::new();
+        assert!(parse_dragon_effect(&Message::from_writer(-83, w_short)).is_err());
+
+        // Short payload after char_id should still parse cleanly
+        let mut w_min = MsgWriter::new();
+        w_min
+            .write_i8(0)
+            .write_i16(0)
+            .write_i16(1)
+            .write_u8(2)
+            .write_i32(42);
+        assert_eq!(
+            parse_dragon_effect(&Message::from_writer(-83, w_min)).unwrap(),
+            DragonEffectEvent::Summoned {
+                map_id: 0,
+                zone_id: 2,
+                char_id: 42,
+                is_namek: false,
+            }
+        );
     }
 }

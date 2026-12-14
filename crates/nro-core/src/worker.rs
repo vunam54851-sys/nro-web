@@ -1,6 +1,7 @@
 //! Worker bất đồng bộ (`tokio`) cho từng tài khoản: TCP, XOR `-27`, đăng nhập,
 //! đồng bộ `AccountSnapshot` (sống/chết, hành trang `1581`/`459`), reconnect và chạy Auto.
 
+use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -13,7 +14,8 @@ use nro_protocol::{
     build_finish_update, build_get_key, build_giaodich, build_login, build_request_change_zone,
     build_request_update_skill, build_return_town_from_dead, build_set_client_type,
     build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
-    parse_char_died, parse_char_stats, parse_item_dropped_slot, parse_item_map_add,
+    parse_char_died, parse_char_stats, parse_dragon_effect, parse_item_dropped_slot,
+    parse_item_map_add,
     parse_item_map_drop_from_char, parse_item_map_id, parse_item_text_time, parse_key_packet,
     parse_map_info, parse_mob_die, parse_mob_hp, parse_mob_live, parse_player_add, parse_player_attack_damage,
     parse_player_move, parse_player_remove,
@@ -31,6 +33,7 @@ use tokio::time::{interval, timeout, Instant};
 use crate::config_store::{AccountConfig, ServerEndpoint};
 use crate::death_recovery::RecoveryAction;
 use crate::manager::AccountCommand;
+use crate::rong_than_store::RongThanStore;
 use crate::state::{AccountSnapshot, ConnectionStatus, LogLevel};
 
 fn now_millis() -> u64 {
@@ -206,10 +209,29 @@ pub fn spawn_account_worker(
     config: AccountConfig,
     endpoint: ServerEndpoint,
     initial_settings: ToolSettings,
-    mut cmd_rx: mpsc::UnboundedReceiver<AccountCommand>,
+    cmd_rx: mpsc::UnboundedReceiver<AccountCommand>,
     state_tx: watch::Sender<AccountSnapshot>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_account_worker_with_data_dir(
+        config,
+        endpoint,
+        initial_settings,
+        cmd_rx,
+        state_tx,
+        None,
+    )
+}
+
+pub fn spawn_account_worker_with_data_dir(
+    config: AccountConfig,
+    endpoint: ServerEndpoint,
+    initial_settings: ToolSettings,
+    mut cmd_rx: mpsc::UnboundedReceiver<AccountCommand>,
+    state_tx: watch::Sender<AccountSnapshot>,
+    data_dir: Option<PathBuf>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let rong_than_store = RongThanStore::new(data_dir);
         let mut snap = AccountSnapshot::new(
             config.id.clone(),
             config.server.clone(),
@@ -217,6 +239,7 @@ pub fn spawn_account_worker(
             config.preset.clone(),
             initial_settings,
         );
+        snap.rong_than_stats = rong_than_store.load(&config.id);
         let mut endpoint = endpoint;
         let mut config = config;
         let mut active_auto = AutoKind::None;
@@ -225,6 +248,8 @@ pub fn spawn_account_worker(
         let mut reconnect_attempts: u32 = 0;
         let mut auto_reconnect_cycle = false;
         let mut disconnect_deadline: Option<Instant> = None;
+        let mut dragon_live_ready_at: Option<Instant> = None;
+        let mut dragon_sleep_ready_at: Option<Instant> = None;
 
         let _ = state_tx.send(snap.clone());
 
@@ -232,12 +257,14 @@ pub fn spawn_account_worker(
             if !should_stay_connected {
                 auto_reconnect_cycle = false;
                 disconnect_deadline = None;
+                dragon_live_ready_at = None;
+                dragon_sleep_ready_at = None;
                 snap.auto_disconnect_remaining_secs = None;
                 snap.auto_disconnect_at_label.clear();
                 match cmd_rx.recv().await {
                     Some(AccountCommand::Shutdown) => break,
                     Some(cmd) => {
-                        handle_offline_command(
+                        handle_offline_command_with_store(
                             cmd,
                             &mut snap,
                             &mut config,
@@ -246,6 +273,7 @@ pub fn spawn_account_worker(
                             &mut auto_runner,
                             &mut should_stay_connected,
                             &mut reconnect_attempts,
+                            &rong_than_store,
                         );
                         let _ = state_tx.send(snap.clone());
                     }
@@ -279,7 +307,7 @@ pub fn spawn_account_worker(
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     snap.push_log(LogLevel::Error, format!("Không thể kết nối: {e}"));
-                    if !schedule_reconnect(
+                    if !schedule_reconnect_with_store(
                         &mut snap,
                         &mut should_stay_connected,
                         &mut reconnect_attempts,
@@ -290,6 +318,7 @@ pub fn spawn_account_worker(
                         &mut endpoint,
                         &mut active_auto,
                         &mut auto_runner,
+                        &rong_than_store,
                     )
                     .await
                     {
@@ -299,7 +328,7 @@ pub fn spawn_account_worker(
                 }
                 Err(_) => {
                     snap.push_log(LogLevel::Error, "Hết thời gian kết nối (timeout 7s).");
-                    if !schedule_reconnect(
+                    if !schedule_reconnect_with_store(
                         &mut snap,
                         &mut should_stay_connected,
                         &mut reconnect_attempts,
@@ -310,6 +339,7 @@ pub fn spawn_account_worker(
                         &mut endpoint,
                         &mut active_auto,
                         &mut auto_runner,
+                        &rong_than_store,
                     )
                     .await
                     {
@@ -333,7 +363,7 @@ pub fn spawn_account_worker(
                 snap.push_log(LogLevel::Error, format!("Gửi gói -27 thất bại: {e}"));
                 drop(reader_tasks);
                 drop(writer);
-                if !schedule_reconnect(
+                if !schedule_reconnect_with_store(
                     &mut snap,
                     &mut should_stay_connected,
                     &mut reconnect_attempts,
@@ -344,6 +374,7 @@ pub fn spawn_account_worker(
                     &mut endpoint,
                     &mut active_auto,
                     &mut auto_runner,
+                    &rong_than_store,
                 )
                 .await
                 {
@@ -398,7 +429,15 @@ pub fn spawn_account_worker(
                                     }
                                     record_sent_packet(&pkt, &mut snap);
                                 }
-                                if session_ready(&snap) {
+                                process_dragon_signals(
+                                    &mut snap,
+                                    &config,
+                                    &rong_than_store,
+                                    &mut dragon_live_ready_at,
+                                    &mut dragon_sleep_ready_at,
+                                    &mut session_alive,
+                                );
+                                if session_ready(&snap) && session_alive {
                                     auto_reconnect_cycle = false;
                                     sync_disconnect_deadline(&mut snap, &mut disconnect_deadline, false);
                                 }
@@ -434,7 +473,7 @@ pub fn spawn_account_worker(
                                     || !session_alive
                                     || matches!(
                                         msg.cmd,
-                                        32 | 33 | -44 | -125 | -17 | -16 | -24 | -26 | -86 | -91 | -96
+                                        32 | 33 | -44 | -125 | -17 | -16 | -24 | -25 | -26 | -83 | -86 | -91 | -96
                                     )
                                 {
                                     let _ = state_tx.send(snap.clone());
@@ -452,6 +491,10 @@ pub fn spawn_account_worker(
                         match maybe_cmd {
                             Some(AccountCommand::Disconnect) => {
                                 disconnect_deadline = None;
+                                dragon_live_ready_at = None;
+                                dragon_sleep_ready_at = None;
+                                snap.rong_than_stats.cooldown_remaining_secs = None;
+                                snap.rong_than_stats.login_in_secs = None;
                                 disconnect_account_permanently(
                                     &mut snap,
                                     &mut active_auto,
@@ -467,17 +510,24 @@ pub fn spawn_account_worker(
                                 return;
                             }
                             Some(cmd) => {
+                                if matches!(cmd, AccountCommand::StopAuto(_) | AccountCommand::StartAuto(_)) {
+                                    dragon_live_ready_at = None;
+                                    dragon_sleep_ready_at = None;
+                                    snap.rong_than_stats.cooldown_remaining_secs = None;
+                                    snap.rong_than_stats.login_in_secs = None;
+                                }
                                 let prev_timer_cfg = (
                                     snap.settings.auto_disconnect_hours_enabled,
                                     snap.settings.auto_disconnect_minutes,
                                 );
-                                let out = handle_online_command(
+                                let out = handle_online_command_with_store(
                                     cmd,
                                     &mut snap,
                                     &mut config,
                                     &mut endpoint,
                                     &mut active_auto,
                                     &mut auto_runner,
+                                    &rong_than_store,
                                 );
                                 let new_timer_cfg = (
                                     snap.settings.auto_disconnect_hours_enabled,
@@ -520,6 +570,17 @@ pub fn spawn_account_worker(
                             }
                             record_sent_packet(&pkt, &mut snap);
                         }
+                        process_dragon_signals(
+                            &mut snap,
+                            &config,
+                            &rong_than_store,
+                            &mut dragon_live_ready_at,
+                            &mut dragon_sleep_ready_at,
+                            &mut session_alive,
+                        );
+                        if !session_alive {
+                            let _ = state_tx.send(snap.clone());
+                        }
                     }
 
                     _ = tick_timer.tick() => {
@@ -561,6 +622,11 @@ pub fn spawn_account_worker(
                             let _ = state_tx.send(snap.clone());
                         }
                         if session_ready(&snap) {
+                            if let Some(ready_at) = dragon_live_ready_at {
+                                let rem = ready_at.saturating_duration_since(Instant::now()).as_secs();
+                                snap.rong_than_stats.cooldown_remaining_secs = Some(rem);
+                                snap.rong_than_stats.login_in_secs = Some(0);
+                            }
                             // Publish snapshots at 10Hz, independently of the
                             // faster action timer, to avoid cloning bag/logs 50Hz.
                             let _ = state_tx.send(snap.clone());
@@ -571,6 +637,34 @@ pub fn spawn_account_worker(
 
             drop(reader_tasks);
             drop(writer);
+
+            if let Some(ready_at) = dragon_sleep_ready_at.take() {
+                match wait_dragon_cooldown(
+                    ready_at,
+                    &mut snap,
+                    &mut should_stay_connected,
+                    &mut reconnect_attempts,
+                    &state_tx,
+                    &mut cmd_rx,
+                    &mut config,
+                    &mut endpoint,
+                    &mut active_auto,
+                    &mut auto_runner,
+                    &rong_than_store,
+                )
+                .await
+                {
+                    DragonSleepOutcome::WakeUp => {
+                        dragon_live_ready_at = Some(ready_at);
+                        continue;
+                    }
+                    DragonSleepOutcome::Cancelled => {
+                        dragon_live_ready_at = None;
+                        continue;
+                    }
+                    DragonSleepOutcome::Shutdown => break,
+                }
+            }
 
             if !should_stay_connected {
                 if !matches!(snap.connection, ConnectionStatus::Error(_)) {
@@ -588,7 +682,7 @@ pub fn spawn_account_worker(
                 reconnect_attempts = 0;
             }
 
-            if !schedule_reconnect(
+            if !schedule_reconnect_with_store(
                 &mut snap,
                 &mut should_stay_connected,
                 &mut reconnect_attempts,
@@ -599,6 +693,7 @@ pub fn spawn_account_worker(
                 &mut endpoint,
                 &mut active_auto,
                 &mut auto_runner,
+                &rong_than_store,
             )
             .await
             {
@@ -608,7 +703,7 @@ pub fn spawn_account_worker(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 async fn schedule_reconnect(
     snap: &mut AccountSnapshot,
     should_stay_connected: &mut bool,
@@ -620,6 +715,36 @@ async fn schedule_reconnect(
     endpoint: &mut ServerEndpoint,
     active_auto: &mut AutoKind,
     auto_runner: &mut Option<AutoRunner>,
+) -> bool {
+    schedule_reconnect_with_store(
+        snap,
+        should_stay_connected,
+        reconnect_attempts,
+        auto_reconnect_cycle,
+        state_tx,
+        cmd_rx,
+        config,
+        endpoint,
+        active_auto,
+        auto_runner,
+        &RongThanStore::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn schedule_reconnect_with_store(
+    snap: &mut AccountSnapshot,
+    should_stay_connected: &mut bool,
+    reconnect_attempts: &mut u32,
+    auto_reconnect_cycle: &mut bool,
+    state_tx: &watch::Sender<AccountSnapshot>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<AccountCommand>,
+    config: &mut AccountConfig,
+    endpoint: &mut ServerEndpoint,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+    rong_than_store: &RongThanStore,
 ) -> bool {
     let max = if *auto_reconnect_cycle {
         AUTO_RECOVERY_RECONNECT_MAX_RETRIES
@@ -759,8 +884,8 @@ async fn schedule_reconnect(
                     Some(AccountCommand::Shutdown) | None => return false,
                     Some(cmd @ (AccountCommand::Disconnect | AccountCommand::Connect)) => {
                         *auto_reconnect_cycle = false;
-                        handle_offline_command(cmd, snap, config, endpoint, active_auto,
-                            auto_runner, should_stay_connected, reconnect_attempts);
+                        handle_offline_command_with_store(cmd, snap, config, endpoint, active_auto,
+                            auto_runner, should_stay_connected, reconnect_attempts, rong_than_store);
                         if *should_stay_connected {
                             snap.connection = ConnectionStatus::Connecting;
                             snap.push_log(LogLevel::Info, "Kết nối ngay theo yêu cầu; đặt lại bộ đếm thử.");
@@ -769,7 +894,7 @@ async fn schedule_reconnect(
                         return true;
                     }
                     Some(cmd) => {
-                        handle_offline_command(
+                        handle_offline_command_with_store(
                             cmd,
                             snap,
                             config,
@@ -778,6 +903,7 @@ async fn schedule_reconnect(
                             auto_runner,
                             should_stay_connected,
                             reconnect_attempts,
+                            rong_than_store,
                         );
                         let _ = state_tx.send(snap.clone());
                     }
@@ -787,7 +913,7 @@ async fn schedule_reconnect(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn handle_offline_command(
     cmd: AccountCommand,
     snap: &mut AccountSnapshot,
@@ -797,6 +923,31 @@ fn handle_offline_command(
     auto_runner: &mut Option<AutoRunner>,
     should_stay_connected: &mut bool,
     reconnect_attempts: &mut u32,
+) {
+    handle_offline_command_with_store(
+        cmd,
+        snap,
+        config,
+        endpoint,
+        active_auto,
+        auto_runner,
+        should_stay_connected,
+        reconnect_attempts,
+        &RongThanStore::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_offline_command_with_store(
+    cmd: AccountCommand,
+    snap: &mut AccountSnapshot,
+    config: &mut AccountConfig,
+    endpoint: &mut ServerEndpoint,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+    should_stay_connected: &mut bool,
+    reconnect_attempts: &mut u32,
+    rong_than_store: &RongThanStore,
 ) {
     match cmd {
         AccountCommand::Connect => {
@@ -808,11 +959,13 @@ fn handle_offline_command(
             clear_auto_recovery(snap);
             *should_stay_connected = false;
             cancel_auto(snap, active_auto, auto_runner, "Người dùng ngắt kết nối");
+            snap.rong_than_stats.cooldown_remaining_secs = None;
+            snap.rong_than_stats.login_in_secs = None;
             snap.map_chars.clear();
             snap.mobs.clear();
-    snap.waypoints.clear();
-    snap.item_maps.clear();
-    snap.active_item_times.clear();
+            snap.waypoints.clear();
+            snap.item_maps.clear();
+            snap.active_item_times.clear();
             snap.connection = ConnectionStatus::Offline;
         }
         AccountCommand::UpdateSettings {
@@ -842,8 +995,22 @@ fn handle_offline_command(
             clear_auto_recovery(snap);
             snap.auto_recovery.start(kind);
             snap.travel_retry_available = false;
+            snap.rong_than_stats.cooldown_remaining_secs = None;
+            snap.rong_than_stats.login_in_secs = None;
+            snap.rong_than_stats.spam_count = 0;
             *active_auto = kind;
             *auto_runner = AutoRunner::new(kind, &snap.settings);
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.seed_rong_than_count(snap.rong_than_stats.success_count);
+            }
+            if kind == AutoKind::AutoRongThan {
+                *reconnect_attempts = 0;
+                *should_stay_connected = true;
+                snap.push_log(
+                    LogLevel::Info,
+                    "Auto Gọi Rồng Thần: tự động đăng nhập để kiểm tra NR 1 sao.",
+                );
+            }
             snap.auto_status = AutoRunStatus::Paused {
                 kind,
                 reason: "Chờ kết nối Online".to_string(),
@@ -869,6 +1036,9 @@ fn handle_offline_command(
         AccountCommand::StopAuto(reason) => {
             clear_auto_recovery(snap);
             snap.travel_retry_available = false;
+            snap.rong_than_stats.cooldown_remaining_secs = None;
+            snap.rong_than_stats.login_in_secs = None;
+            snap.rong_than_stats.spam_count = 0;
             let prev = *active_auto;
             *active_auto = AutoKind::None;
             *auto_runner = None;
@@ -888,6 +1058,13 @@ fn handle_offline_command(
             snap.farm_quai_stats = Default::default();
             snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Auto Farm Quái.");
         }
+        AccountCommand::ResetRongThanStats => {
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.reset_rong_than_stats();
+            }
+            snap.rong_than_stats = rong_than_store.reset(&config.id);
+            snap.push_log(LogLevel::Info, "Đã đặt lại bộ đếm & lịch sử Rồng Thần.");
+        }
         _ => {
             snap.push_log(
                 LogLevel::Warn,
@@ -897,6 +1074,7 @@ fn handle_offline_command(
     }
 }
 
+#[allow(dead_code)]
 fn handle_online_command(
     cmd: AccountCommand,
     snap: &mut AccountSnapshot,
@@ -904,6 +1082,26 @@ fn handle_online_command(
     endpoint: &mut ServerEndpoint,
     active_auto: &mut AutoKind,
     auto_runner: &mut Option<AutoRunner>,
+) -> Vec<Message> {
+    handle_online_command_with_store(
+        cmd,
+        snap,
+        config,
+        endpoint,
+        active_auto,
+        auto_runner,
+        &RongThanStore::default(),
+    )
+}
+
+fn handle_online_command_with_store(
+    cmd: AccountCommand,
+    snap: &mut AccountSnapshot,
+    config: &mut AccountConfig,
+    endpoint: &mut ServerEndpoint,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+    rong_than_store: &RongThanStore,
 ) -> Vec<Message> {
     let mut out = Vec::new();
     match cmd {
@@ -938,7 +1136,13 @@ fn handle_online_command(
             snap.auto_recovery.start(kind);
             *active_auto = kind;
             snap.travel_retry_available = false;
+            snap.rong_than_stats.cooldown_remaining_secs = None;
+            snap.rong_than_stats.login_in_secs = None;
+            snap.rong_than_stats.spam_count = 0;
             *auto_runner = AutoRunner::new(kind, &snap.settings);
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.seed_rong_than_count(snap.rong_than_stats.success_count);
+            }
             if kind == AutoKind::None {
                 snap.auto_status = AutoRunStatus::Idle;
             } else if auto_runner.is_some() {
@@ -1026,6 +1230,13 @@ fn handle_online_command(
             }
             snap.farm_quai_stats = Default::default();
             snap.push_log(LogLevel::Info, "Đã đặt lại thống kê Auto Farm Quái.");
+        }
+        AccountCommand::ResetRongThanStats => {
+            if let Some(runner) = auto_runner.as_mut() {
+                runner.reset_rong_than_stats();
+            }
+            snap.rong_than_stats = rong_than_store.reset(&config.id);
+            snap.push_log(LogLevel::Info, "Đã đặt lại bộ đếm & lịch sử Rồng Thần.");
         }
         AccountCommand::RefreshSkills => {
             out.push(build_request_update_skill());
@@ -1226,6 +1437,22 @@ fn handle_server_message(
             }
             Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi danh sách Capsule: {e}")),
         },
+        29 => match nro_protocol::parse_open_ui_zone(msg) {
+            Ok(zones) => {
+                if session_ready(snap) && !snap.death_recovery.is_blocking() {
+                    if let Some(runner) = auto_runner.as_mut() {
+                        let result = runner.on_event(
+                            now_millis(),
+                            &auto_context(snap),
+                            AutoEvent::ZoneList(&zones),
+                            &snap.settings,
+                        );
+                        out.extend(apply_auto_output(result, snap, active_auto, auto_runner));
+                    }
+                }
+            }
+            Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi danh sách khu (cmd 29): {e}")),
+        },
         32 => match nro_protocol::parse_npc_menu(msg) {
             Ok(menu) => {
                 record_menu_spy(snap, &menu);
@@ -1255,6 +1482,7 @@ fn handle_server_message(
         38 => match nro_protocol::parse_npc_say(msg) {
             Ok(say) => {
                 if *active_auto == AutoKind::AutoTrichXuat
+                    || *active_auto == AutoKind::AutoRongThan
                     || snap.settings.npc_menu_helper.is_spy_enabled
                 {
                     snap.push_log(
@@ -1789,6 +2017,9 @@ fn handle_server_message(
             }
         }
 
+        // Hiệu ứng Rồng Thần (-83)
+        -83 => {}
+
         other => {
             if !snap.connection.is_online() || snap.settings.npc_menu_helper.is_spy_enabled {
                 snap.push_log(
@@ -1823,6 +2054,9 @@ fn handle_server_message(
         let info_ev = matches!(msg.cmd, -25 | -26)
             .then(|| parse_utf_message(msg).ok())
             .flatten();
+        let dragon_ev = (msg.cmd == -83)
+            .then(|| parse_dragon_effect(msg).ok())
+            .flatten();
         if let Some(runner) = auto_runner
             .as_mut()
             .filter(|_| !snap.death_recovery.is_blocking())
@@ -1835,6 +2069,8 @@ fn handle_server_message(
                 Some(AutoEvent::Input(i))
             } else if let Some(ref say) = say_ev {
                 Some(AutoEvent::NpcSay(say))
+            } else if let Some(ref d) = dragon_ev {
+                Some(AutoEvent::DragonEffect(d))
             } else {
                 info_ev.as_deref().map(AutoEvent::Info)
             };
@@ -2206,13 +2442,34 @@ fn apply_auto_output(
     if let Some(stats) = out.farm_quai_stats {
         snap.farm_quai_stats = stats;
     }
+    if let Some(stats) = out.rong_than_stats {
+        snap.rong_than_stats.success_count = stats.success_count;
+        snap.rong_than_stats.spam_count = stats.spam_count;
+        snap.rong_than_stats.state_label = stats.state_label;
+    }
+    if let Some(secs) = out.dragon_cooldown_secs {
+        snap.pending_dragon_cooldown_secs = Some(secs);
+    }
+    if let Some(secs) = out.dragon_sleep_secs {
+        snap.pending_dragon_sleep_secs = Some(secs);
+    }
+    if let Some(wish) = out.dragon_wish_completed {
+        snap.pending_dragon_wish = Some(wish);
+    }
     if out.stopped {
+        let stopped_kind = *active_auto;
         if let Some(auto) = runner.as_ref() {
             snap.coupon_refill_retry_at =
                 snap.coupon_refill_retry_at.max(auto.coupon_retry_after());
         }
         *active_auto = AutoKind::None;
         *runner = None;
+        if stopped_kind == AutoKind::AutoRongThan {
+            clear_auto_recovery(snap);
+            snap.rong_than_stats.cooldown_remaining_secs = None;
+            snap.rong_than_stats.login_in_secs = None;
+            snap.rong_than_stats.spam_count = 0;
+        }
     }
     snap.travel_retry_available = runner.as_ref().is_some_and(|r| r.travel_retry_available());
     for packet in &out.packets {
@@ -2248,9 +2505,199 @@ fn run_auto_tick(
     Vec::new()
 }
 
+fn process_dragon_signals(
+    snap: &mut AccountSnapshot,
+    config: &AccountConfig,
+    rong_than_store: &RongThanStore,
+    dragon_live_ready_at: &mut Option<Instant>,
+    dragon_sleep_ready_at: &mut Option<Instant>,
+    session_alive: &mut bool,
+) {
+    if let Some(wish) = snap.pending_dragon_wish.take() {
+        let updated = rong_than_store.record_success(
+            &config.id,
+            &snap.char_name,
+            &config.server,
+            &wish,
+            &snap.rong_than_stats,
+        );
+        snap.rong_than_stats = updated;
+        snap.push_log(
+            LogLevel::Info,
+            format!(
+                "[Rồng Thần] Ghi nhận lần #{} thành công: '{}' tại {} (K{}).",
+                wish.success_count, wish.wish_label, wish.map_name, wish.zone_id
+            ),
+        );
+    }
+    if let Some(secs) = snap.pending_dragon_cooldown_secs.take() {
+        let ready = Instant::now() + Duration::from_secs(secs);
+        *dragon_live_ready_at = Some(ready);
+        snap.rong_than_stats.cooldown_remaining_secs = Some(secs);
+    }
+    if let Some(secs) = snap.pending_dragon_sleep_secs.take() {
+        let ready = Instant::now() + Duration::from_secs(secs);
+        *dragon_live_ready_at = Some(ready);
+        *dragon_sleep_ready_at = Some(ready);
+        *session_alive = false;
+    }
+}
+
+enum DragonSleepOutcome {
+    WakeUp,
+    Cancelled,
+    Shutdown,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_dragon_cooldown(
+    ready_at: Instant,
+    snap: &mut AccountSnapshot,
+    should_stay_connected: &mut bool,
+    reconnect_attempts: &mut u32,
+    state_tx: &watch::Sender<AccountSnapshot>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<AccountCommand>,
+    config: &mut AccountConfig,
+    endpoint: &mut ServerEndpoint,
+    active_auto: &mut AutoKind,
+    auto_runner: &mut Option<AutoRunner>,
+    rong_than_store: &RongThanStore,
+) -> DragonSleepOutcome {
+    if let Some(runner) = auto_runner.as_mut() {
+        runner.prepare_dragon_sleep();
+    }
+    snap.rong_than_stats.spam_count = 0;
+    snap.npc_menu = None;
+    snap.client_input = None;
+    snap.shop = None;
+    snap.focused_npc = None;
+    snap.map_chars.clear();
+    snap.mobs.clear();
+    snap.waypoints.clear();
+    snap.item_maps.clear();
+    snap.active_item_times.clear();
+    snap.interaction_revision = snap.interaction_revision.wrapping_add(1);
+
+    let mut countdown = interval(Duration::from_secs(1));
+    countdown.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let pre_login = u64::from(snap.settings.auto_rong_than.pre_login_secs.clamp(3, 120));
+        let wake_at = ready_at
+            .checked_sub(Duration::from_secs(pre_login))
+            .unwrap_or_else(Instant::now);
+        let now = Instant::now();
+        let remaining_secs = ready_at.saturating_duration_since(now).as_secs();
+        let login_in_secs = wake_at.saturating_duration_since(now).as_secs();
+
+        if now >= wake_at {
+            *reconnect_attempts = 0;
+            snap.rong_than_stats.cooldown_remaining_secs = Some(remaining_secs);
+            snap.rong_than_stats.login_in_secs = Some(0);
+            snap.rong_than_stats.state_label =
+                format!("Còn {remaining_secs}s -> đang tự đăng nhập để spam NR 1s...");
+            snap.connection = ConnectionStatus::Connecting;
+            snap.auto_status = AutoRunStatus::Running {
+                kind: AutoKind::AutoRongThan,
+                step: snap.rong_than_stats.state_label.clone(),
+                progress: format!("Thành công: {}", snap.rong_than_stats.success_count),
+            };
+            snap.push_log(
+                LogLevel::Info,
+                format!(
+                    "[Rồng Thần] Còn {remaining_secs}s (<={pre_login}s) -> tự động đăng nhập lại để spam NR 1s."
+                ),
+            );
+            let _ = state_tx.send(snap.clone());
+            return DragonSleepOutcome::WakeUp;
+        }
+
+        let label = format!("Ngủ chờ Rồng: còn {remaining_secs}s (login sau {login_in_secs}s)");
+        snap.connection = ConnectionStatus::DragonWaiting {
+            remaining_secs,
+            login_in_secs,
+        };
+        snap.rong_than_stats.cooldown_remaining_secs = Some(remaining_secs);
+        snap.rong_than_stats.login_in_secs = Some(login_in_secs);
+        snap.rong_than_stats.state_label = label.clone();
+        snap.auto_status = AutoRunStatus::Running {
+            kind: AutoKind::AutoRongThan,
+            step: label,
+            progress: format!("Thành công: {}", snap.rong_than_stats.success_count),
+        };
+        let _ = state_tx.send(snap.clone());
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(wake_at) => {},
+            _ = countdown.tick() => {},
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(AccountCommand::Shutdown) | None => return DragonSleepOutcome::Shutdown,
+                    Some(AccountCommand::Disconnect) => {
+                        snap.rong_than_stats.cooldown_remaining_secs = None;
+                        snap.rong_than_stats.login_in_secs = None;
+                        snap.rong_than_stats.state_label.clear();
+                        let mut dummy_alive = false;
+                        disconnect_account_permanently(
+                            snap,
+                            active_auto,
+                            auto_runner,
+                            should_stay_connected,
+                            &mut dummy_alive,
+                            "Người dùng ngắt kết nối khi đang chờ Rồng Thần",
+                        );
+                        let _ = state_tx.send(snap.clone());
+                        return DragonSleepOutcome::Cancelled;
+                    }
+                    Some(AccountCommand::StopAuto(reason)) => {
+                        clear_auto_recovery(snap);
+                        *should_stay_connected = false;
+                        snap.rong_than_stats.cooldown_remaining_secs = None;
+                        snap.rong_than_stats.login_in_secs = None;
+                        snap.rong_than_stats.state_label.clear();
+                        cancel_auto(snap, active_auto, auto_runner, &reason);
+                        snap.connection = ConnectionStatus::Offline;
+                        snap.push_log(LogLevel::Info, format!("Dừng Auto Rồng Thần: {reason}"));
+                        let _ = state_tx.send(snap.clone());
+                        return DragonSleepOutcome::Cancelled;
+                    }
+                    Some(AccountCommand::Connect) => {
+                        *reconnect_attempts = 0;
+                        *should_stay_connected = true;
+                        snap.connection = ConnectionStatus::Connecting;
+                        snap.push_log(LogLevel::Info, "Kết nối ngay trong lúc chờ Rồng Thần.");
+                        let _ = state_tx.send(snap.clone());
+                        return DragonSleepOutcome::WakeUp;
+                    }
+                    Some(cmd) => {
+                        handle_offline_command_with_store(
+                            cmd,
+                            snap,
+                            config,
+                            endpoint,
+                            active_auto,
+                            auto_runner,
+                            should_stay_connected,
+                            reconnect_attempts,
+                            rong_than_store,
+                        );
+                        if !*should_stay_connected {
+                            return DragonSleepOutcome::Cancelled;
+                        }
+                        let _ = state_tx.send(snap.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "worker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rong_than_worker_tests.rs"]
+mod rong_than_worker_tests;
 
 #[cfg(test)]
 #[path = "interaction_worker_tests.rs"]

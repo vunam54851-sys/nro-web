@@ -651,3 +651,6 @@ mod san_boss;
 
 #[path = "trich_xuat_api_tests.rs"]
 mod trich_xuat;
+
+#[path = "rong_than_api_tests.rs"]
+mod rong_than;
