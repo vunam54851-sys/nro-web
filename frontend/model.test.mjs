@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AUTO_NAMES,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
+import {AUTO_NAMES,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,countPhapTacTypes,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
 const rows=[{id:'acc_01',name:'Alpha',username:'a',server:'PROJ1',online:true,ruby:10,coupon:2,auto_status:{Running:{step:'Dùng'}}},{id:'acc_03',name:'Beta',username:'b',server:'PROJ2',online:false,ruby:3,coupon:4,auto_status:{Paused:{reason:'Chờ'}}}];
 test('account filters, totals and selection reflect real snapshots',()=>{assert.equal(visibleAccounts(rows,'running','').length,1);assert.equal(visibleAccounts(rows,'offline','proj2')[0].id,'acc_03');assert.deepEqual(totals(rows),{online:1,running:1,paused:1,ruby:13,coupon:6});assert.equal(nextId(rows),'acc_02');assert.deepEqual([...cleanSelection(new Set(['acc_01','gone']),rows)],['acc_01']);});
 test('manual interaction is blocked for running and paused autos',()=>{assert.equal(manualAllowed({connection:'Online',auto_status:{Running:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Paused:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Stopped:{}}}),true);assert.equal(manualAllowed({connection:'Offline',auto_status:'Idle'}),false);});
@@ -136,4 +136,11 @@ test('rong than helpers expose villages, 9 wishes, active state and DragonWaitin
   assert.equal(isRongThanActive({Running:{kind:'AutoFarmQuai',step:'Farm'}}),false);
   assert.equal(statusTone({online:false,is_dead:false,connection:{DragonWaiting:{remaining_secs:120,login_in_secs:108}},auto_status:'Running'}),'wait');
   assert.equal(statusTone({online:false,is_dead:false,connection:{ReconnectWaiting:{remaining_secs:60}},auto_status:'Idle'}),'wait');
+});
+test('countPhapTacTypes counts unique Thần Châu items 1802..1819 with positive qty',()=>{
+  const slots=[null,{template_id:1801,quantity:1},{template_id:1802,quantity:1},{template_id:1802,quantity:1},{template_id:1803,quantity:0},{template_id:1819,quantity:2},{template_id:1820,quantity:1}];
+  assert.equal(countPhapTacTypes({bag:{slots}}),2);
+  const full=Array.from({length:18},(_,i)=>({template_id:1802+i,quantity:1}));
+  assert.equal(countPhapTacTypes({bag:{slots:full}}),18);
+  assert.equal(countPhapTacTypes(null),0);
 });

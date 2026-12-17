@@ -20,6 +20,8 @@ export const DRAGON_WISH_OPTIONS = [
 ];
 export const ITEM_BOSS_DETECTOR_NORMAL = 1296;
 export const ITEM_BOSS_DETECTOR_VIP = 1728;
+export const PHAP_TAC_ITEM_START = 1802;
+export const PHAP_TAC_ITEM_END = 1819;
 export const clone = value => structuredClone(value);
 export function stateTag(value) { return typeof value === 'string' ? value : Object.keys(value || {})[0] || 'Offline'; }
 export function autoLabel(value) {
@@ -111,6 +113,18 @@ export function bagItemCount(detail, templateId) {
     if (slot && slot.template_id === templateId) total += Number(slot.quantity || 0);
   }
   return total;
+}
+export function countPhapTacTypes(detail) {
+  const seen = new Set();
+  for (const slot of detail?.bag?.slots || []) {
+    if (!slot) continue;
+    const id = Number(slot.template_id);
+    const qty = Number(slot.quantity || 0);
+    if (Number.isInteger(id) && id >= PHAP_TAC_ITEM_START && id <= PHAP_TAC_ITEM_END && qty > 0) {
+      seen.add(id);
+    }
+  }
+  return seen.size;
 }
 export function isBossAlive(entry) {
   const info = String(entry?.info || '').toLocaleLowerCase('vi');

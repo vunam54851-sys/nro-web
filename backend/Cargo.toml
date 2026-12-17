@@ -3,6 +3,10 @@ name = "nro-web"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["supabase"]
+supabase = ["dep:reqwest"]
+
 [dependencies]
 nro-core = { path = "../crates/nro-core" }
 nro-autos = { path = "../crates/nro-autos" }
@@ -15,8 +19,9 @@ argon2 = "=0.5.3"
 aes-gcm = "=0.10.3"
 rand = "0.8"
 rpassword = "7"
-base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+base64 = "0.22.1"
+chrono.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"], optional = true }
 url = "2"
 
 [dev-dependencies]

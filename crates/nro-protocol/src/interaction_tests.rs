@@ -145,9 +145,9 @@ fn all_supported_shop_layouts_options_parts_and_empty_slots() {
         }
         w.write_u8(2)
             .write_i16(30)
-            .write_i32(7)
+            .write_i64(7_000_000_000)
             .write_i16(-1)
-            .write_i32(0)
+            .write_i64(0)
             .write_i8(1)
             .write_i8(1)
             .write_i16(10)
@@ -159,7 +159,13 @@ fn all_supported_shop_layouts_options_parts_and_empty_slots() {
         assert_eq!(shop.shop_type, kind);
         assert!(shop.tabs[0].items[0].is_none());
         let item = shop.find(1581).unwrap();
-        assert_eq!(item.options, [ItemOption { id: 30, param: 7 }]);
+        assert_eq!(
+            item.options,
+            [ItemOption {
+                id: 30,
+                param: 7_000_000_000
+            }]
+        );
         if kind == 3 {
             assert_eq!(item.special_currency, Some(459));
             assert_eq!(item.special_price, 9);
@@ -180,6 +186,23 @@ fn all_supported_shop_layouts_options_parts_and_empty_slots() {
         }
     }
     assert!(parse_shop(&Message::new(-44, vec![99, 0])).is_err());
+
+    // PC4.0 shop_type == 3 uses u16 iconSpec (65535 -> -1, >= 32768 stays positive)
+    for (raw_icon, expected) in [(65535u16, -1i32), (40000u16, 40000i32)] {
+        let mut w = MsgWriter::new();
+        w.write_i8(3)
+            .write_u8(1)
+            .write_utf("Spec")
+            .write_u8(1)
+            .write_i16(1581)
+            .write_u16(raw_icon)
+            .write_i32(5)
+            .write_u8(0)
+            .write_i8(0)
+            .write_i8(0);
+        let shop = parse_shop(&Message::from_writer(-44, w)).unwrap();
+        assert_eq!(shop.find(1581).unwrap().special_currency, Some(expected));
+    }
 }
 
 #[test]

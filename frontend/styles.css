@@ -2228,6 +2228,38 @@ progress.stat-meter.ki::-moz-progress-bar {
   font-size: 0.75rem;
 }
 
+.sanboss-phaptac-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.sanboss-phaptac-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.sanboss-phaptac-head h4 {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--text-primary);
+}
+
+.sanboss-phaptac-head .field.checkbox {
+  margin: 0;
+}
+
+.sanboss-phaptac-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .sanboss-disc-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-default);

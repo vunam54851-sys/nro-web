@@ -509,6 +509,10 @@ pub struct AutoSanBossConfig {
     pub go_home_when_empty: bool,
     pub skip_hao_tai: bool,
     pub auto_attack_ak: bool,
+    pub auto_linh_hoi_phap_tac: bool,
+    pub linh_hoi_discard_types_count: i32,
+    pub linh_hoi_min_keep_per_item: i32,
+    pub linh_hoi_ruby_box_use_qty: i32,
     pub selected_bosses_normal: Vec<String>,
     pub selected_bosses_vip: Vec<String>,
     pub selected_skill_ids: Vec<i8>,
@@ -534,6 +538,10 @@ impl Default for AutoSanBossConfig {
             go_home_when_empty: true,
             skip_hao_tai: false,
             auto_attack_ak: true,
+            auto_linh_hoi_phap_tac: false,
+            linh_hoi_discard_types_count: 3,
+            linh_hoi_min_keep_per_item: 2,
+            linh_hoi_ruby_box_use_qty: 25_000,
             selected_bosses_normal: Vec::new(),
             selected_bosses_vip: Vec::new(),
             selected_skill_ids: Vec::new(),
@@ -565,6 +573,10 @@ pub struct SanBossTelemetry {
     pub damage_timeout_sec: i32,
     pub state_label: String,
     pub boss_queue: Vec<BossQueueEntry>,
+    pub phap_tac_types_owned: u8,
+    pub phap_tac_progress_pct: Option<u8>,
+    pub phap_tac_done_count: u32,
+    pub phap_tac_state_label: String,
 }
 
 /// Một dòng vật phẩm trong Auto Dùng Nhiều Item của `AutoTrichXuat`.

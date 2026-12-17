@@ -1,4 +1,4 @@
-import {AUTO_NAMES,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
+import {AUTO_NAMES,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
@@ -693,6 +693,12 @@ function updateSanBossLiveSections(detail,cfg){
   const detN=$('sb-det-normal'),detV=$('sb-det-vip');
   if(detN)detN.textContent=cntN>0?`Có (${fmt(cntN)})`:'Hết';
   if(detV)detV.textContent=cntV>0?`Có (${fmt(cntV)})`:'Hết';
+  const ptOrbs=$('sb-pt-orbs'),ptProg=$('sb-pt-progress'),ptDone=$('sb-pt-done'),ptState=$('sb-pt-state');
+  const orbsOwned=active?(stats.phap_tac_types_owned??countPhapTacTypes(detail)):countPhapTacTypes(detail);
+  if(ptOrbs)ptOrbs.textContent=`${orbsOwned} / 18 loại`;
+  if(ptProg)ptProg.textContent=stats.phap_tac_progress_pct!=null?`${stats.phap_tac_progress_pct}% / 100%`:'—';
+  if(ptDone)ptDone.textContent=`${fmt(stats.phap_tac_done_count||0)} lần`;
+  if(ptState)ptState.textContent=active?(stats.phap_tac_state_label||'Đang gom'):(cfg.auto_linh_hoi_phap_tac?'Đang bật (chờ chạy)':'Đang tắt');
   const discEl=$('sb-disc-countdown');
   if(discEl){
     if(!S.draft?.auto_disconnect_hours_enabled)discEl.textContent='Đang tắt';
@@ -781,6 +787,10 @@ function renderSanBoss(force=false){
   };
   if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=true;
   if(cfg.boss_teleport_lead_ms===undefined)cfg.boss_teleport_lead_ms=1000;
+  if(cfg.auto_linh_hoi_phap_tac===undefined)cfg.auto_linh_hoi_phap_tac=false;
+  if(cfg.linh_hoi_discard_types_count===undefined)cfg.linh_hoi_discard_types_count=3;
+  if(cfg.linh_hoi_min_keep_per_item===undefined)cfg.linh_hoi_min_keep_per_item=2;
+  if(cfg.linh_hoi_ruby_box_use_qty===undefined)cfg.linh_hoi_ruby_box_use_qty=25000;
   configCol.append(
     E('div',{class:'sanboss-check-grid'},sbBool('use_detector_normal','Dùng máy dò Boss thường (1296)'),sbBool('use_detector_vip','Dùng máy dò Boss VIP (1728)')),
     E('div',{class:'sanboss-num-grid'},
@@ -829,6 +839,15 @@ function renderSanBoss(force=false){
     markSanBossDirty();
   }});
   configCol.append(
+    E('div',{class:'sanboss-phaptac-card'},
+      E('div',{class:'sanboss-phaptac-head'},
+        E('h4',{},'Auto lĩnh hội Pháp Tắc'),
+        sbBool('auto_linh_hoi_phap_tac','Bật Auto lĩnh hội Pháp Tắc')),
+      E('p',{class:'subtle-note m-0'},'Đủ 18 Thần Châu (1802–1819) → bay Vách núi đen (20) → Vua Vegeta (15) lĩnh hội, xong tự săn boss tiếp.'),
+      E('div',{class:'sanboss-num-grid sanboss-phaptac-grid'},
+        sbNum('linh_hoi_discard_types_count','Số loại vứt khi đầy túi',1,18),
+        sbNum('linh_hoi_min_keep_per_item','Giữ tối thiểu / loại',1,99),
+        sbNum('linh_hoi_ruby_box_use_qty','SL Hộp Hồng Ngọc SSS (1581)',1,10000000))),
     E('div',{class:'sanboss-disc-card'},
       E('h4',{},'Tự ngắt kết nối & Boss Hao Tài'),
       E('div',{class:'sanboss-disc-row'},
@@ -919,7 +938,11 @@ function renderSanBoss(force=false){
       statRow('Mục tiêu:','sb-target'),
       statRow('Thời gian dame:','sb-damage-time'),
       statRow('Máy dò 1296:','sb-det-normal'),
-      statRow('Máy dò 1728:','sb-det-vip')),
+      statRow('Máy dò 1728:','sb-det-vip'),
+      statRow('Thần Châu (1802–1819):','sb-pt-orbs'),
+      statRow('Tiến độ Pháp Tắc:','sb-pt-progress'),
+      statRow('Đã lĩnh hội:','sb-pt-done'),
+      statRow('TT Pháp Tắc:','sb-pt-state')),
     E('button',{onClick:()=>perform(async()=>{await send('reset_san_boss_stats',[detail.account_id]);toast('Đã xóa danh sách skip & reset thống kê');})},'Xóa skip & Reset'));
 
   const queueCard=E('div',{class:'sanboss-queue-card'},

@@ -1,16 +1,20 @@
 use crate::san_boss::{
-    extract_spawned_boss_name, is_hao_tai_boss_name, server_info_mentions_hao_tai_spawn,
-    SanBossState,
+    count_phap_tac_types, extract_spawned_boss_name, is_hao_tai_boss_name,
+    parse_phap_tac_progress_pct, phap_tac_text_lacks_orbs, phap_tac_text_lacks_ruby,
+    select_phap_tac_discard_types, server_info_mentions_hao_tai_spawn, SanBossState,
+    PHAP_TAC_ITEM_END, PHAP_TAC_ITEM_START, PHAP_TAC_MAP_ID, PHAP_TAC_NPC_ID,
 };
 use crate::{AutoContext, AutoEvent, AutoKind, AutoRunner, AutoSanBossConfig, ToolSettings};
 use nro_protocol::{
-    BagItem, CapsuleDestination, MapCharEntry, MapItemEntry, SkillInfo, TopBossEntry,
-    TopListPacket, ITEM_ID_BOSS_DETECTOR_NORMAL, ITEM_ID_BOSS_DETECTOR_VIP,
-    ITEM_ID_CAPSULE_VIP,
+    BagItem, CapsuleDestination, ItemActionRequest, MapCharEntry, MapItemEntry, MapWaypointEntry,
+    NpcEntry, NpcMenuPacket, SkillInfo, TopBossEntry, TopListPacket, ITEM_ID_BOSS_DETECTOR_NORMAL,
+    ITEM_ID_BOSS_DETECTOR_VIP, ITEM_ID_CAPSULE_VIP, ITEM_ID_RUONG_HONG_NGOC,
 };
 
 struct BossWorld {
     bag: Vec<Option<BagItem>>,
+    npcs: Vec<NpcEntry>,
+    waypoints: Vec<MapWaypointEntry>,
     map_id: u8,
     zone_id: i8,
     x: i16,
@@ -61,6 +65,8 @@ impl BossWorld {
                     options: vec![],
                 }),
             ],
+            npcs: vec![],
+            waypoints: vec![],
             map_id: 5,
             zone_id: 1,
             x: 100,
@@ -103,9 +109,9 @@ impl BossWorld {
     fn ctx(&self) -> AutoContext<'_> {
         AutoContext {
             bag: &self.bag,
-            npcs: &[],
+            npcs: &self.npcs,
             mobs: &[],
-            waypoints: &[],
+            waypoints: &self.waypoints,
             x: self.x,
             y: self.y,
             map_id: self.map_id,
@@ -674,4 +680,495 @@ fn skip_hao_tai_ignores_hao_tai_even_inside_same_map_and_respects_custom_lead_ms
         }
     }
     assert_eq!(attacked_ids, vec![-951]);
+}
+
+fn orb_slot(index_ui: usize, template_id: i16) -> Option<BagItem> {
+    Some(BagItem {
+        index_ui,
+        template_id,
+        quantity: 1,
+        info: format!("Thần Châu {template_id}"),
+        content: String::new(),
+        options: vec![],
+    })
+}
+
+fn reindex_bag(bag: &mut [Option<BagItem>]) {
+    for (idx, slot) in bag.iter_mut().enumerate() {
+        if let Some(it) = slot.as_mut() {
+            it.index_ui = idx;
+        }
+    }
+}
+
+fn consume_one_phap_tac_set(bag: &mut [Option<BagItem>]) {
+    for tid in PHAP_TAC_ITEM_START..=PHAP_TAC_ITEM_END {
+        if let Some(pos) = bag
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|it| it.template_id == tid && it.quantity > 0))
+        {
+            bag[pos] = None;
+        }
+    }
+}
+
+#[test]
+fn phap_tac_parsers_handle_color_tags_and_vietnamese_diacritics() {
+    let menu1 = "Pháp Tắc Thiên Địa vận hành khắp vũ trụ, kẻ đủ duyên mới lĩnh ngộ được.\nTiến độ lĩnh hội: 67% / 100%";
+    assert_eq!(parse_phap_tac_progress_pct(menu1), Some(67));
+    assert!(!phap_tac_text_lacks_ruby(menu1));
+    assert!(!phap_tac_text_lacks_orbs(menu1));
+
+    let menu2_ok = "== LĨNH HỘI PHÁP TẮC THIÊN ĐỊA ==\n\
+        Hiến tế 18 viên Thần Châu khác nhau và 10 Tỷ Hồng Ngọc để nhận 1% tiến độ Lĩnh Hội.\n\
+        • Tiến độ lĩnh hội hiện tại: 100% / 100%\n\
+        |1|• 18 Thần Châu trong túi: |2|Đủ (18/18 loại)\n\
+        |1|• Hồng ngọc (tổng dự trữ): |2|Đủ (2.323.653.527.386 / 10 Tỷ)";
+    assert_eq!(parse_phap_tac_progress_pct(menu2_ok), Some(100));
+    assert!(!phap_tac_text_lacks_ruby(menu2_ok));
+    assert!(!phap_tac_text_lacks_orbs(menu2_ok));
+
+    let menu2_lack_ruby = "|1|• 18 Thần Châu trong túi: |2|Đủ (18/18 loại)\n\
+        |1|• Hồng ngọc (tổng dự trữ): |2|Thiếu (0 / 10 Tỷ)";
+    assert!(phap_tac_text_lacks_ruby(menu2_lack_ruby));
+    assert!(!phap_tac_text_lacks_orbs(menu2_lack_ruby));
+
+    let menu2_lack_orbs = "|1|• 18 Thần Châu trong túi: |2|Thiếu (17/18 loại)\n\
+        |1|• Hồng ngọc (tổng dự trữ): |2|Đủ (50 / 10 Tỷ)";
+    assert!(phap_tac_text_lacks_orbs(menu2_lack_orbs));
+    assert!(!phap_tac_text_lacks_ruby(menu2_lack_orbs));
+
+    assert!(phap_tac_text_lacks_ruby("Không đủ hồng ngọc để lĩnh hội!"));
+}
+
+#[test]
+fn phap_tac_waits_for_loot_then_travels_and_loops_until_sets_exhausted() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_pick: true,
+        verify_loot_pickup: false,
+        auto_linh_hoi_phap_tac: true,
+        selected_bosses_normal: vec!["Fide Đại Đế".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    // Nạp thiếu 1802 (17/18) để boss hunt bắt đầu bình thường; sau khi hạ boss sẽ nhặt đủ 2 bộ 18/18
+    for tid in (PHAP_TAC_ITEM_START + 1)..=PHAP_TAC_ITEM_END {
+        w.bag.push(orb_slot(w.bag.len(), tid));
+        w.bag.push(orb_slot(w.bag.len(), tid));
+    }
+    assert_eq!(count_phap_tac_types(&w.bag), 17);
+
+    // Đang săn boss & hạ boss có đồ rơi -> phải nhặt xong mới được về lĩnh hội!
+    runner.tick(100, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Fide Đại Đế")]);
+    runner.on_event(150, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    w.map_id = 33;
+    w.zone_id = 2;
+    w.map_chars.push(MapCharEntry {
+        char_id: -701,
+        clan_id: -1,
+        name: "Fide Đại Đế".into(),
+        hp: 1000,
+        hp_full: 1000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    runner.tick(500, &w.ctx(), &settings);
+    // Boss chết, rơi 1802 ở map -> trong khi đang LootItems dù có đủ 18/18 vẫn phải nhặt sạch đồ trước
+    w.map_chars.clear();
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 90,
+        template_id: 1802,
+        x: 105,
+        y: 200,
+        player_id: 1234,
+    });
+    w.bag.push(orb_slot(w.bag.len(), 1802));
+    w.bag.push(orb_slot(w.bag.len(), 1802));
+    assert_eq!(count_phap_tac_types(&w.bag), 18);
+    runner.tick(600, &w.ctx(), &settings); // vào LootItems
+    let loot_pick = runner.tick(1200, &w.ctx(), &settings);
+    assert!(
+        loot_pick.packets.iter().any(|p| p.cmd == -20),
+        "Phải nhặt đồ trước khi về lĩnh hội"
+    );
+    assert_ne!(w.map_id, PHAP_TAC_MAP_ID);
+
+    // Đồ đã nhặt sạch -> hết loot -> kích hoạt bay về Vách núi đen (20)
+    w.item_maps.clear();
+    runner.tick(1500, &w.ctx(), &settings);
+    let open_cap = runner.tick(1600, &w.ctx(), &settings);
+    assert_eq!(open_cap.packets.len(), 1);
+    assert_eq!(open_cap.packets[0].cmd, -43); // Mở Capsule VIP 194
+
+    // Capsule trả về có Vách núi đen -> chọn bay thẳng
+    let cap_list = vec![
+        CapsuleDestination {
+            map_name: "Đảo Kamê".into(),
+            planet_name: "Trái Đất".into(),
+        },
+        CapsuleDestination {
+            map_name: "Vách núi đen".into(),
+            planet_name: "Xayda".into(),
+        },
+    ];
+    let sel_cap = runner.on_event(1700, &w.ctx(), AutoEvent::CapsuleMaps(&cap_list), &settings);
+    assert_eq!(sel_cap.packets.len(), 1);
+    assert_eq!(sel_cap.packets[0].cmd, -91);
+
+    // Đã tới map 20 có NPC Vua Vegeta (15)
+    w.map_id = PHAP_TAC_MAP_ID;
+    w.npcs.push(NpcEntry {
+        index: 0,
+        template_id: PHAP_TAC_NPC_ID as i8,
+        x: 300,
+        y: 200,
+        status: 0,
+        avatar: 0,
+    });
+    runner.notify_farm_map_changed(PHAP_TAC_MAP_ID);
+    runner.tick(1800, &w.ctx(), &settings); // chuyển sang PhapTacOpenNpc
+    let open_npc = runner.tick(1900, &w.ctx(), &settings);
+    assert!(open_npc.packets.iter().any(|p| p.cmd == 33));
+
+    // Vòng 1: Panel 1 (67%) -> chọn index 0 -> Panel 2 -> Đồng ý index 0
+    let p1 = NpcMenuPacket {
+        npc_id: PHAP_TAC_NPC_ID,
+        say: "Tiến độ lĩnh hội: 67% / 100%".into(),
+        options: vec!["Lĩnh hội Pháp Tắc".into(), "Đóng".into()],
+    };
+    let sel0 = runner.on_event(2000, &w.ctx(), AutoEvent::Menu(&p1), &settings);
+    assert_eq!(sel0.packets.len(), 1);
+    assert_eq!(sel0.packets[0].cmd, 32);
+    assert_eq!(sel0.packets[0].reader().read_i16().unwrap(), PHAP_TAC_NPC_ID);
+
+    let p2 = NpcMenuPacket {
+        npc_id: PHAP_TAC_NPC_ID,
+        say: "• Tiến độ lĩnh hội hiện tại: 67% / 100%\n|1|• Hồng ngọc (tổng dự trữ): |2|Đủ (500 / 10 Tỷ)".into(),
+        options: vec!["Đồng ý".into(), "Từ chối".into()],
+    };
+    let confirm0 = runner.on_event(2100, &w.ctx(), AutoEvent::Menu(&p2), &settings);
+    assert_eq!(confirm0.packets.len(), 1);
+    assert_eq!(confirm0.packets[0].cmd, 32);
+
+    // Server trừ 1 bộ 18/18 -> vẫn còn 1 bộ nữa!
+    consume_one_phap_tac_set(&mut w.bag);
+    assert_eq!(count_phap_tac_types(&w.bag), 18);
+    let after_c1 = runner.tick(2200, &w.ctx(), &settings);
+    assert_eq!(after_c1.san_boss_stats.as_ref().unwrap().phap_tac_done_count, 1);
+
+    // Sau settle 350ms, tự động lặp lại mở NPC 15 cho bộ thứ 2 (dù đạt 100%)
+    runner.tick(2600, &w.ctx(), &settings);
+    let open_npc_2 = runner.tick(2700, &w.ctx(), &settings);
+    assert!(open_npc_2.packets.iter().any(|p| p.cmd == 33));
+
+    let p1_full = NpcMenuPacket {
+        npc_id: PHAP_TAC_NPC_ID,
+        say: "Tiến độ lĩnh hội: 100% / 100%".into(),
+        options: vec!["Lĩnh hội Pháp Tắc".into()],
+    };
+    runner.on_event(2800, &w.ctx(), AutoEvent::Menu(&p1_full), &settings);
+    let p2_full = NpcMenuPacket {
+        npc_id: PHAP_TAC_NPC_ID,
+        say: "• Tiến độ lĩnh hội hiện tại: 100% / 100%\n|1|• Hồng ngọc: |2|Đủ".into(),
+        options: vec!["Đồng ý".into(), "Từ chối".into()],
+    };
+    runner.on_event(2900, &w.ctx(), AutoEvent::Menu(&p2_full), &settings);
+
+    // Trừ hết bộ thứ 2 -> còn 0/18 -> quay lại dò boss!
+    consume_one_phap_tac_set(&mut w.bag);
+    assert_eq!(count_phap_tac_types(&w.bag), 0);
+    runner.tick(3000, &w.ctx(), &settings);
+    runner.tick(3400, &w.ctx(), &settings);
+    let back_to_boss = runner.tick(3500, &w.ctx(), &settings);
+    assert!(back_to_boss.packets.iter().any(|p| p.cmd == -43)); // Dùng lại máy dò boss
+    let stats = back_to_boss.san_boss_stats.unwrap();
+    assert_eq!(stats.phap_tac_done_count, 2);
+    assert_eq!(stats.phap_tac_progress_pct, Some(100));
+    assert_eq!(stats.phap_tac_types_owned, 0);
+}
+
+#[test]
+fn phap_tac_xmap_fallback_from_vegeta_to_map_20() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_linh_hoi_phap_tac: true,
+        selected_bosses_normal: vec!["Fide Đại Đế".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    for tid in PHAP_TAC_ITEM_START..=PHAP_TAC_ITEM_END {
+        w.bag.push(orb_slot(w.bag.len(), tid));
+    }
+
+    // Tick -> kích hoạt bay map 20 -> mở Capsule
+    runner.tick(100, &w.ctx(), &settings);
+    let cap_open = runner.tick(200, &w.ctx(), &settings);
+    assert_eq!(cap_open.packets[0].cmd, -43);
+
+    // Capsule chỉ có Thành phố Vegeta (19), không có Vách núi đen (20)
+    let cap_list = vec![
+        CapsuleDestination {
+            map_name: "Đảo Kamê".into(),
+            planet_name: "Trái Đất".into(),
+        },
+        CapsuleDestination {
+            map_name: "Thành phố Vegeta".into(),
+            planet_name: "Xayda".into(),
+        },
+    ];
+    let fly_19 = runner.on_event(300, &w.ctx(), AutoEvent::CapsuleMaps(&cap_list), &settings);
+    assert_eq!(fly_19.packets[0].cmd, -91);
+
+    // Tới map 19, có cổng tới map 20 ("Vách núi đen")
+    w.map_id = 19;
+    w.waypoints.push(MapWaypointEntry {
+        min_x: 10,
+        min_y: 180,
+        max_x: 40,
+        max_y: 220,
+        is_enter: true,
+        is_offline: false,
+        name: "Vách núi đen".into(),
+    });
+    runner.notify_farm_map_changed(19);
+    let walk_20 = runner.tick(400, &w.ctx(), &settings);
+    assert!(walk_20.packets.iter().any(|p| p.cmd == -7)); // Request change map
+
+    // Sang tới map 20 -> mở NPC 15
+    w.map_id = PHAP_TAC_MAP_ID;
+    w.waypoints.clear();
+    w.npcs.push(NpcEntry {
+        index: 0,
+        template_id: PHAP_TAC_NPC_ID as i8,
+        x: 300,
+        y: 200,
+        status: 0,
+        avatar: 0,
+    });
+    runner.notify_farm_map_changed(PHAP_TAC_MAP_ID);
+    runner.tick(500, &w.ctx(), &settings);
+    let open_npc = runner.tick(600, &w.ctx(), &settings);
+    assert!(open_npc.packets.iter().any(|p| p.cmd == 33));
+}
+
+#[test]
+fn phap_tac_bag_full_discards_top_k_excess_and_preserves_min_keep() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_linh_hoi_phap_tac: true,
+        linh_hoi_discard_types_count: 2,
+        linh_hoi_min_keep_per_item: 2,
+        selected_bosses_normal: vec!["Fide Đại Đế".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    // 5x 1802, 4x 1803, 3x 1804, 2x 1805, 1x 1806 -> đầy 100% túi (< 18/18 loại)
+    for _ in 0..5 {
+        w.bag.push(orb_slot(w.bag.len(), 1802));
+    }
+    for _ in 0..4 {
+        w.bag.push(orb_slot(w.bag.len(), 1803));
+    }
+    for _ in 0..3 {
+        w.bag.push(orb_slot(w.bag.len(), 1804));
+    }
+    for _ in 0..2 {
+        w.bag.push(orb_slot(w.bag.len(), 1805));
+    }
+    w.bag.push(orb_slot(w.bag.len(), 1806));
+    reindex_bag(&mut w.bag);
+
+    assert_eq!(
+        select_phap_tac_discard_types(&w.bag, 2, 2),
+        vec![1802, 1803]
+    );
+
+    // Bắt đầu dọn: chỉ được vứt 3 viên 1802 và 2 viên 1803 (giữ min=2 mỗi loại, không đụng 1804/1805/1806)
+    runner.tick(100, &w.ctx(), &settings);
+    let mut t = 200;
+    let mut discarded_tids = Vec::new();
+    for _ in 0..10 {
+        let out = runner.tick(t, &w.ctx(), &settings);
+        if let Some(pkt) = out.packets.iter().find(|p| p.cmd == -43) {
+            let mut r = pkt.reader();
+            let action = r.read_i8().unwrap();
+            let where_loc = r.read_i8().unwrap();
+            let slot = r.read_i8().unwrap() as u8 as usize;
+            assert_eq!(action, 1);
+            assert_eq!(where_loc, 1);
+            let tid = w.bag[slot].as_ref().unwrap().template_id;
+            discarded_tids.push(tid);
+
+            // Server gửi ItemActionRequest -> AutoRunner chuyển cho SanBossRunner xác nhận action=2
+            let req = ItemActionRequest {
+                action: 1,
+                where_loc: 1,
+                slot: slot as i8,
+                info: "Bạn muốn vứt bỏ vật phẩm?".into(),
+            };
+            let confirm =
+                runner.on_event(t + 50, &w.ctx(), AutoEvent::ItemAction(&req), &settings);
+            assert_eq!(confirm.packets.len(), 1);
+            let mut cr = confirm.packets[0].reader();
+            assert_eq!(cr.read_i8().unwrap(), 2);
+            assert_eq!(cr.read_i8().unwrap(), 1);
+            assert_eq!(cr.read_i8().unwrap() as u8 as usize, slot);
+
+            w.bag[slot] = None;
+            // Tick xác nhận túi đã trừ slot, rồi chờ qua pacing 250ms trước ô tiếp theo
+            runner.tick(t + 100, &w.ctx(), &settings);
+            t += 400;
+        } else {
+            break;
+        }
+    }
+
+    assert_eq!(discarded_tids.iter().filter(|&&id| id == 1802).count(), 3);
+    assert_eq!(discarded_tids.iter().filter(|&&id| id == 1803).count(), 2);
+    assert_eq!(discarded_tids.len(), 5);
+    assert_eq!(
+        w.bag
+            .iter()
+            .flatten()
+            .filter(|i| i.template_id == 1802)
+            .count(),
+        2
+    );
+    assert_eq!(
+        w.bag
+            .iter()
+            .flatten()
+            .filter(|i| i.template_id == 1803)
+            .count(),
+        2
+    );
+    assert_eq!(
+        w.bag
+            .iter()
+            .flatten()
+            .filter(|i| i.template_id == 1804)
+            .count(),
+        3
+    );
+
+    // Sau khi dọn xong -> tiếp tục quét máy dò Boss!
+    let next_scan = runner.tick(t + 500, &w.ctx(), &settings);
+    assert!(next_scan.packets.iter().any(|p| p.cmd == -43));
+
+    // Trường hợp túi đầy nhưng KHÔNG có loại nào > min_keep -> ghi log cảnh báo, không vứt nhầm
+    let mut w_min = BossWorld::new();
+    w_min.bag.push(orb_slot(w_min.bag.len(), 1802));
+    w_min.bag.push(orb_slot(w_min.bag.len(), 1802));
+    w_min.bag.push(orb_slot(w_min.bag.len(), 1803));
+    reindex_bag(&mut w_min.bag);
+    let mut runner2 = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let res = runner2.tick(100, &w_min.ctx(), &settings);
+    assert!(res
+        .logs
+        .iter()
+        .any(|l| l.contains("không có Thần Châu nào vượt mức giữ tối thiểu")));
+    assert_eq!(
+        w_min
+            .bag
+            .iter()
+            .flatten()
+            .filter(|i| i.template_id == 1802)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn phap_tac_ruby_shortage_opens_1581_then_retries_and_suspends_when_empty() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_linh_hoi_phap_tac: true,
+        linh_hoi_ruby_box_use_qty: 3,
+        selected_bosses_normal: vec!["Fide Đại Đế".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.map_id = PHAP_TAC_MAP_ID;
+    w.npcs.push(NpcEntry {
+        index: 0,
+        template_id: PHAP_TAC_NPC_ID as i8,
+        x: 300,
+        y: 200,
+        status: 0,
+        avatar: 0,
+    });
+    w.bag.push(Some(BagItem {
+        index_ui: w.bag.len(),
+        template_id: ITEM_ID_RUONG_HONG_NGOC,
+        quantity: 10,
+        info: "Hộp Hồng Ngọc SSS".into(),
+        content: String::new(),
+        options: vec![],
+    }));
+    for tid in PHAP_TAC_ITEM_START..=PHAP_TAC_ITEM_END {
+        w.bag.push(orb_slot(w.bag.len(), tid));
+    }
+
+    // Vào thẳng NPC 15 -> Panel 1 -> Panel 2 báo Thiếu Hồng Ngọc
+    runner.tick(100, &w.ctx(), &settings);
+    runner.tick(200, &w.ctx(), &settings);
+    let p1 = NpcMenuPacket {
+        npc_id: PHAP_TAC_NPC_ID,
+        say: "Tiến độ lĩnh hội: 67% / 100%".into(),
+        options: vec!["Lĩnh hội Pháp Tắc".into()],
+    };
+    runner.on_event(300, &w.ctx(), AutoEvent::Menu(&p1), &settings);
+    let p2_short = NpcMenuPacket {
+        npc_id: PHAP_TAC_NPC_ID,
+        say: "|1|• 18 Thần Châu trong túi: |2|Đủ (18/18 loại)\n\
+              |1|• Hồng ngọc (tổng dự trữ): |2|Thiếu (0 / 10 Tỷ)"
+            .into(),
+        options: vec!["Đồng ý".into(), "Từ chối".into()],
+    };
+    runner.on_event(400, &w.ctx(), AutoEvent::Menu(&p2_short), &settings);
+
+    // Mở đúng 3 hộp 1581
+    let use_boxes = runner.tick(500, &w.ctx(), &settings);
+    assert_eq!(use_boxes.packets.len(), 3);
+    assert!(use_boxes.packets.iter().all(|p| p.cmd == -43));
+    let box_slot = w
+        .bag
+        .iter()
+        .position(|s| {
+            s.as_ref()
+                .is_some_and(|i| i.template_id == ITEM_ID_RUONG_HONG_NGOC)
+        })
+        .unwrap();
+    w.bag[box_slot].as_mut().unwrap().quantity -= 3;
+
+    // Xong 3 hộp -> tự quay lại mở NPC 15 để thử lĩnh hội tiếp
+    runner.tick(600, &w.ctx(), &settings);
+    let retry_npc = runner.tick(700, &w.ctx(), &settings);
+    assert!(retry_npc.packets.iter().any(|p| p.cmd == 33));
+
+    // Nếu giờ hộp 1581 = 0 và vẫn báo thiếu Hồng Ngọc -> tạm bỏ qua Lĩnh Hội, không dừng Auto Săn Boss!
+    w.bag[box_slot] = None;
+    runner.on_event(800, &w.ctx(), AutoEvent::Menu(&p1), &settings);
+    let suspend_out = runner.on_event(900, &w.ctx(), AutoEvent::Menu(&p2_short), &settings);
+    assert!(!suspend_out.stopped);
+    assert!(suspend_out
+        .logs
+        .iter()
+        .any(|l| l.contains("Hết Hộp Hồng Ngọc SSS (1581)")));
+    let back_to_hunt = runner.tick(1000, &w.ctx(), &settings);
+    assert!(!back_to_hunt.stopped);
+    assert!(back_to_hunt.packets.iter().any(|p| p.cmd == -43)); // Quét máy dò Boss tiếp!
 }

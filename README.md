@@ -125,6 +125,40 @@ Nếu chưa có vault mà thiếu/sai biến tạo admin, backend dừng với l
 
 **Nâng cấp Compose cũ:** Compose giữ `NRO_KEY_FILE=/app/secrets/vault.key` và hai named volume hiện có để tiếp tục đọc khóa cũ. Docker image chạy riêng/Railway mặc định dùng khóa cùng `/app/data`. Không đổi đường dẫn khóa của một vault đã có nếu chưa chuyển đúng khóa gốc.
 
+## Render / Koyeb với Supabase (lưu vault từ xa khi không có Persistent Disk)
+
+Nếu chạy trên dịch vụ không có ổ đĩa bền vững (ví dụ Render/Koyeb Free kèm bot tự ping `/healthz`), bạn có thể lưu bản mã hóa `NROVAULT1` của `dashboard.vault` lên **Supabase** và giữ khóa giải mã trong biến môi trường:
+
+1. Trong **Supabase → SQL Editor**, tạo bảng và bật RLS (chỉ `service_role` đọc/ghi được):
+
+```sql
+create table if not exists public.nro_vault (
+  id text primary key,
+  payload text not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.nro_vault enable row level security;
+```
+
+2. Tạo khóa mã hóa AES-256-GCM 32 byte bằng lệnh `nro-web keygen` (hoặc `openssl rand -hex 32`), lưu cẩn thận giá trị `NRO_KEY_HEX` (64 ký tự hex) — **không đưa khóa này vào Git hay lưu lên Supabase**.
+
+3. Đặt các biến môi trường trên Render / Koyeb (Root Directory **NroWeb**, Runtime **Docker**):
+
+```text
+NRO_PUBLIC_URL=https://your-app.onrender.com
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+NRO_KEY_HEX=64-hex-chars-from-keygen
+NRO_ADMIN_USERNAME=admin
+NRO_ADMIN_PASSWORD=your-strong-password-12-chars
+```
+
+- Tùy chọn: `SUPABASE_VAULT_TABLE` (mặc định `nro_vault`), `SUPABASE_VAULT_ID` (mặc định `default`), hoặc dùng `NRO_KEY_BASE64` thay cho `NRO_KEY_HEX`.
+- Khi `SUPABASE_URL` và `SUPABASE_SERVICE_ROLE_KEY` được đặt, backend tự đồng bộ `dashboard.vault` đã mã hóa lên Supabase, tự ping giữ hoạt động Supabase mỗi 12 giờ, và từ chối khởi động (fail closed) nếu thiếu khóa hoặc sai khóa thay vì ghi đè dữ liệu.
+- Sau khi container đã tạo admin lần đầu thành công, có thể xóa `NRO_ADMIN_PASSWORD` khỏi Variables.
+- Lưu ý: các lượt Auto đang chạy dở vẫn dừng nếu container bị hạ tầng restart bất ngờ (vì tiến độ Auto nằm trên RAM).
+
 ## Dữ liệu và vận hành
 
 `data/dashboard.vault` chứa thông tin acc/cài đặt được mã hóa AES-256-GCM. Local/Compose giữ khóa ở `secrets/vault.key`; Docker image chạy riêng/Railway mặc định dùng `/app/data/vault.key`, cùng volume dữ liệu. `NRO_KEY_FILE` luôn được tôn trọng nếu đặt rõ. Mật khẩu dashboard lưu dạng Argon2 hash. API không trả lại mật khẩu game. Cần giữ cả dữ liệu **và** khóa khi sao lưu/chuyển máy, và bảo vệ quyền truy cập nơi lưu. Mất khóa sẽ không giải mã được dữ liệu. Source/static/Windows zip không chứa dữ liệu runtime hoặc khóa.

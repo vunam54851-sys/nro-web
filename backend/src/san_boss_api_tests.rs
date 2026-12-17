@@ -13,6 +13,10 @@ async fn san_boss_bootstrap_settings_and_validation() {
     assert!(supported.iter().any(|v| v == "AutoSanBoss"));
     assert_eq!(boot["defaults"]["auto_san_boss"]["use_detector_normal"], true);
     assert_eq!(boot["defaults"]["auto_san_boss"]["boss_damage_timeout_sec"], 5);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["auto_linh_hoi_phap_tac"], false);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["linh_hoi_discard_types_count"], 3);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["linh_hoi_min_keep_per_item"], 2);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["linh_hoi_ruby_box_use_qty"], 25_000);
 
     assert_eq!(
         call(&state, Method::POST, "/api/accounts", ident, Some(account("boss1")), origin)
@@ -133,6 +137,22 @@ async fn san_boss_bootstrap_settings_and_validation() {
     conflict_hao_tai.disconnect_on_hao_tai = true;
     conflict_hao_tai.auto_san_boss.skip_hao_tai = true;
     assert!(validate_settings(&conflict_hao_tai).is_err());
+
+    for bad_types in [0, 19] {
+        let mut c = ToolSettings::default();
+        c.auto_san_boss.linh_hoi_discard_types_count = bad_types;
+        assert!(validate_settings(&c).is_err());
+    }
+    for bad_keep in [0, 100] {
+        let mut c = ToolSettings::default();
+        c.auto_san_boss.linh_hoi_min_keep_per_item = bad_keep;
+        assert!(validate_settings(&c).is_err());
+    }
+    for bad_ruby in [0, 10_000_001] {
+        let mut c = ToolSettings::default();
+        c.auto_san_boss.linh_hoi_ruby_box_use_qty = bad_ruby;
+        assert!(validate_settings(&c).is_err());
+    }
 
     let mut trade_cfg = nro_core::TradeQueueConfig::default();
     trade_cfg.auto_disconnect_hours_enabled = true;

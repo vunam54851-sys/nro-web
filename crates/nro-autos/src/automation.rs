@@ -318,6 +318,9 @@ impl AutoRunner {
     }
 
     pub fn notify_farm_map_changed(&mut self, new_map_id: u8) {
+        if let AutoEngine::SanBoss(r) = &mut self.engine {
+            r.on_map_id_changed(new_map_id);
+        }
         if let AutoEngine::FarmQuai(r) = &mut self.engine {
             r.on_map_changed(new_map_id);
         }
@@ -565,6 +568,11 @@ impl AutoRunner {
             return self.waiting_to_resume();
         }
         if let AutoEvent::ItemAction(request) = event {
+            if !self.discard.active() {
+                if let AutoEngine::SanBoss(r) = &mut self.engine {
+                    return r.on_event(now, ctx, AutoEvent::ItemAction(request));
+                }
+            }
             let kind = self.kind();
             return self
                 .discard

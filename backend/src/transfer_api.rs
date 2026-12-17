@@ -55,7 +55,7 @@ pub(super) async fn import_accounts(
         validate_account(account, &next)?;
     }
     if !input.preview {
-        save(&state, &next)?;
+        save(&state, &next).await?;
         let store = next.core();
         for account in &store.accounts_file.accounts {
             if ids.contains(&account.id) {

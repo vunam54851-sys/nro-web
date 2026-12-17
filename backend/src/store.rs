@@ -1,3 +1,5 @@
+#[cfg(feature = "supabase")]
+use crate::supabase::{SupabaseConfig, SupabaseStore};
 use aes_gcm::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
     Aes256Gcm, Nonce,
@@ -35,8 +37,15 @@ impl Stored {
     }
 }
 
+enum VaultBackend {
+    Local { path: PathBuf },
+    #[cfg(feature = "supabase")]
+    Supabase(SupabaseStore),
+}
+
 pub struct Vault {
-    path: PathBuf,
+    data_dir: PathBuf,
+    backend: VaultBackend,
     cipher: Aes256Gcm,
 }
 
@@ -127,6 +136,7 @@ impl Vault {
         if key_created {
             private_file(key_path, &Aes256Gcm::generate_key(OsRng), true)?;
         }
+        let path = data_dir.join("dashboard.vault");
         let vault = Self::open(data_dir, key_path)?;
         let stored = Stored {
             owner,
@@ -139,26 +149,83 @@ impl Vault {
         Ok((vault, stored, key_created))
     }
 
+    #[cfg(feature = "supabase")]
+    pub async fn bootstrap_supabase(
+        data_dir: PathBuf,
+        config: SupabaseConfig,
+        key: [u8; 32],
+        owner: impl FnOnce() -> Result<Owner, String>,
+    ) -> Result<(Self, Stored, BootstrapReport), String> {
+        let store = SupabaseStore::new(config)?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|_| "Khóa dữ liệu không hợp lệ".to_string())?;
+        let vault = Self {
+            data_dir,
+            backend: VaultBackend::Supabase(store.clone()),
+            cipher,
+        };
+        if let Some(bytes) = store.fetch_vault().await? {
+            let stored = vault.unseal(&bytes)?;
+            return Ok((
+                vault,
+                stored,
+                BootstrapReport {
+                    key_created: false,
+                    admin_created: false,
+                },
+            ));
+        }
+        let owner = owner()?;
+        let stored = Stored {
+            owner,
+            accounts: AccountsFile::default(),
+            presets: PresetsFile::default(),
+        };
+        let bytes = vault.seal(&stored)?;
+        store.insert_vault(&bytes).await?;
+        Ok((
+            vault,
+            stored,
+            BootstrapReport {
+                key_created: false,
+                admin_created: true,
+            },
+        ))
+    }
+
     pub fn open(data_dir: &Path, key_path: &Path) -> Result<Self, String> {
         let key = fs::read(key_path).map_err(|_| "Không đọc được NRO_KEY_FILE; kiểm tra đường dẫn/quyền truy cập. Nếu vault đã tồn tại, cần khôi phục khóa gốc")?;
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Khóa dữ liệu không hợp lệ")?;
         Ok(Self {
-            path: data_dir.join("dashboard.vault"),
+            data_dir: data_dir.to_path_buf(),
+            backend: VaultBackend::Local {
+                path: data_dir.join("dashboard.vault"),
+            },
             cipher,
         })
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+        self.data_dir.clone()
     }
 
-    pub fn load(&self) -> Result<Stored, String> {
-        let bytes = fs::read(&self.path)
-            .map_err(|_| "Chưa thiết lập dashboard hoặc không đọc được dữ liệu")?;
+    pub fn supabase_description(&self) -> Option<String> {
+        match &self.backend {
+            VaultBackend::Local { .. } => None,
+            #[cfg(feature = "supabase")]
+            VaultBackend::Supabase(store) => Some(store.description()),
+        }
+    }
+
+    pub async fn touch_supabase(&self) -> Result<(), String> {
+        match &self.backend {
+            VaultBackend::Local { .. } => Ok(()),
+            #[cfg(feature = "supabase")]
+            VaultBackend::Supabase(store) => store.touch().await,
+        }
+    }
+
+    fn unseal(&self, bytes: &[u8]) -> Result<Stored, String> {
         if bytes.len() < 37 || &bytes[..9] != b"NROVAULT1" {
             return Err("Tệp dữ liệu không hợp lệ".into());
         }
@@ -176,6 +243,34 @@ impl Vault {
                 "Không giải mã được dữ liệu; hãy kiểm tra khóa, không tạo dữ liệu thay thế"
             })?;
         serde_json::from_slice(&plain).map_err(|_| "Cấu trúc dữ liệu không hợp lệ".into())
+    }
+
+    pub fn load(&self) -> Result<Stored, String> {
+        let VaultBackend::Local { path } = &self.backend else {
+            return Err("Vault Supabase cần đọc bất đồng bộ".into());
+        };
+        let bytes = fs::read(path)
+            .map_err(|_| "Chưa thiết lập dashboard hoặc không đọc được dữ liệu")?;
+        self.unseal(&bytes)
+    }
+
+    #[cfg(test)]
+    pub async fn load_async(&self) -> Result<Stored, String> {
+        match &self.backend {
+            VaultBackend::Local { path } => {
+                let bytes = fs::read(path)
+                    .map_err(|_| "Chưa thiết lập dashboard hoặc không đọc được dữ liệu")?;
+                self.unseal(&bytes)
+            }
+            #[cfg(feature = "supabase")]
+            VaultBackend::Supabase(store) => {
+                let bytes = store
+                    .fetch_vault()
+                    .await?
+                    .ok_or("Chưa thiết lập vault trên Supabase")?;
+                self.unseal(&bytes)
+            }
+        }
     }
 
     fn seal(&self, state: &Stored) -> Result<Vec<u8>, String> {
@@ -197,15 +292,32 @@ impl Vault {
         Ok(bytes)
     }
 
-    pub fn save(&self, state: &Stored) -> Result<(), String> {
-        let bytes = self.seal(state)?;
+    fn save_local_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let suffix: String = bytes[9..21].iter().map(|b| format!("{b:02x}")).collect();
-        let temp = self.path.with_extension(format!("{suffix}.tmp"));
-        private_file(&temp, &bytes, true)?;
-        if fs::rename(&temp, &self.path).is_err() {
+        let temp = path.with_extension(format!("{suffix}.tmp"));
+        private_file(&temp, bytes, true)?;
+        if fs::rename(&temp, path).is_err() {
             let _ = fs::remove_file(&temp);
             return Err("Không thể lưu thay đổi; dữ liệu đang chạy được giữ nguyên".into());
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn save(&self, state: &Stored) -> Result<(), String> {
+        let VaultBackend::Local { path } = &self.backend else {
+            return Err("Vault Supabase cần lưu bất đồng bộ".into());
+        };
+        let bytes = self.seal(state)?;
+        Self::save_local_bytes(path, &bytes)
+    }
+
+    pub async fn save_async(&self, state: &Stored) -> Result<(), String> {
+        let bytes = self.seal(state)?;
+        match &self.backend {
+            VaultBackend::Local { path } => Self::save_local_bytes(path, &bytes),
+            #[cfg(feature = "supabase")]
+            VaultBackend::Supabase(store) => store.upsert_vault(&bytes).await,
+        }
     }
 }

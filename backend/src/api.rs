@@ -146,10 +146,11 @@ fn missing() -> ApiError {
         "Không tìm thấy tài khoản hoặc mục đã chọn".into(),
     )
 }
-fn save(state: &AppState, stored: &Stored) -> Result<()> {
+async fn save(state: &AppState, stored: &Stored) -> Result<()> {
     state
         .vault
-        .save(stored)
+        .save_async(stored)
+        .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
@@ -673,6 +674,21 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     if sb.selected_skill_ids.len() > 256 || sb.selected_skill_ids.iter().any(|&id| id < 0) {
         return Err(bad("Invalid setting: auto_san_boss.selected_skill_ids"));
     }
+    if !(1..=18).contains(&sb.linh_hoi_discard_types_count) {
+        return Err(bad(
+            "Invalid setting: auto_san_boss.linh_hoi_discard_types_count",
+        ));
+    }
+    if !(1..=99).contains(&sb.linh_hoi_min_keep_per_item) {
+        return Err(bad(
+            "Invalid setting: auto_san_boss.linh_hoi_min_keep_per_item",
+        ));
+    }
+    if !(1..=10_000_000).contains(&sb.linh_hoi_ruby_box_use_qty) {
+        return Err(bad(
+            "Invalid setting: auto_san_boss.linh_hoi_ruby_box_use_qty",
+        ));
+    }
     let tx = &settings.auto_trich_xuat;
     if !(1..=86_400).contains(&tx.extract_delay_seconds) {
         return Err(bad("Invalid setting: auto_trich_xuat.extract_delay_seconds"));
@@ -754,7 +770,7 @@ async fn add_account(
     }
     let mut next = world.stored.clone();
     next.accounts.accounts.push(account.clone());
-    save(&state, &next)?;
+    save(&state, &next).await?;
     let store = next.core();
     world.manager.add_account(account, &store);
     world.stored = next;
@@ -789,7 +805,7 @@ async fn edit_account(
         .iter_mut()
         .find(|a| a.id == id)
         .unwrap() = account.clone();
-    save(&state, &next)?;
+    save(&state, &next).await?;
     let store = next.core();
     world.manager.send(
         &id,
@@ -822,7 +838,7 @@ async fn delete_accounts(
     next.accounts
         .accounts
         .retain(|a| !input.ids.contains(&a.id));
-    save(&state, &next)?;
+    save(&state, &next).await?;
     for id in &input.ids {
         world.manager.remove_account(id);
     }
@@ -847,7 +863,7 @@ async fn settings(
             account.overrides = Some(input.settings.clone());
         }
     }
-    save(&state, &next)?;
+    save(&state, &next).await?;
     world.manager.broadcast(
         &input.ids,
         AccountCommand::UpdateSettings {
@@ -870,7 +886,7 @@ async fn preset(
     let mut world = state.world.lock().await;
     let mut next = world.stored.clone();
     next.presets.presets.insert(name.clone(), preset);
-    save(&state, &next)?;
+    save(&state, &next).await?;
     let store = next.core();
     for account in &next.accounts.accounts {
         if account.preset == name && account.overrides.is_none() {
@@ -907,7 +923,7 @@ async fn delete_preset(
     if next.presets.presets.remove(&name).is_none() {
         return Err(missing());
     }
-    save(&state, &next)?;
+    save(&state, &next).await?;
     world.stored = next;
     Ok(Json(json!({"ok":true})))
 }
@@ -936,7 +952,7 @@ async fn apply_preset(
             account.overrides = None;
         }
     }
-    save(&state, &next)?;
+    save(&state, &next).await?;
     world.manager.broadcast(
         &input.ids,
         AccountCommand::UpdateSettings {
@@ -966,7 +982,7 @@ async fn server(
     let mut world = state.world.lock().await;
     let mut next = world.stored.clone();
     next.accounts.servers.insert(name.clone(), endpoint.clone());
-    save(&state, &next)?;
+    save(&state, &next).await?;
     for account in &next.accounts.accounts {
         if account.server == name {
             world.manager.send(
@@ -999,7 +1015,7 @@ async fn delete_server(
     if next.accounts.servers.remove(&name).is_none() {
         return Err(missing());
     }
-    save(&state, &next)?;
+    save(&state, &next).await?;
     world.stored = next;
     Ok(Json(json!({"ok":true})))
 }

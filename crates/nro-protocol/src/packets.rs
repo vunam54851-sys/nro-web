@@ -7,7 +7,7 @@ use crate::{Message, MsgWriter, ProtocolError, DEFAULT_IS_READ_INT};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemOption {
     pub id: i16,
-    pub param: i32,
+    pub param: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,7 +440,7 @@ fn read_item_slot_array(
         let mut options = Vec::with_capacity(opt_count);
         for _ in 0..opt_count {
             let opt_id = r.read_i16()?;
-            let param = r.read_i32()?;
+            let param = r.read_i64()?;
             if opt_id != -1 {
                 options.push(ItemOption { id: opt_id, param });
             }
@@ -970,7 +970,7 @@ mod tests {
             .write_utf("")
             .write_u8(1)
             .write_i16(30)
-            .write_i32(1);
+            .write_i64(5_000_000_000);
         // Slot 3: Rương Hồng Ngọc (1581) x 99 (ô gộp thứ 2)
         w.write_i16(ITEM_ID_RUONG_HONG_NGOC)
             .write_i32(99)
@@ -987,6 +987,13 @@ mod tests {
                 assert!(slots[1].is_none());
                 assert_eq!(slots[2].as_ref().unwrap().template_id, 459);
                 assert_eq!(slots[2].as_ref().unwrap().quantity, 17);
+                assert_eq!(
+                    slots[2].as_ref().unwrap().options,
+                    [ItemOption {
+                        id: 30,
+                        param: 5_000_000_000
+                    }]
+                );
                 assert_eq!(slots[3].as_ref().unwrap().template_id, 1581);
                 assert_eq!(slots[3].as_ref().unwrap().quantity, 99);
             }
@@ -1154,6 +1161,90 @@ mod tests {
                 char_id: 42,
                 is_namek: false,
             }
+        );
+    }
+
+    #[test]
+    fn parse_sub_command_char_info_decodes_i64_item_options_in_body_bag_and_box() {
+        let mut w = MsgWriter::new();
+        w.write_i8(0) // sub = 0
+            .write_i32(12345)
+            .write_i8(1) // task_id
+            .write_i8(0) // gender
+            .write_i16(64) // head
+            .write_utf("zhwng")
+            .write_i8(0) // pk
+            .write_i8(0) // type_pk
+            .write_i64(99_999_999_999) // power
+            .write_i16(0) // eff5_hp
+            .write_i16(0) // eff5_mp
+            .write_i8(0) // nclass
+            .write_u8(1) // skill count
+            .write_i16(0)
+            .write_i64(1_000_000) // xu
+            .write_i32(10) // luong_khoa
+            .write_i32(20) // luong
+            // Body: 1 item with 2 i64 options
+            .write_u8(1)
+            .write_i16(100)
+            .write_i32(1)
+            .write_utf("Áo thần linh")
+            .write_utf("Mô tả áo")
+            .write_u8(2)
+            .write_i16(47)
+            .write_i64(3_500_000_000)
+            .write_i16(21)
+            .write_i64(15)
+            // Bag: 2 slots (1 empty, 1 with 2 i64 options + Vietnamese UTF-8)
+            .write_u8(2)
+            .write_i16(-1)
+            .write_i16(1581)
+            .write_i32(120)
+            .write_utf("Rương Hồng Ngọc")
+            .write_utf("Mở ngẫu nhiên")
+            .write_i8(2)
+            .write_i16(30)
+            .write_i64(1)
+            .write_i16(50)
+            .write_i64(9_000_000_000)
+            // Box: 1 item with 1 i64 option
+            .write_u8(1)
+            .write_i16(457)
+            .write_i32(500)
+            .write_utf("Thỏi vàng")
+            .write_utf("Kho báu")
+            .write_i8(1)
+            .write_i16(30)
+            .write_i64(7_000_000_000);
+
+        let info = parse_sub_command_char_info(&Message::from_writer(-30, w))
+            .unwrap()
+            .expect("sub=0 returns CharLoginInfo");
+        assert_eq!(info.name, "zhwng");
+        assert_eq!(info.bag.len(), 2);
+        assert!(info.bag[0].is_none());
+        let bag_item = info.bag[1].as_ref().unwrap();
+        assert_eq!(bag_item.template_id, 1581);
+        assert_eq!(bag_item.info, "Rương Hồng Ngọc");
+        assert_eq!(
+            bag_item.options,
+            vec![
+                ItemOption { id: 30, param: 1 },
+                ItemOption {
+                    id: 50,
+                    param: 9_000_000_000
+                }
+            ]
+        );
+        assert_eq!(info.box_items.len(), 1);
+        let box_item = info.box_items[0].as_ref().unwrap();
+        assert_eq!(box_item.info, "Thỏi vàng");
+        assert_eq!(
+            box_item.options,
+            vec![ItemOption {
+                id: 30,
+                param: 7_000_000_000
+            }]
         );
     }
 }

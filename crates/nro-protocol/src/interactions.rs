@@ -59,7 +59,7 @@ pub struct ShopItem {
     pub item_id: Option<i16>,
     pub coin: i32,
     pub gold: i32,
-    pub special_currency: Option<i16>,
+    pub special_currency: Option<i32>,
     pub special_price: i32,
     pub quantity: i32,
     pub buy_type: i8,
@@ -183,7 +183,12 @@ pub fn parse_shop(msg: &Message) -> Result<ShopPacket, ProtocolError> {
                     let _is_me = r.read_i8()?;
                 }
                 3 => {
-                    item.special_currency = Some(r.read_i16()?);
+                    let raw_icon = r.read_u16()?;
+                    item.special_currency = Some(if raw_icon == 65535 {
+                        -1
+                    } else {
+                        i32::from(raw_icon)
+                    });
                     item.special_price = r.read_i32()?;
                 }
                 4 => item.reason = r.read_utf()?,
@@ -192,7 +197,7 @@ pub fn parse_shop(msg: &Message) -> Result<ShopPacket, ProtocolError> {
             let option_count = r.read_u8()?;
             for _ in 0..option_count {
                 let id = r.read_i16()?;
-                let param = r.read_i32()?;
+                let param = r.read_i64()?;
                 if id != -1 {
                     item.options.push(ItemOption { id, param });
                 }

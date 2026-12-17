@@ -6,20 +6,42 @@
 use std::collections::{HashMap, HashSet};
 
 use nro_protocol::{
-    build_attack_players, build_capsule_select, build_char_move, build_magic_tree, build_pick_item,
-    build_select_skill, build_send_thach_dau, build_send_top, build_use_item, is_pean_item_id,
-    BagItem, CapsuleDestination, MapCharEntry, MapItemEntry, Message, SkillInfo, TopBossEntry,
-    TopListPacket, ITEM_ID_BOSS_DETECTOR_NORMAL, ITEM_ID_BOSS_DETECTOR_VIP,
-    ITEM_ID_CAPSULE_NORMAL, ITEM_ID_CAPSULE_VIP,
+    build_attack_players, build_capsule_select, build_char_move, build_confirm_menu,
+    build_magic_tree, build_pick_item, build_select_skill, build_send_thach_dau, build_send_top,
+    build_use_item, is_pean_item_id, BagItem, CapsuleDestination, ItemActionRequest, MapCharEntry,
+    MapItemEntry, Message, NpcMenuPacket, NpcSayPacket, SkillInfo, TopBossEntry, TopListPacket,
+    ITEM_ID_BOSS_DETECTOR_NORMAL, ITEM_ID_BOSS_DETECTOR_VIP, ITEM_ID_CAPSULE_NORMAL,
+    ITEM_ID_CAPSULE_VIP, ITEM_ID_RUONG_HONG_NGOC,
 };
 
 use crate::{
     automation::{normalized, stopped, AutoContext, AutoEvent},
+    trich_xuat::strip_color_tags,
+    xmap::{pick_capsule_packet, XmapNavigator},
     AutoKind, AutoRunStatus, AutoSanBossConfig, AutoTickOutput, BossQueueEntry, SanBossTelemetry,
 };
 
 pub const BOSS_SPAWN_IMMUNITY_MS: u64 = 15_000;
 pub const BOSS_TELEPORT_LEAD_MS: u64 = 1_000;
+pub const PHAP_TAC_ITEM_START: i16 = 1802;
+pub const PHAP_TAC_ITEM_END: i16 = 1819;
+pub const PHAP_TAC_TOTAL_TYPES: usize = 18;
+pub const PHAP_TAC_MAP_ID: u8 = 20;
+pub const PHAP_TAC_NPC_ID: i16 = 15;
+pub const PHAP_TAC_MENU_OPEN_INDEX: i8 = 0;
+pub const PHAP_TAC_MENU_CONFIRM_INDEX: i8 = 0;
+const PHAP_TAC_TRAVEL_TIMEOUT_MS: u64 = 45_000;
+const PHAP_TAC_NPC_LOAD_TIMEOUT_MS: u64 = 5_000;
+const PHAP_TAC_MENU_TIMEOUT_MS: u64 = 3_000;
+const PHAP_TAC_CONFIRM_TIMEOUT_MS: u64 = 3_000;
+const PHAP_TAC_CONFIRM_SETTLE_MS: u64 = 350;
+const PHAP_TAC_DISCARD_TIMEOUT_MS: u64 = 2_500;
+const PHAP_TAC_DISCARD_PACING_MS: u64 = 250;
+const PHAP_TAC_RUBY_PACING_MS: u64 = 50;
+const PHAP_TAC_RUBY_ACK_TIMEOUT_MS: u64 = 1_500;
+const PHAP_TAC_RETRY_COOLDOWN_MS: u64 = 30_000;
+const PHAP_TAC_MAX_RETRIES: u8 = 3;
+const PHAP_TAC_MAX_RUBY_ROUNDS: u8 = 3;
 const WAIT_BOSS_LIST_TIMEOUT_MS: u64 = 3000;
 const WAIT_ARRIVE_TIMEOUT_MS: u64 = 4500;
 const FIGHT_NO_DAMAGE_EXTRA_MS: u64 = 8000;
@@ -50,6 +72,27 @@ pub enum SanBossState {
     GoHomeCapsule,
     WaitCapsuleHome,
     WaitAtHome,
+    PhapTacDiscardExcess,
+    PhapTacTravel,
+    PhapTacOpenNpc,
+    PhapTacWaitMenu,
+    PhapTacWaitConfirmResult,
+    PhapTacUseRubyBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhapTacMenuStep {
+    WaitRootMenu,
+    WaitConfirmMenu,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPhapTacDiscard {
+    slot: usize,
+    template_id: i16,
+    quantity: i32,
+    since: u64,
+    confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -111,12 +154,44 @@ pub struct SanBossRunner {
     last_pick_at: u64,
     rejected_loot_ids: HashSet<i16>,
 
+    phap_tac_xmap: XmapNavigator,
+    phap_tac_types_owned: u8,
+    phap_tac_progress_pct: Option<u8>,
+    phap_tac_done_count: u32,
+    phap_tac_state_label: String,
+    phap_tac_suspended: bool,
+    phap_tac_suspend_reason: String,
+    phap_tac_retry_cooldown_until: u64,
+    phap_tac_discard_cooldown_until: u64,
+    phap_tac_bag_full_warned: bool,
+    phap_tac_discard_targets: Vec<i16>,
+    phap_tac_pending_discard: Option<PendingPhapTacDiscard>,
+    phap_tac_discard_next_at: u64,
+    phap_tac_discard_failures: u8,
+    phap_tac_discarded_session: u32,
+    phap_tac_menu_step: PhapTacMenuStep,
+    phap_tac_retry_count: u8,
+    phap_tac_total_orbs_before: i64,
+    phap_tac_confirm_confirmed: bool,
+    phap_tac_confirm_done_at: u64,
+    phap_tac_ruby_target: u64,
+    phap_tac_ruby_left: u64,
+    phap_tac_ruby_pending: Option<(i64, u64)>,
+    phap_tac_ruby_last_use_at: u64,
+    phap_tac_ruby_no_progress: u8,
+    phap_tac_ruby_rounds_since_success: u8,
+
     status_text: String,
     pending_logs: Vec<String>,
 }
 
 impl SanBossRunner {
     pub fn new(cfg: AutoSanBossConfig) -> Self {
+        let phap_tac_state_label = if cfg.auto_linh_hoi_phap_tac {
+            "Đang gom (0/18)".to_string()
+        } else {
+            "Đang tắt".to_string()
+        };
         Self {
             cfg,
             state: SanBossState::ScanBoss,
@@ -160,6 +235,32 @@ impl SanBossRunner {
             loot_clear_verified_since: None,
             last_pick_at: 0,
             rejected_loot_ids: HashSet::new(),
+            phap_tac_xmap: XmapNavigator::new(PHAP_TAC_MAP_ID),
+            phap_tac_types_owned: 0,
+            phap_tac_progress_pct: None,
+            phap_tac_done_count: 0,
+            phap_tac_state_label,
+            phap_tac_suspended: false,
+            phap_tac_suspend_reason: String::new(),
+            phap_tac_retry_cooldown_until: 0,
+            phap_tac_discard_cooldown_until: 0,
+            phap_tac_bag_full_warned: false,
+            phap_tac_discard_targets: Vec::new(),
+            phap_tac_pending_discard: None,
+            phap_tac_discard_next_at: 0,
+            phap_tac_discard_failures: 0,
+            phap_tac_discarded_session: 0,
+            phap_tac_menu_step: PhapTacMenuStep::WaitRootMenu,
+            phap_tac_retry_count: 0,
+            phap_tac_total_orbs_before: 0,
+            phap_tac_confirm_confirmed: false,
+            phap_tac_confirm_done_at: 0,
+            phap_tac_ruby_target: 0,
+            phap_tac_ruby_left: 0,
+            phap_tac_ruby_pending: None,
+            phap_tac_ruby_last_use_at: 0,
+            phap_tac_ruby_no_progress: 0,
+            phap_tac_ruby_rounds_since_success: 0,
             status_text: "Khởi động Auto Săn Boss...".to_string(),
             pending_logs: vec!["Bắt đầu Auto Săn Boss.".to_string()],
         }
@@ -169,6 +270,17 @@ impl SanBossRunner {
         self.cfg = cfg.clone();
         self.warned_empty_normal = false;
         self.warned_empty_vip = false;
+        self.phap_tac_suspended = false;
+        self.phap_tac_suspend_reason.clear();
+        self.phap_tac_bag_full_warned = false;
+        self.phap_tac_retry_cooldown_until = 0;
+        self.phap_tac_discard_cooldown_until = 0;
+        if !self.cfg.auto_linh_hoi_phap_tac && self.is_phap_tac_state() {
+            self.reset_phap_tac_transient();
+            self.state = SanBossState::ScanBoss;
+            self.state_entered_at = 0;
+            self.status_text = "Đã tắt Auto Lĩnh Hội -> Quay lại Săn Boss...".to_string();
+        }
         let normal_set = selected_name_set(&self.cfg.selected_bosses_normal);
         let vip_set = selected_name_set(&self.cfg.selected_bosses_vip);
         let skip_ht = self.cfg.skip_hao_tai;
@@ -189,6 +301,12 @@ impl SanBossRunner {
         self.killed_count = 0;
         self.skipped_count = 0;
         self.skip_cooldown_until.clear();
+        self.phap_tac_done_count = 0;
+        self.phap_tac_suspended = false;
+        self.phap_tac_suspend_reason.clear();
+        self.phap_tac_bag_full_warned = false;
+        self.phap_tac_retry_cooldown_until = 0;
+        self.phap_tac_discard_cooldown_until = 0;
         self.pending_logs
             .push("Đã xóa danh sách skip & đặt lại thống kê Săn Boss.".to_string());
     }
@@ -210,11 +328,16 @@ impl SanBossRunner {
         self.capsule_waiting_list = false;
         self.capsule_retry_count = 0;
         self.reset_loot_trackers();
+        self.reset_phap_tac_transient();
     }
 
     pub fn on_map_changed(&mut self) {
         self.has_map_changed_since_tp = true;
         self.selected_skill_template = None;
+    }
+
+    pub fn on_map_id_changed(&mut self, new_map_id: u8) {
+        self.phap_tac_xmap.on_map_changed(new_map_id);
     }
 
     pub fn state(&self) -> SanBossState {
@@ -298,6 +421,10 @@ impl SanBossRunner {
             damage_timeout_sec: self.cfg.boss_damage_timeout_sec.clamp(1, 120),
             state_label: self.status_text.clone(),
             boss_queue: boss_queue.into_iter().map(|(_, e)| e).collect(),
+            phap_tac_types_owned: self.phap_tac_types_owned,
+            phap_tac_progress_pct: self.phap_tac_progress_pct,
+            phap_tac_done_count: self.phap_tac_done_count,
+            phap_tac_state_label: self.phap_tac_state_label.clone(),
         }
     }
 
@@ -377,6 +504,7 @@ impl SanBossRunner {
     }
 
     pub fn tick(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
+        self.refresh_phap_tac_status(ctx.bag);
         let mut packets = Vec::new();
         self.maybe_eat_pean_and_harvest(now, ctx, &mut packets);
 
@@ -384,7 +512,7 @@ impl SanBossRunner {
             self.state_entered_at = now;
         }
 
-        match self.state {
+        let mut out = match self.state {
             SanBossState::ScanBoss => self.tick_scan_boss(now, ctx, &mut packets),
             SanBossState::WaitBossList => self.tick_wait_boss_list(now, ctx, &mut packets),
             SanBossState::WaitArriveBoss => self.tick_wait_arrive_boss(now, ctx),
@@ -394,7 +522,24 @@ impl SanBossRunner {
             SanBossState::GoHomeCapsule => self.tick_go_home_capsule(now, ctx, &mut packets),
             SanBossState::WaitCapsuleHome => self.tick_wait_capsule_home(now, ctx),
             SanBossState::WaitAtHome => self.tick_wait_at_home(now, ctx),
+            SanBossState::PhapTacDiscardExcess => {
+                self.tick_phap_tac_discard_excess(now, ctx, &mut packets)
+            }
+            SanBossState::PhapTacTravel => self.tick_phap_tac_travel(now, ctx, &mut packets),
+            SanBossState::PhapTacOpenNpc => self.tick_phap_tac_open_npc(now, ctx, &mut packets),
+            SanBossState::PhapTacWaitMenu => self.tick_phap_tac_wait_menu(now, &mut packets),
+            SanBossState::PhapTacWaitConfirmResult => {
+                self.tick_phap_tac_wait_confirm_result(now, ctx, &mut packets)
+            }
+            SanBossState::PhapTacUseRubyBox => {
+                self.tick_phap_tac_use_ruby_box(now, ctx, &mut packets)
+            }
+        };
+        if !out.stopped {
+            self.refresh_phap_tac_status(ctx.bag);
+            out.san_boss_stats = Some(self.telemetry(now));
         }
+        out
     }
 
     fn tick_scan_boss(
@@ -403,6 +548,9 @@ impl SanBossRunner {
         ctx: &AutoContext<'_>,
         packets: &mut Vec<Message>,
     ) -> AutoTickOutput {
+        if self.maybe_trigger_phap_tac(now, ctx) {
+            return self.output(now, std::mem::take(packets));
+        }
         if self.next_scan_ready_at > 0 && now < self.next_scan_ready_at {
             return self.output(now, packets.drain(..).collect());
         }
@@ -741,9 +889,11 @@ impl SanBossRunner {
         }
         if now.saturating_sub(self.state_entered_at) >= LOOT_TOTAL_TIMEOUT_MS {
             self.reset_loot_trackers();
-            self.state = SanBossState::DelayNextBoss;
-            self.state_entered_at = now;
-            self.status_text = "Hết thời gian nhặt đồ -> Chuyển boss...".to_string();
+            if !self.maybe_trigger_phap_tac(now, ctx) {
+                self.state = SanBossState::DelayNextBoss;
+                self.state_entered_at = now;
+                self.status_text = "Hết thời gian nhặt đồ -> Chuyển boss...".to_string();
+            }
             return self.output(now, std::mem::take(packets));
         }
 
@@ -795,9 +945,11 @@ impl SanBossRunner {
             }
         }
         self.reset_loot_trackers();
-        self.state = SanBossState::DelayNextBoss;
-        self.state_entered_at = now;
-        self.status_text = "Đã nhặt xong đồ -> Chuyển boss...".to_string();
+        if !self.maybe_trigger_phap_tac(now, ctx) {
+            self.state = SanBossState::DelayNextBoss;
+            self.state_entered_at = now;
+            self.status_text = "Đã nhặt xong đồ -> Chuyển boss...".to_string();
+        }
         self.output(now, std::mem::take(packets))
     }
 
@@ -827,6 +979,9 @@ impl SanBossRunner {
             return self.output(now, vec![]);
         }
         self.clear_active_target();
+        if self.maybe_trigger_phap_tac(now, ctx) {
+            return self.output(now, vec![]);
+        }
         if !self.build_scan_queue(ctx.bag) {
             return self.stop_with_stats(now, "Không tìm thấy máy dò Boss trong hành trang");
         }
@@ -904,6 +1059,9 @@ impl SanBossRunner {
     }
 
     fn tick_wait_at_home(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
+        if self.maybe_trigger_phap_tac(now, ctx) {
+            return self.output(now, vec![]);
+        }
         let delay = self.cfg.home_rescan_delay_ms.clamp(200, 60_000) as u64;
         let lead_ms = self.teleport_lead_ms();
         let ready_boss_waiting = now.saturating_sub(self.state_entered_at) >= 500
@@ -933,15 +1091,24 @@ impl SanBossRunner {
         ctx: &AutoContext<'_>,
         event: AutoEvent<'_>,
     ) -> AutoTickOutput {
-        match event {
+        self.refresh_phap_tac_status(ctx.bag);
+        let mut out = match event {
             AutoEvent::TopList(top) => self.on_top_list(now, ctx, top),
             AutoEvent::CapsuleMaps(maps) => self.on_capsule_maps(now, ctx, maps),
+            AutoEvent::ItemAction(req) => self.on_item_action(now, ctx, req),
+            AutoEvent::Menu(menu) => self.on_npc_menu(now, ctx, menu),
+            AutoEvent::NpcSay(say) => self.on_npc_say(now, ctx, say),
             AutoEvent::ItemRemoved { item_map_id, by_me } => {
                 self.on_item_removed(now, item_map_id, by_me)
             }
-            AutoEvent::Info(text) => self.on_server_info(now, text),
+            AutoEvent::Info(text) => self.on_server_info(now, ctx, text),
             _ => self.output(now, vec![]),
+        };
+        if !out.stopped {
+            self.refresh_phap_tac_status(ctx.bag);
+            out.san_boss_stats = Some(self.telemetry(now));
         }
+        out
     }
 
     fn on_top_list(
@@ -1117,6 +1284,21 @@ impl SanBossRunner {
         ctx: &AutoContext<'_>,
         maps: &[CapsuleDestination],
     ) -> AutoTickOutput {
+        if self.state == SanBossState::PhapTacTravel {
+            let step = self.phap_tac_xmap.on_capsule_list(now, ctx.map_id, maps);
+            if let Some(log) = step.log {
+                self.push_log(log);
+            }
+            if step.blocked {
+                self.phap_tac_retry_cooldown_until = now + PHAP_TAC_RETRY_COOLDOWN_MS;
+                self.return_to_scan_boss(now, "Xmap Vách núi đen bị chặn -> Quay lại Săn Boss...");
+                return self.output(now, vec![]);
+            }
+            if !step.status_label.is_empty() {
+                self.status_text = format!("Pháp Tắc: {}", step.status_label);
+            }
+            return self.output(now, step.packets);
+        }
         if self.state != SanBossState::WaitCapsuleHome || !self.capsule_waiting_list {
             return self.output(now, vec![]);
         }
@@ -1199,7 +1381,7 @@ impl SanBossRunner {
         }
     }
 
-    fn on_server_info(&mut self, now: u64, text: &str) -> AutoTickOutput {
+    fn on_server_info(&mut self, now: u64, ctx: &AutoContext<'_>, text: &str) -> AutoTickOutput {
         self.record_spawn_announcement(now, text);
         let lower = text.to_lowercase();
         if self.state == SanBossState::WaitArriveBoss
@@ -1229,9 +1411,844 @@ impl SanBossRunner {
                 }
                 self.last_pick_at = 0;
             }
+        } else if matches!(
+            self.state,
+            SanBossState::PhapTacWaitMenu | SanBossState::PhapTacWaitConfirmResult
+        ) {
+            if let Some(pct) = parse_phap_tac_progress_pct(text) {
+                self.phap_tac_progress_pct = Some(pct);
+            }
+            if phap_tac_text_lacks_ruby(text) {
+                self.enter_phap_tac_ruby_box(now, ctx);
+            } else if phap_tac_text_lacks_orbs(text) {
+                self.push_log(format!(
+                    "Auto Lĩnh Hội: Thiếu Thần Châu ({text}) -> Quay lại Săn Boss."
+                ));
+                self.return_to_scan_boss(now, "Chưa đủ 18 Thần Châu -> Quay lại Săn Boss...");
+            } else if self.state == SanBossState::PhapTacWaitConfirmResult {
+                let folded = fold_vietnamese_ascii(&strip_color_tags(text));
+                if folded.contains("linh hoi")
+                    || folded.contains("thanh cong")
+                    || folded.contains("phap tac")
+                    || folded.contains("tien do")
+                {
+                    self.mark_phap_tac_confirm_success(now);
+                }
+            }
         }
         self.output(now, vec![])
     }
+
+    fn is_phap_tac_state(&self) -> bool {
+        matches!(
+            self.state,
+            SanBossState::PhapTacDiscardExcess
+                | SanBossState::PhapTacTravel
+                | SanBossState::PhapTacOpenNpc
+                | SanBossState::PhapTacWaitMenu
+                | SanBossState::PhapTacWaitConfirmResult
+                | SanBossState::PhapTacUseRubyBox
+        )
+    }
+
+    fn reset_phap_tac_transient(&mut self) {
+        self.phap_tac_xmap.reset(PHAP_TAC_MAP_ID);
+        self.phap_tac_discard_targets.clear();
+        self.phap_tac_pending_discard = None;
+        self.phap_tac_discard_next_at = 0;
+        self.phap_tac_discard_failures = 0;
+        self.phap_tac_discarded_session = 0;
+        self.phap_tac_menu_step = PhapTacMenuStep::WaitRootMenu;
+        self.phap_tac_retry_count = 0;
+        self.phap_tac_total_orbs_before = 0;
+        self.phap_tac_confirm_confirmed = false;
+        self.phap_tac_confirm_done_at = 0;
+        self.phap_tac_ruby_target = 0;
+        self.phap_tac_ruby_left = 0;
+        self.phap_tac_ruby_pending = None;
+        self.phap_tac_ruby_last_use_at = 0;
+        self.phap_tac_ruby_no_progress = 0;
+        self.phap_tac_ruby_rounds_since_success = 0;
+    }
+
+    fn refresh_phap_tac_status(&mut self, bag: &[Option<BagItem>]) {
+        self.phap_tac_types_owned = count_phap_tac_types(bag);
+        if !is_bag_full(bag) {
+            self.phap_tac_bag_full_warned = false;
+        }
+        self.phap_tac_state_label = if !self.cfg.auto_linh_hoi_phap_tac {
+            "Đang tắt".to_string()
+        } else if self.phap_tac_suspended {
+            format!("Tạm bỏ qua: {}", self.phap_tac_suspend_reason)
+        } else {
+            match self.state {
+                SanBossState::PhapTacDiscardExcess => {
+                    format!("Dọn túi thừa ({}/18)", self.phap_tac_types_owned)
+                }
+                SanBossState::PhapTacTravel => "Đang bay về Vách núi đen (20)".to_string(),
+                SanBossState::PhapTacOpenNpc => "Đang mở NPC Vua Vegeta (15)".to_string(),
+                SanBossState::PhapTacWaitMenu => match self.phap_tac_menu_step {
+                    PhapTacMenuStep::WaitRootMenu => "Đang chọn Lĩnh hội Pháp Tắc".to_string(),
+                    PhapTacMenuStep::WaitConfirmMenu => "Đang xác nhận Đồng ý".to_string(),
+                },
+                SanBossState::PhapTacWaitConfirmResult => {
+                    if self.phap_tac_confirm_confirmed {
+                        "Lĩnh hội thành công!".to_string()
+                    } else {
+                        "Chờ xác nhận lĩnh hội...".to_string()
+                    }
+                }
+                SanBossState::PhapTacUseRubyBox => {
+                    format!("Đang mở Hộp Hồng Ngọc (còn {})", self.phap_tac_ruby_left)
+                }
+                _ => format!("Đang gom ({}/18)", self.phap_tac_types_owned),
+            }
+        };
+    }
+
+    fn return_to_scan_boss(&mut self, now: u64, status: &str) {
+        self.reset_phap_tac_transient();
+        self.state = SanBossState::ScanBoss;
+        self.state_entered_at = now;
+        self.status_text = status.to_string();
+    }
+
+    fn suspend_phap_tac(&mut self, now: u64, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.phap_tac_suspended = true;
+        self.phap_tac_suspend_reason = reason.clone();
+        self.push_log(format!(
+            "Auto Lĩnh Hội tạm bỏ qua ({reason}) -> Quay lại Auto Săn Boss."
+        ));
+        self.return_to_scan_boss(now, "Tạm bỏ qua Lĩnh Hội -> Quay lại Săn Boss...");
+    }
+
+    fn enter_phap_tac_travel_or_npc(&mut self, now: u64, ctx: &AutoContext<'_>) {
+        self.clear_active_target();
+        self.phap_tac_pending_discard = None;
+        self.phap_tac_discard_targets.clear();
+        self.phap_tac_xmap.reset(PHAP_TAC_MAP_ID);
+        if ctx.map_id == PHAP_TAC_MAP_ID {
+            self.state = SanBossState::PhapTacOpenNpc;
+            self.state_entered_at = now;
+            self.status_text = "Đủ 18/18 Thần Châu -> Mở NPC Vua Vegeta (15)...".to_string();
+        } else {
+            self.state = SanBossState::PhapTacTravel;
+            self.state_entered_at = now;
+            self.status_text = "Đủ 18/18 Thần Châu -> Bay về Vách núi đen (20)...".to_string();
+        }
+    }
+
+    fn maybe_trigger_phap_tac(&mut self, now: u64, ctx: &AutoContext<'_>) -> bool {
+        if !self.cfg.auto_linh_hoi_phap_tac || self.phap_tac_suspended {
+            return false;
+        }
+        if has_full_phap_tac_set(ctx.bag) && now >= self.phap_tac_retry_cooldown_until {
+            self.phap_tac_retry_count = 0;
+            self.phap_tac_ruby_rounds_since_success = 0;
+            self.push_log(
+                "Auto Lĩnh Hội: Đủ 18/18 Thần Châu -> Về Vách núi đen (20) lĩnh hội Pháp Tắc."
+                    .to_string(),
+            );
+            self.enter_phap_tac_travel_or_npc(now, ctx);
+            return true;
+        }
+        if is_bag_full(ctx.bag) && now >= self.phap_tac_discard_cooldown_until {
+            let top_k = self.cfg.linh_hoi_discard_types_count.clamp(1, 18) as usize;
+            let min_keep = i64::from(self.cfg.linh_hoi_min_keep_per_item.clamp(1, 99));
+            let targets = select_phap_tac_discard_types(ctx.bag, top_k, min_keep);
+            if !targets.is_empty() {
+                let ids_str = targets
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.clear_active_target();
+                self.phap_tac_discard_targets = targets;
+                self.phap_tac_pending_discard = None;
+                self.phap_tac_discard_next_at = now;
+                self.phap_tac_discard_failures = 0;
+                self.phap_tac_discarded_session = 0;
+                self.state = SanBossState::PhapTacDiscardExcess;
+                self.state_entered_at = now;
+                self.status_text = format!("Đầy túi ({}/18) -> Dọn bớt ID [{ids_str}]...", self.phap_tac_types_owned);
+                self.push_log(format!(
+                    "Auto Lĩnh Hội: Hành trang đầy ({}/18 loại) -> Bỏ bớt các ID [{ids_str}], giữ tối thiểu {min_keep}/loại.",
+                    self.phap_tac_types_owned
+                ));
+                return true;
+            }
+            if !self.phap_tac_bag_full_warned {
+                self.phap_tac_bag_full_warned = true;
+                self.push_log(format!(
+                    "Auto Lĩnh Hội: Hành trang đầy nhưng không có Thần Châu nào vượt mức giữ tối thiểu ({min_keep}) -> Bỏ qua vứt, tiếp tục săn boss."
+                ));
+            }
+        }
+        false
+    }
+
+    fn tick_phap_tac_discard_excess(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
+        if !self.cfg.auto_linh_hoi_phap_tac {
+            self.return_to_scan_boss(now, "Đã tắt Auto Lĩnh Hội -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        if has_full_phap_tac_set(ctx.bag) {
+            self.phap_tac_retry_count = 0;
+            self.phap_tac_ruby_rounds_since_success = 0;
+            self.enter_phap_tac_travel_or_npc(now, ctx);
+            return self.output(now, std::mem::take(packets));
+        }
+
+        if let Some(p) = self.phap_tac_pending_discard.clone() {
+            let still_same = ctx
+                .bag
+                .get(p.slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|it| it.template_id == p.template_id && it.quantity == p.quantity);
+            if !still_same {
+                self.phap_tac_pending_discard = None;
+                self.phap_tac_discard_failures = 0;
+                self.phap_tac_discarded_session =
+                    self.phap_tac_discarded_session.saturating_add(1);
+                self.phap_tac_discard_next_at = now + PHAP_TAC_DISCARD_PACING_MS;
+            } else if now.saturating_sub(p.since) < PHAP_TAC_DISCARD_TIMEOUT_MS {
+                self.status_text = format!(
+                    "Chờ xác nhận vứt Thần Châu {} (ô {})...",
+                    p.template_id, p.slot
+                );
+                return self.output(now, std::mem::take(packets));
+            } else {
+                self.phap_tac_pending_discard = None;
+                self.phap_tac_discard_failures = self.phap_tac_discard_failures.saturating_add(1);
+                if self.phap_tac_discard_failures >= PHAP_TAC_MAX_RETRIES {
+                    self.phap_tac_discard_cooldown_until = now + PHAP_TAC_RETRY_COOLDOWN_MS;
+                    self.push_log(
+                        "Auto Lĩnh Hội: Vứt Thần Châu thừa không có phản hồi -> Tạm quay lại săn boss."
+                            .to_string(),
+                    );
+                    self.return_to_scan_boss(now, "Vứt đồ quá hạn -> Quay lại Săn Boss...");
+                    return self.output(now, std::mem::take(packets));
+                }
+                self.phap_tac_discard_next_at = now + PHAP_TAC_DISCARD_PACING_MS;
+            }
+        }
+
+        if now < self.phap_tac_discard_next_at {
+            return self.output(now, std::mem::take(packets));
+        }
+
+        let min_keep = i64::from(self.cfg.linh_hoi_min_keep_per_item.clamp(1, 99));
+        if let Some((slot, tid, qty)) =
+            find_next_phap_tac_discard_slot(ctx.bag, &self.phap_tac_discard_targets, min_keep)
+        {
+            self.phap_tac_pending_discard = Some(PendingPhapTacDiscard {
+                slot,
+                template_id: tid,
+                quantity: qty,
+                since: now,
+                confirmed: false,
+            });
+            packets.push(build_use_item(1, 1, slot as u8 as i8, -1));
+            self.status_text = format!("Đang vứt Thần Châu thừa ID {tid} (ô {slot})...");
+            return self.output(now, std::mem::take(packets));
+        }
+
+        self.push_log(format!(
+            "Auto Lĩnh Hội: Đã dọn xong {} ô Thần Châu thừa (giữ tối thiểu {min_keep}/loại) -> Tiếp tục săn boss.",
+            self.phap_tac_discarded_session
+        ));
+        self.phap_tac_discard_cooldown_until = now + 2_000;
+        self.return_to_scan_boss(now, "Đã dọn túi -> Quét lại Boss...");
+        self.output(now, std::mem::take(packets))
+    }
+
+    fn tick_phap_tac_travel(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
+        if !self.cfg.auto_linh_hoi_phap_tac || !has_full_phap_tac_set(ctx.bag) {
+            self.return_to_scan_boss(now, "Chưa đủ 18 Thần Châu -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        if ctx.map_id == PHAP_TAC_MAP_ID {
+            self.state = SanBossState::PhapTacOpenNpc;
+            self.state_entered_at = now;
+            self.status_text = "Đã tới Vách núi đen (20) -> Mở NPC Vua Vegeta...".to_string();
+            return self.output(now, std::mem::take(packets));
+        }
+        if now.saturating_sub(self.state_entered_at) >= PHAP_TAC_TRAVEL_TIMEOUT_MS {
+            self.phap_tac_retry_cooldown_until = now + PHAP_TAC_RETRY_COOLDOWN_MS;
+            self.push_log(
+                "Auto Lĩnh Hội: Quá thời gian di chuyển tới Vách núi đen (20) -> Quay lại săn boss."
+                    .to_string(),
+            );
+            self.return_to_scan_boss(now, "Lỗi bay Vách núi đen -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        let step = self.phap_tac_xmap.tick(
+            now,
+            ctx.map_id,
+            ctx.waypoints,
+            ctx.npcs,
+            pick_capsule_packet(|id| ctx.use_item(id as i32)),
+        );
+        if let Some(log) = step.log {
+            self.push_log(log);
+        }
+        if step.arrived {
+            self.state = SanBossState::PhapTacOpenNpc;
+            self.state_entered_at = now;
+            self.status_text = "Đã tới Vách núi đen (20) -> Mở NPC Vua Vegeta...".to_string();
+            return self.output(now, std::mem::take(packets));
+        }
+        if step.blocked {
+            self.phap_tac_retry_cooldown_until = now + PHAP_TAC_RETRY_COOLDOWN_MS;
+            self.return_to_scan_boss(now, "Không thể đi tới Vách núi đen -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        if !step.status_label.is_empty() {
+            self.status_text = format!("Pháp Tắc: {}", step.status_label);
+        }
+        packets.extend(step.packets);
+        self.output(now, std::mem::take(packets))
+    }
+
+    fn tick_phap_tac_open_npc(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
+        if !self.cfg.auto_linh_hoi_phap_tac || !has_full_phap_tac_set(ctx.bag) {
+            self.return_to_scan_boss(now, "Chưa đủ 18 Thần Châu -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        if ctx.map_id != PHAP_TAC_MAP_ID {
+            self.phap_tac_xmap.reset(PHAP_TAC_MAP_ID);
+            self.state = SanBossState::PhapTacTravel;
+            self.state_entered_at = now;
+            self.status_text = "Chưa ở Vách núi đen -> Bay lại...".to_string();
+            return self.output(now, std::mem::take(packets));
+        }
+        match ctx.open_npc(PHAP_TAC_NPC_ID) {
+            Ok(pkts) => {
+                packets.extend(pkts);
+                self.phap_tac_menu_step = PhapTacMenuStep::WaitRootMenu;
+                self.state = SanBossState::PhapTacWaitMenu;
+                self.state_entered_at = now;
+                self.status_text = "Đang mở NPC Vua Vegeta (15)...".to_string();
+            }
+            Err(_) => {
+                if now.saturating_sub(self.state_entered_at) >= PHAP_TAC_NPC_LOAD_TIMEOUT_MS {
+                    self.phap_tac_retry_cooldown_until = now + PHAP_TAC_RETRY_COOLDOWN_MS;
+                    self.push_log(
+                        "Auto Lĩnh Hội: Không tìm thấy NPC Vua Vegeta (15) tại Vách núi đen -> Tạm quay lại săn boss."
+                            .to_string(),
+                    );
+                    self.return_to_scan_boss(now, "Thiếu NPC 15 -> Quay lại Săn Boss...");
+                } else {
+                    self.status_text = "Chờ NPC Vua Vegeta (15) tải...".to_string();
+                }
+            }
+        }
+        self.output(now, std::mem::take(packets))
+    }
+
+    fn tick_phap_tac_wait_menu(
+        &mut self,
+        now: u64,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
+        if !self.cfg.auto_linh_hoi_phap_tac {
+            self.return_to_scan_boss(now, "Đã tắt Auto Lĩnh Hội -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        if now.saturating_sub(self.state_entered_at) >= PHAP_TAC_MENU_TIMEOUT_MS {
+            self.phap_tac_retry_count = self.phap_tac_retry_count.saturating_add(1);
+            if self.phap_tac_retry_count >= PHAP_TAC_MAX_RETRIES {
+                self.phap_tac_retry_cooldown_until = now + PHAP_TAC_RETRY_COOLDOWN_MS;
+                self.push_log(
+                    "Auto Lĩnh Hội: Quá thời gian chờ menu Vua Vegeta -> Tạm quay lại săn boss."
+                        .to_string(),
+                );
+                self.return_to_scan_boss(now, "Lỗi menu Vua Vegeta -> Quay lại Săn Boss...");
+            } else {
+                self.state = SanBossState::PhapTacOpenNpc;
+                self.state_entered_at = now;
+                self.status_text = format!(
+                    "Thử mở lại NPC Vua Vegeta ({}/{})...",
+                    self.phap_tac_retry_count, PHAP_TAC_MAX_RETRIES
+                );
+            }
+        }
+        self.output(now, std::mem::take(packets))
+    }
+
+    fn mark_phap_tac_confirm_success(&mut self, now: u64) {
+        if !self.phap_tac_confirm_confirmed {
+            self.phap_tac_confirm_confirmed = true;
+            self.phap_tac_confirm_done_at = now;
+            self.phap_tac_done_count = self.phap_tac_done_count.saturating_add(1);
+            self.phap_tac_ruby_rounds_since_success = 0;
+            self.phap_tac_retry_count = 0;
+            let pct_note = self
+                .phap_tac_progress_pct
+                .map(|p| format!(" (tiến độ gần nhất: {p}%)"))
+                .unwrap_or_default();
+            self.push_log(format!(
+                "Auto Lĩnh Hội: Đã lĩnh hội Pháp Tắc lần #{}{pct_note}.",
+                self.phap_tac_done_count
+            ));
+        }
+    }
+
+    fn tick_phap_tac_wait_confirm_result(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
+        if !self.cfg.auto_linh_hoi_phap_tac {
+            self.return_to_scan_boss(now, "Đã tắt Auto Lĩnh Hội -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        if !self.phap_tac_confirm_confirmed
+            && total_phap_tac_orbs(ctx.bag) < self.phap_tac_total_orbs_before
+        {
+            self.mark_phap_tac_confirm_success(now);
+        }
+        if self.phap_tac_confirm_confirmed {
+            if now.saturating_sub(self.phap_tac_confirm_done_at) >= PHAP_TAC_CONFIRM_SETTLE_MS {
+                if has_full_phap_tac_set(ctx.bag) {
+                    self.state = SanBossState::PhapTacOpenNpc;
+                    self.state_entered_at = now;
+                    self.status_text =
+                        "Vẫn còn đủ 18/18 Thần Châu -> Tiếp tục lĩnh hội...".to_string();
+                } else {
+                    self.push_log(
+                        "Auto Lĩnh Hội: Đã lĩnh hội hết bộ 18/18 -> Quay lại Auto Săn Boss."
+                            .to_string(),
+                    );
+                    self.return_to_scan_boss(now, "Đã lĩnh hội xong -> Quay lại Săn Boss...");
+                }
+            }
+            return self.output(now, std::mem::take(packets));
+        }
+        if now.saturating_sub(self.state_entered_at) >= PHAP_TAC_CONFIRM_TIMEOUT_MS {
+            self.phap_tac_retry_count = self.phap_tac_retry_count.saturating_add(1);
+            if self.phap_tac_retry_count >= PHAP_TAC_MAX_RETRIES {
+                self.phap_tac_retry_cooldown_until = now + PHAP_TAC_RETRY_COOLDOWN_MS;
+                self.push_log(
+                    "Auto Lĩnh Hội: Không thấy phản hồi xác nhận lĩnh hội -> Tạm quay lại săn boss."
+                        .to_string(),
+                );
+                self.return_to_scan_boss(now, "Quá hạn xác nhận -> Quay lại Săn Boss...");
+            } else {
+                self.state = SanBossState::PhapTacOpenNpc;
+                self.state_entered_at = now;
+                self.status_text = format!(
+                    "Thử lại lĩnh hội ({}/{})...",
+                    self.phap_tac_retry_count, PHAP_TAC_MAX_RETRIES
+                );
+            }
+        }
+        self.output(now, std::mem::take(packets))
+    }
+
+    fn enter_phap_tac_ruby_box(&mut self, now: u64, ctx: &AutoContext<'_>) {
+        self.phap_tac_ruby_rounds_since_success =
+            self.phap_tac_ruby_rounds_since_success.saturating_add(1);
+        if self.phap_tac_ruby_rounds_since_success > PHAP_TAC_MAX_RUBY_ROUNDS {
+            self.suspend_phap_tac(now, "Đã mở Hộp 1581 nhiều lần nhưng vẫn thiếu Hồng Ngọc");
+            return;
+        }
+        let avail = ctx.count(ITEM_ID_RUONG_HONG_NGOC as i32);
+        if avail <= 0 {
+            self.suspend_phap_tac(now, "Hết Hộp Hồng Ngọc SSS (1581)");
+            return;
+        }
+        let target = (self.cfg.linh_hoi_ruby_box_use_qty.clamp(1, 10_000_000) as u64)
+            .min(avail as u64);
+        self.phap_tac_ruby_target = target;
+        self.phap_tac_ruby_left = target;
+        self.phap_tac_ruby_pending = None;
+        self.phap_tac_ruby_last_use_at = 0;
+        self.phap_tac_ruby_no_progress = 0;
+        self.state = SanBossState::PhapTacUseRubyBox;
+        self.state_entered_at = now;
+        self.status_text = format!("Thiếu Hồng Ngọc -> Mở {target} Hộp Hồng Ngọc SSS (1581)...");
+        self.push_log(format!(
+            "Auto Lĩnh Hội: Thiếu Hồng Ngọc -> Tự động mở {target} Hộp Hồng Ngọc SSS (1581)."
+        ));
+    }
+
+    fn tick_phap_tac_use_ruby_box(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
+        if !self.cfg.auto_linh_hoi_phap_tac {
+            self.return_to_scan_boss(now, "Đã tắt Auto Lĩnh Hội -> Quay lại Săn Boss...");
+            return self.output(now, std::mem::take(packets));
+        }
+        let count = ctx.count(ITEM_ID_RUONG_HONG_NGOC as i32);
+        if let Some((before, sent_at)) = self.phap_tac_ruby_pending {
+            if count < before {
+                let used = (before - count) as u64;
+                self.phap_tac_ruby_left = self.phap_tac_ruby_left.saturating_sub(used);
+                self.phap_tac_ruby_pending = None;
+                self.phap_tac_ruby_no_progress = 0;
+            } else if now.saturating_sub(sent_at) < PHAP_TAC_RUBY_ACK_TIMEOUT_MS {
+                self.status_text = format!(
+                    "Đang mở Hộp Hồng Ngọc 1581 (còn {})...",
+                    self.phap_tac_ruby_left
+                );
+                return self.output(now, std::mem::take(packets));
+            } else {
+                self.phap_tac_ruby_pending = None;
+                self.phap_tac_ruby_no_progress = self.phap_tac_ruby_no_progress.saturating_add(1);
+                if self.phap_tac_ruby_no_progress >= PHAP_TAC_MAX_RETRIES {
+                    self.suspend_phap_tac(now, "Mở Hộp Hồng Ngọc SSS (1581) không phản hồi");
+                    return self.output(now, std::mem::take(packets));
+                }
+            }
+        }
+
+        if self.phap_tac_ruby_left == 0 || count <= 0 {
+            let used = self
+                .phap_tac_ruby_target
+                .saturating_sub(self.phap_tac_ruby_left);
+            if used == 0 {
+                self.suspend_phap_tac(now, "Hết Hộp Hồng Ngọc SSS (1581)");
+                return self.output(now, std::mem::take(packets));
+            }
+            self.push_log(format!(
+                "Auto Lĩnh Hội: Đã mở {used} Hộp Hồng Ngọc SSS (1581) -> Thử lĩnh hội lại."
+            ));
+            self.enter_phap_tac_travel_or_npc(now, ctx);
+            return self.output(now, std::mem::take(packets));
+        }
+
+        if now.saturating_sub(self.phap_tac_ruby_last_use_at) < PHAP_TAC_RUBY_PACING_MS {
+            return self.output(now, std::mem::take(packets));
+        }
+
+        if let Some(pkt) = ctx.use_item(ITEM_ID_RUONG_HONG_NGOC as i32) {
+            let batch = 4u64
+                .min(count as u64)
+                .min(self.phap_tac_ruby_left) as usize;
+            self.phap_tac_ruby_pending = Some((count, now));
+            self.phap_tac_ruby_last_use_at = now;
+            packets.extend(std::iter::repeat(pkt).take(batch));
+            self.status_text = format!(
+                "Đang mở Hộp Hồng Ngọc 1581 (còn {})...",
+                self.phap_tac_ruby_left
+            );
+            return self.output(now, std::mem::take(packets));
+        }
+
+        self.suspend_phap_tac(now, "Hết Hộp Hồng Ngọc SSS (1581)");
+        self.output(now, std::mem::take(packets))
+    }
+
+    fn on_item_action(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        request: &ItemActionRequest,
+    ) -> AutoTickOutput {
+        let mut packets = Vec::new();
+        if self.state == SanBossState::PhapTacDiscardExcess {
+            if let Some(p) = self.phap_tac_pending_discard.as_mut() {
+                let valid = self.cfg.auto_linh_hoi_phap_tac
+                    && !ctx.is_dead
+                    && !p.confirmed
+                    && now.saturating_sub(p.since) < PHAP_TAC_DISCARD_TIMEOUT_MS
+                    && request.action != 0
+                    && request.where_loc == 1
+                    && request.slot as u8 as usize == p.slot
+                    && ctx
+                        .bag
+                        .get(p.slot)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|it| {
+                            it.index_ui == p.slot
+                                && it.template_id == p.template_id
+                                && it.quantity == p.quantity
+                                && (PHAP_TAC_ITEM_START..=PHAP_TAC_ITEM_END)
+                                    .contains(&it.template_id)
+                        });
+                if valid {
+                    p.confirmed = true;
+                    p.since = now;
+                    packets.push(build_use_item(2, 1, request.slot, -1));
+                }
+            }
+        }
+        self.output(now, packets)
+    }
+
+    fn on_npc_menu(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        menu: &NpcMenuPacket,
+    ) -> AutoTickOutput {
+        if self.state != SanBossState::PhapTacWaitMenu || menu.npc_id != PHAP_TAC_NPC_ID {
+            return self.output(now, vec![]);
+        }
+        if let Some(pct) = parse_phap_tac_progress_pct(&menu.say) {
+            self.phap_tac_progress_pct = Some(pct);
+        }
+        let first_opt_is_agree = menu
+            .options
+            .first()
+            .is_some_and(|opt| fold_vietnamese_ascii(&strip_color_tags(opt)).contains("dong y"));
+        let is_confirm_panel =
+            self.phap_tac_menu_step == PhapTacMenuStep::WaitConfirmMenu || first_opt_is_agree;
+
+        if is_confirm_panel {
+            if phap_tac_text_lacks_ruby(&menu.say) {
+                self.enter_phap_tac_ruby_box(now, ctx);
+                return self.output(now, vec![]);
+            }
+            if phap_tac_text_lacks_orbs(&menu.say) {
+                self.push_log(
+                    "Auto Lĩnh Hội: Bảng xác nhận báo thiếu Thần Châu -> Quay lại Auto Săn Boss."
+                        .to_string(),
+                );
+                self.return_to_scan_boss(now, "Chưa đủ 18 Thần Châu -> Quay lại Săn Boss...");
+                return self.output(now, vec![]);
+            }
+            if !menu.options.is_empty() {
+                self.phap_tac_total_orbs_before = total_phap_tac_orbs(ctx.bag);
+                self.phap_tac_confirm_confirmed = false;
+                self.phap_tac_confirm_done_at = 0;
+                self.state = SanBossState::PhapTacWaitConfirmResult;
+                self.state_entered_at = now;
+                self.status_text = "Đã ấn Đồng ý -> Chờ xác nhận lĩnh hội...".to_string();
+                return self.output(
+                    now,
+                    vec![build_confirm_menu(PHAP_TAC_NPC_ID, PHAP_TAC_MENU_CONFIRM_INDEX)],
+                );
+            }
+            return self.output(now, vec![]);
+        }
+
+        if menu.options.is_empty() {
+            return self.output(now, vec![]);
+        }
+        self.phap_tac_menu_step = PhapTacMenuStep::WaitConfirmMenu;
+        self.state_entered_at = now;
+        self.status_text = "Đã chọn Lĩnh hội Pháp Tắc -> Chờ bảng xác nhận...".to_string();
+        self.output(
+            now,
+            vec![build_confirm_menu(PHAP_TAC_NPC_ID, PHAP_TAC_MENU_OPEN_INDEX)],
+        )
+    }
+
+    fn on_npc_say(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        say: &NpcSayPacket,
+    ) -> AutoTickOutput {
+        if !matches!(
+            self.state,
+            SanBossState::PhapTacWaitMenu | SanBossState::PhapTacWaitConfirmResult
+        ) || say.npc_id != PHAP_TAC_NPC_ID
+        {
+            return self.output(now, vec![]);
+        }
+        if let Some(pct) = parse_phap_tac_progress_pct(&say.text) {
+            self.phap_tac_progress_pct = Some(pct);
+        }
+        if phap_tac_text_lacks_ruby(&say.text) {
+            self.enter_phap_tac_ruby_box(now, ctx);
+        } else if phap_tac_text_lacks_orbs(&say.text) {
+            self.push_log(format!(
+                "Auto Lĩnh Hội: Vua Vegeta báo thiếu Thần Châu ({}) -> Quay lại Săn Boss.",
+                strip_color_tags(&say.text)
+            ));
+            self.return_to_scan_boss(now, "Chưa đủ 18 Thần Châu -> Quay lại Săn Boss...");
+        } else if self.state == SanBossState::PhapTacWaitConfirmResult {
+            let folded = fold_vietnamese_ascii(&strip_color_tags(&say.text));
+            if folded.contains("linh hoi")
+                || folded.contains("thanh cong")
+                || folded.contains("tien do")
+            {
+                self.mark_phap_tac_confirm_success(now);
+            }
+        }
+        self.output(now, vec![])
+    }
+}
+
+pub fn count_phap_tac_types(bag: &[Option<BagItem>]) -> u8 {
+    let mut seen = [false; PHAP_TAC_TOTAL_TYPES];
+    for item in bag.iter().flatten() {
+        if item.quantity > 0
+            && (PHAP_TAC_ITEM_START..=PHAP_TAC_ITEM_END).contains(&item.template_id)
+        {
+            seen[(item.template_id - PHAP_TAC_ITEM_START) as usize] = true;
+        }
+    }
+    seen.into_iter().filter(|&v| v).count() as u8
+}
+
+pub fn has_full_phap_tac_set(bag: &[Option<BagItem>]) -> bool {
+    count_phap_tac_types(bag) as usize == PHAP_TAC_TOTAL_TYPES
+}
+
+pub fn total_phap_tac_orbs(bag: &[Option<BagItem>]) -> i64 {
+    bag.iter()
+        .flatten()
+        .filter(|it| {
+            it.quantity > 0 && (PHAP_TAC_ITEM_START..=PHAP_TAC_ITEM_END).contains(&it.template_id)
+        })
+        .map(|it| i64::from(it.quantity))
+        .sum()
+}
+
+pub fn is_bag_full(bag: &[Option<BagItem>]) -> bool {
+    !bag.is_empty() && bag.iter().all(|slot| slot.is_some())
+}
+
+pub fn select_phap_tac_discard_types(
+    bag: &[Option<BagItem>],
+    top_k: usize,
+    min_keep: i64,
+) -> Vec<i16> {
+    let min_keep = min_keep.max(1);
+    let mut stats: HashMap<i16, (i64, usize, i32)> = HashMap::new();
+    for (slot, slot_opt) in bag.iter().enumerate() {
+        let Some(it) = slot_opt.as_ref() else {
+            continue;
+        };
+        if slot >= 255
+            || it.index_ui != slot
+            || it.quantity <= 0
+            || !(PHAP_TAC_ITEM_START..=PHAP_TAC_ITEM_END).contains(&it.template_id)
+        {
+            continue;
+        }
+        let entry = stats.entry(it.template_id).or_insert((0, 0, i32::MAX));
+        entry.0 += i64::from(it.quantity);
+        entry.1 += 1;
+        entry.2 = entry.2.min(it.quantity);
+    }
+    let mut candidates: Vec<(i16, i64, usize)> = stats
+        .into_iter()
+        .filter_map(|(tid, (total_qty, slot_count, min_slot_qty))| {
+            (total_qty - i64::from(min_slot_qty) >= min_keep).then_some((tid, total_qty, slot_count))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    candidates
+        .into_iter()
+        .take(top_k.clamp(1, PHAP_TAC_TOTAL_TYPES))
+        .map(|(tid, _, _)| tid)
+        .collect()
+}
+
+pub fn find_next_phap_tac_discard_slot(
+    bag: &[Option<BagItem>],
+    target_ids: &[i16],
+    min_keep: i64,
+) -> Option<(usize, i16, i32)> {
+    let min_keep = min_keep.max(1);
+    for &tid in target_ids {
+        let mut slots: Vec<(usize, i32)> = bag
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, slot_opt)| {
+                let it = slot_opt.as_ref()?;
+                (slot < 255
+                    && it.index_ui == slot
+                    && it.quantity > 0
+                    && it.template_id == tid)
+                    .then_some((slot, it.quantity))
+            })
+            .collect();
+        if slots.is_empty() {
+            continue;
+        }
+        let total_qty: i64 = slots.iter().map(|&(_, q)| i64::from(q)).sum();
+        slots.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        if let Some((slot, qty)) = slots
+            .into_iter()
+            .find(|&(_, qty)| total_qty - i64::from(qty) >= min_keep)
+        {
+            return Some((slot, tid, qty));
+        }
+    }
+    None
+}
+
+pub fn parse_phap_tac_progress_pct(raw_text: &str) -> Option<u8> {
+    let clean = strip_color_tags(raw_text);
+    let folded = fold_vietnamese_ascii(&clean);
+    let start = folded
+        .find("tien do linh hoi")
+        .or_else(|| folded.find("tien do"))?;
+    let tail = &folded[start..];
+    let pct_idx = tail.find('%')?;
+    if pct_idx > 64 {
+        return None;
+    }
+    let before = tail[..pct_idx].trim_end();
+    let digits: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let val = digits.parse::<u16>().ok()?;
+    (val <= 100).then_some(val as u8)
+}
+
+pub fn phap_tac_text_lacks_ruby(raw_text: &str) -> bool {
+    let clean = strip_color_tags(raw_text);
+    for line in clean.lines() {
+        let f = fold_vietnamese_ascii(line);
+        if f.contains("hong ngoc")
+            && (f.contains("thieu") || f.contains("khong du") || f.contains("het "))
+        {
+            return true;
+        }
+    }
+    let all = fold_vietnamese_ascii(&clean);
+    all.contains("khong du hong ngoc")
+        || all.contains("thieu hong ngoc")
+        || all.contains("het hong ngoc")
+}
+
+pub fn phap_tac_text_lacks_orbs(raw_text: &str) -> bool {
+    let clean = strip_color_tags(raw_text);
+    for line in clean.lines() {
+        let f = fold_vietnamese_ascii(line);
+        if (f.contains("than chau") || f.contains("phap tac"))
+            && (f.contains("thieu") || f.contains("khong du"))
+        {
+            return true;
+        }
+    }
+    let all = fold_vietnamese_ascii(&clean);
+    all.contains("khong du 18") || all.contains("chua du 18")
 }
 
 pub fn is_boss_top_name(top_name: &str) -> bool {
