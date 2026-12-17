@@ -2168,7 +2168,7 @@ function renderRongThan(force=false){
 
   updateRtLiveSections(detail,cfg);
 }
-document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>{({presets:presetsDialog,servers:serversDialog,guide:guideDialog,dashboard:()=>setNav('dashboard'),trade:()=>setNav('trade'),sanboss:()=>setNav('sanboss'),trichxuat:()=>setNav('trichxuat'),farmquai:()=>setNav('farmquai'),rongthan:()=>setNav('rongthan')})[button.dataset.nav]();}));
+document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>{({presets:presetsDialog,servers:serversDialog,guide:guideDialog,dashboard:()=>setNav('dashboard'),trade:()=>setNav('trade'),bootstrap:()=>setNav('bootstrap'),sanboss:()=>setNav('sanboss'),trichxuat:()=>setNav('trichxuat'),farmquai:()=>setNav('farmquai'),rongthan:()=>setNav('rongthan')})[button.dataset.nav]?.();}));
 $('theme-toggle')?.addEventListener('click',()=>applyTheme(document.documentElement.dataset.theme==='light'?'dark':'light'));
 $('toggle-password')?.addEventListener('click',()=>{
   const pwd=$('login-password'),btn=$('toggle-password');
