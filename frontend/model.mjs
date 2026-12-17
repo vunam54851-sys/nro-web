@@ -365,3 +365,61 @@ export function statusTone(account) {
   if (account.online || ['Connecting', 'Reconnecting', 'ReconnectWaiting', 'DragonWaiting', 'Waiting'].includes(conn)) return 'wait';
   return 'neutral';
 }
+export const BOOTSTRAP_POST_AUTOS = [
+  ['None', 'Không (chỉ dừng)'],
+  ['AutoGop', 'Auto Gộp'],
+  ['AutoFarmQuai', 'Auto Farm Quái'],
+  ['AutoTrichXuat', 'Auto Trích Xuất TT'],
+  ['AutoSanBoss', 'Auto Săn Boss'],
+  ['AutoDungNhanh', 'Auto Dùng Nhanh'],
+  ['AutoMuaNhieu', 'Auto Mua Nhiều'],
+  ['AutoRongThan', 'Auto Gọi Rồng Thần'],
+  ['NpcMenuHelper', 'NPC Menu Helper'],
+];
+export function computeItemTotalPerReceiver(rule) {
+  const q = Math.max(0, Math.trunc(Number(rule?.qty_per_trade || 0)));
+  const n = Math.max(1, Math.trunc(Number(rule?.trade_count || 1)));
+  return q * n;
+}
+export function computeMultiTradeTurns(items = [], bagCounts = {}, mode = 'ManyToOne') {
+  if (!Array.isArray(items) || !items.length) return 0;
+  if (mode === 'OneToMany') {
+    return items.reduce((max, r) => Math.max(max, Math.max(1, Math.trunc(Number(r?.trade_count || 1)))), 0);
+  }
+  return items.reduce((max, r) => {
+    const bag = Number(bagCounts?.[r.item_id] ?? 0);
+    const avail = computeTradeTurns(bag, r.keep_qty, r.qty_per_trade);
+    const lim = Math.trunc(Number(r?.trade_count || 0));
+    const turns = lim > 0 ? Math.min(avail, lim) : avail;
+    return Math.max(max, turns);
+  }, 0);
+}
+export function computeDistributeNeeded(items = [], receiverCount = 1) {
+  const count = Math.max(1, Math.trunc(Number(receiverCount || 0)));
+  return (items || []).map(r => {
+    const perReceiver = computeItemTotalPerReceiver(r);
+    const totalNeeded = perReceiver * count;
+    const keepQty = Math.max(0, Math.trunc(Number(r?.keep_qty || 0)));
+    return {
+      item_id: Number(r?.item_id || 0),
+      per_receiver: perReceiver,
+      total_needed: totalNeeded,
+      keep_qty: keepQty,
+      min_sender_bag: totalNeeded + keepQty,
+    };
+  });
+}
+export function bootstrapStepBadge(step) {
+  switch (step) {
+    case 'Step1ExitHouse': return { label: 'B1 · Ra làng', tone: 'wait' };
+    case 'Step1BuyCapsule': return { label: 'B1 · Mua Capsule', tone: 'wait' };
+    case 'Step2TravelTrade': return { label: 'B2 · Bay tới GD', tone: 'wait' };
+    case 'Step2WaitQueue': return { label: 'B2 · Chờ lượt GD', tone: 'wait' };
+    case 'Step2Trading': return { label: 'B2 · Đang GD', tone: 'good' };
+    case 'Step3TravelKame': return { label: 'B3 · Bay Đảo Kamê', tone: 'wait' };
+    case 'Step3ExchangeZeno': return { label: 'B3 · Đổi vé Zeno', tone: 'good' };
+    case 'Completed': return { label: 'Hoàn tất', tone: 'good' };
+    case 'Failed': return { label: 'Lỗi', tone: 'bad' };
+    default: return { label: 'Chờ chạy', tone: 'neutral' };
+  }
+}

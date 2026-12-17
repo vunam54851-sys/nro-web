@@ -10,8 +10,9 @@ use nro_autos::san_boss::{
 };
 use nro_autos::{AutoContext, AutoEvent, AutoKind, AutoRunStatus, AutoRunner, ToolSettings};
 use nro_protocol::{
-    build_capsule_select, build_char_move, build_chat, build_client_ok, build_finish_load_map,
-    build_finish_update, build_get_key, build_giaodich, build_login, build_request_change_zone,
+    build_buy_item, build_capsule_select, build_char_move, build_chat, build_client_ok,
+    build_finish_load_map, build_finish_update, build_get_key, build_get_map_offline,
+    build_giaodich, build_login, build_request_change_map, build_request_change_zone,
     build_request_update_skill, build_return_town_from_dead, build_set_client_type,
     build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
     parse_char_died, parse_char_stats, parse_dragon_effect, parse_item_dropped_slot,
@@ -1372,6 +1373,20 @@ fn handle_online_command_with_store(
         }
         AccountCommand::SelectCapsule(index) => {
             out.push(build_capsule_select(index));
+        }
+        AccountCommand::ChangeMap { is_offline } => {
+            if is_offline {
+                out.push(build_get_map_offline());
+            } else {
+                out.push(build_request_change_map());
+            }
+        }
+        AccountCommand::BuyShopItem {
+            buy_type,
+            item_id,
+            quantity,
+        } => {
+            out.push(build_buy_item(buy_type, item_id, quantity));
         }
         AccountCommand::Connect | AccountCommand::Disconnect | AccountCommand::Shutdown => {}
         AccountCommand::RetryTravel => {

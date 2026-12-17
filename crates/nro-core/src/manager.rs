@@ -61,6 +61,14 @@ pub enum AccountCommand {
         y: i16,
     },
     SelectCapsule(u8),
+    ChangeMap {
+        is_offline: bool,
+    },
+    BuyShopItem {
+        buy_type: i8,
+        item_id: i16,
+        quantity: i16,
+    },
 }
 
 struct WorkerHandle {
@@ -160,6 +168,30 @@ impl AccountManager {
         self.workers
             .get(account_id)
             .map(|h| h.state_rx.borrow().clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_mock_account(
+        &mut self,
+        snap: AccountSnapshot,
+    ) -> (
+        watch::Sender<AccountSnapshot>,
+        mpsc::UnboundedReceiver<AccountCommand>,
+    ) {
+        let id = snap.account_id.clone();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (state_tx, state_rx) = watch::channel(snap);
+        let task = tokio::spawn(std::future::pending::<()>());
+        self.remove_account(&id);
+        self.workers.insert(
+            id,
+            WorkerHandle {
+                task,
+                cmd_tx,
+                state_rx,
+            },
+        );
+        (state_tx, cmd_rx)
     }
 }
 

@@ -15,8 +15,8 @@ use axum::{
 };
 use nro_autos::{AutoKind, ToolSettings};
 use nro_core::{
-    AccountCommand, AccountConfig, AccountManager, PresetConfig, ServerEndpoint, TradeCoordinator,
-    TradeQueueConfig,
+    AccBootstrapConfig, AccBootstrapCoordinator, AccountCommand, AccountConfig, AccountManager,
+    PresetConfig, ServerEndpoint, TradeCoordinator, TradeQueueConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -70,6 +70,7 @@ pub struct World {
     pub stored: Stored,
     pub manager: AccountManager,
     pub trade: TradeCoordinator,
+    pub bootstrap: AccBootstrapCoordinator,
 }
 
 #[derive(Clone)]
@@ -89,10 +90,21 @@ fn trade_now_ms() -> u64 {
 impl AppState {
     pub fn new(vault: Vault, stored: Stored, config: WebConfig) -> Self {
         let manager = AccountManager::from_store_with_data_dir(&stored.core(), vault.data_dir());
+        let trade = stored
+            .trade_config
+            .clone()
+            .map(TradeCoordinator::new)
+            .unwrap_or_default();
+        let bootstrap = stored
+            .bootstrap_config
+            .clone()
+            .map(AccBootstrapCoordinator::new)
+            .unwrap_or_default();
         let world = Arc::new(Mutex::new(World {
             stored,
             manager,
-            trade: TradeCoordinator::default(),
+            trade,
+            bootstrap,
         }));
         let tick_world = Arc::clone(&world);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -102,13 +114,20 @@ impl AppState {
                 loop {
                     ticker.tick().await;
                     let mut w = tick_world.lock().await;
-                    if w.trade.is_running() {
+                    if w.trade.is_running() || w.bootstrap.is_running() {
+                        let now = trade_now_ms();
                         let World {
                             ref mut trade,
+                            ref mut bootstrap,
                             ref manager,
                             ..
                         } = *w;
-                        trade.step(trade_now_ms(), manager);
+                        if trade.is_running() {
+                            trade.step(now, manager);
+                        }
+                        if bootstrap.is_running() {
+                            bootstrap.step(now, manager, trade.config());
+                        }
                     }
                 }
             });
@@ -327,6 +346,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/trade/config", put(trade_config))
         .route("/api/trade/start", post(trade_start))
         .route("/api/trade/stop", post(trade_stop))
+        .route("/api/bootstrap/config", put(bootstrap_config))
+        .route("/api/bootstrap/start", post(bootstrap_start))
+        .route("/api/bootstrap/stop", post(bootstrap_stop))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), protect))
         .with_state(state)
@@ -469,7 +491,13 @@ fn public_world(world: &World, selected: Option<&str>) -> Value {
             value
         });
     let trade = serde_json::to_value(world.trade.snapshot(&world.manager)).unwrap_or(Value::Null);
-    json!({"accounts":rows,"detail":detail,"trade":trade})
+    let bootstrap = serde_json::to_value(
+        world
+            .bootstrap
+            .snapshot(&world.manager, world.trade.config()),
+    )
+    .unwrap_or(Value::Null);
+    json!({"accounts":rows,"detail":detail,"trade":trade,"bootstrap":bootstrap})
 }
 
 async fn trade_config(
@@ -477,13 +505,27 @@ async fn trade_config(
     Json(cfg): Json<TradeQueueConfig>,
 ) -> Result<Json<Value>> {
     let mut world = state.world.lock().await;
+    if world.bootstrap.is_running() {
+        return Err(bad("Hãy Dừng Tạo Acc Treo trước khi sửa cấu hình Auto Giao Dịch"));
+    }
+    let prev_cfg = world.trade.config().clone();
     world.trade.update_config(cfg).map_err(|e| bad(&e))?;
+    let mut next = world.stored.clone();
+    next.trade_config = Some(world.trade.config().clone());
+    if let Err(err) = save(&state, &next).await {
+        let _ = world.trade.update_config(prev_cfg);
+        return Err(err);
+    }
+    world.stored = next;
     let snap = world.trade.snapshot(&world.manager);
     Ok(Json(json!({"trade": snap})))
 }
 
 async fn trade_start(State(state): State<AppState>) -> Result<Json<Value>> {
     let mut world = state.world.lock().await;
+    if world.bootstrap.is_running() {
+        return Err(bad("Tạo Acc Treo đang chạy; hãy dừng trước khi chạy Auto Giao Dịch"));
+    }
     let World {
         ref mut trade,
         ref manager,
@@ -504,6 +546,57 @@ async fn trade_stop(State(state): State<AppState>) -> Result<Json<Value>> {
     trade.stop(manager, "Người dùng bấm Dừng");
     let snap = trade.snapshot(manager);
     Ok(Json(json!({"trade": snap})))
+}
+
+async fn bootstrap_config(
+    State(state): State<AppState>,
+    Json(cfg): Json<AccBootstrapConfig>,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    let prev_cfg = world.bootstrap.config().clone();
+    world.bootstrap.update_config(cfg).map_err(|e| bad(&e))?;
+    let mut next = world.stored.clone();
+    next.bootstrap_config = Some(world.bootstrap.config().clone());
+    if let Err(err) = save(&state, &next).await {
+        let _ = world.bootstrap.update_config(prev_cfg);
+        return Err(err);
+    }
+    world.stored = next;
+    let snap = world
+        .bootstrap
+        .snapshot(&world.manager, world.trade.config());
+    Ok(Json(json!({"bootstrap": snap})))
+}
+
+async fn bootstrap_start(State(state): State<AppState>) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    if world.trade.is_running() {
+        return Err(bad("Auto Giao Dịch đang chạy; hãy dừng trước khi chạy Tạo Acc Treo"));
+    }
+    let World {
+        ref mut bootstrap,
+        ref trade,
+        ref manager,
+        ..
+    } = *world;
+    bootstrap
+        .start(trade_now_ms(), manager, trade.config())
+        .map_err(|e| bad(&e))?;
+    let snap = bootstrap.snapshot(manager, trade.config());
+    Ok(Json(json!({"bootstrap": snap})))
+}
+
+async fn bootstrap_stop(State(state): State<AppState>) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    let World {
+        ref mut bootstrap,
+        ref trade,
+        ref manager,
+        ..
+    } = *world;
+    bootstrap.stop(manager, "Người dùng bấm Dừng");
+    let snap = bootstrap.snapshot(manager, trade.config());
+    Ok(Json(json!({"bootstrap": snap})))
 }
 #[derive(Deserialize, Default)]
 struct Selection {

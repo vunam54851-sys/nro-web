@@ -1,8 +1,8 @@
-import {AUTO_NAMES,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
+import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
-const S={meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,pending:false,csrf:'',token:sessionStorage.getItem('nro_session_token')||'',schema:[],logFollow:true,renderKey:null};
+const S={meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,bootstrap:null,bootstrapDraft:null,bootstrapDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,pending:false,csrf:'',token:sessionStorage.getItem('nro_session_token')||'',schema:[],logFollow:true,renderKey:null};
 
 const SVG_NS='http://www.w3.org/2000/svg';
 const ICON_PATHS={
@@ -81,9 +81,10 @@ async function refreshMeta(){
 function acceptWorld(data){
   S.accounts=data.accounts;S.detail=data.detail;S.checked=cleanSelection(S.checked,S.accounts);
   if(data.trade){S.trade=data.trade;if(!S.tradeDraft||(S.trade.running&&!$('dialog').open)||(!S.tradeDirty&&!$('dialog').open))S.tradeDraft=clone(data.trade.config);}
+  if(data.bootstrap){S.bootstrap=data.bootstrap;if(!S.bootstrapDraft||(S.bootstrap.running&&!$('dialog').open)||(!S.bootstrapDirty&&!$('dialog').open))S.bootstrapDraft=clone(data.bootstrap.config);}
   if(S.detail && !S.draft)S.draft=clone(S.detail.settings);
   if(S.nav==='dashboard'){renderRows();renderMetrics();renderDetail();}
-  if(S.nav==='trade')renderTrade();if(S.nav==='sanboss')renderSanBoss(false);if(S.nav==='trichxuat')renderTrichXuat(false);if(S.nav==='farmquai')renderFarmQuai(false);if(S.nav==='rongthan')renderRongThan(false);setText($('last-update'),`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`);
+  if(S.nav==='trade')renderTrade();if(S.nav==='bootstrap')renderBootstrap();if(S.nav==='sanboss')renderSanBoss(false);if(S.nav==='trichxuat')renderTrichXuat(false);if(S.nav==='farmquai')renderFarmQuai(false);if(S.nav==='rongthan')renderRongThan(false);setText($('last-update'),`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`);
 }
 async function loadWorld(){acceptWorld(await api(`world${S.selected?`?account=${encodeURIComponent(S.selected)}`:''}`));}
 async function enter(){await refreshMeta();S.loggedIn=true;$('login-view').hidden=true;$('app-view').hidden=false;await loadWorld();connectSocket();}
@@ -413,7 +414,8 @@ const TRADE_ITEMS=[[1581,'Hộp HN SS (1581)'],[1337,'Bánh Thập Cẩm (1337)'
 const TRADE_MAPS=['Làng Moori','Đảo Kamê','Làng Aru','Làng Kakarot','Siêu thị'];
 const NAV_HEADERS={
   dashboard:{eyebrow:'CONTROL CENTER',title:'Tài khoản & Auto',subtitle:'Trạng thái trực tiếp từ các Rust worker trên máy chủ của bạn.'},
-  trade:{eyebrow:'TỰ ĐỘNG HÓA · GIAO DỊCH',title:'Auto Giao Dịch',subtitle:'Xếp hàng đợi nhiều tài khoản gửi dồn vật phẩm về một tài khoản nhận.'},
+  trade:{eyebrow:'TỰ ĐỘNG HÓA · GIAO DỊCH 2 CHIỀU',title:'Auto Giao Dịch',subtitle:'Hỗ trợ 2 chiều: Gom đồ (Nhiều → 1) và Phát đồ (1 → Nhiều) với đa vật phẩm & số lần.'},
+  bootstrap:{eyebrow:'TỰ ĐỘNG HÓA · TẠO ACC TREO',title:'Tạo Acc Treo',subtitle:'Ra làng mua Capsule VIP 194, bay qua Acc gửi nhận đồ (1→Nhiều), rồi bay Đảo Kamê đổi hết vé Zeno.'},
   sanboss:{eyebrow:'TỰ ĐỘNG HÓA · SĂN BOSS',title:'Auto Săn Boss',subtitle:'Theo dõi hàng đợi 15s, chọn máy dò Boss 1296/1728 và tự cứu khi chết.'},
   trichxuat:{eyebrow:'TỰ ĐỘNG HÓA · TRÍCH XUẤT',title:'Auto Trích Xuất TT',subtitle:'Quay lại đúng Map · Khu · Tọa độ và tự động dùng item theo bộ đếm giờ.'},
   farmquai:{eyebrow:'TỰ ĐỘNG HÓA · FARM QUÁI',title:'Auto Farm Quái',subtitle:'Xoay vòng đa skill, tự tránh Boss/người chơi và quản lý vật phẩm hỗ trợ.'},
@@ -424,6 +426,7 @@ function setNav(target){
   document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===target));
   $('dashboard-view').hidden=target!=='dashboard';
   $('trade-view').hidden=target!=='trade';
+  $('bootstrap-view').hidden=target!=='bootstrap';
   $('sanboss-view').hidden=target!=='sanboss';
   $('trichxuat-view').hidden=target!=='trichxuat';
   $('farmquai-view').hidden=target!=='farmquai';
@@ -435,6 +438,7 @@ function setNav(target){
   if($('page-subtitle'))$('page-subtitle').textContent=hdr.subtitle;
   if(target==='dashboard'){renderRows();renderMetrics();renderDetail(true);}
   if(target==='trade')renderTrade(true);
+  if(target==='bootstrap')renderBootstrap(true);
   if(target==='sanboss'){
     if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id));
     renderSanBoss(true);
@@ -452,101 +456,217 @@ function setNav(target){
     renderRongThan(true);
   }
 }
+function defaultTradeConfig(){
+  return {
+    mode:'ManyToOne',
+    sender_ids:[],receiver_id:null,item_id:1581,keep_qty:400000,qty_per_trade:200000,
+    items:[{item_id:1581,keep_qty:400000,qty_per_trade:200000,trade_count:0}],
+    delay_between_trades_ms:5500,delay_lock_accept_ms:300,map_name:'Làng Moori',zone_id:5,resume_auto:true,auto_disconnect_hours_enabled:false,auto_disconnect_minutes:300,
+    distribute:{
+      sender_id:null,receiver_ids:[],
+      items:[{item_id:1581,keep_qty:0,qty_per_trade:100,trade_count:1}],
+      delay_between_trades_ms:5500,delay_lock_accept_ms:300,map_name:'Làng Moori',zone_id:5,resume_auto:true,auto_disconnect_hours_enabled:false,auto_disconnect_minutes:300
+    }
+  };
+}
+function ensureTradeShape(raw){
+  const def=defaultTradeConfig();
+  const cfg=Object.assign(def,raw||{});
+  if(!['ManyToOne','OneToMany'].includes(cfg.mode))cfg.mode='ManyToOne';
+  if(!Array.isArray(cfg.items)||!cfg.items.length)cfg.items=[{item_id:cfg.item_id??1581,keep_qty:cfg.keep_qty??400000,qty_per_trade:cfg.qty_per_trade??200000,trade_count:0}];
+  cfg.distribute=Object.assign(def.distribute,cfg.distribute||{});
+  if(!Array.isArray(cfg.distribute.items)||!cfg.distribute.items.length)cfg.distribute.items=[{item_id:1581,keep_qty:0,qty_per_trade:100,trade_count:1}];
+  if(!Array.isArray(cfg.sender_ids))cfg.sender_ids=[];
+  if(!Array.isArray(cfg.distribute.receiver_ids))cfg.distribute.receiver_ids=[];
+  return cfg;
+}
 async function saveTradeConfig(nextCfg=S.tradeDraft){
   if(!nextCfg)return;
-  S.tradeDraft=nextCfg;
-  const res=await api('trade/config',{method:'PUT',body:nextCfg});
-  S.trade=res.trade;S.tradeDraft=clone(res.trade.config);S.tradeDirty=false;
+  const shaped=ensureTradeShape(nextCfg);
+  if(shaped.items.length){
+    shaped.item_id=Number(shaped.items[0].item_id||0);
+    shaped.keep_qty=Number(shaped.items[0].keep_qty||0);
+    shaped.qty_per_trade=Math.max(1,Number(shaped.items[0].qty_per_trade||1));
+  }
+  S.tradeDraft=shaped;
+  const res=await api('trade/config',{method:'PUT',body:shaped});
+  S.trade=res.trade;S.tradeDraft=ensureTradeShape(clone(res.trade.config));S.tradeDirty=false;
   renderTrade(true);
+  if(S.nav==='bootstrap')renderBootstrap(true);
 }
-function pickSendersDialog(){
-  const snapCfg=clone(S.tradeDraft||S.trade?.config);if(!snapCfg)return;
-  const chosen=new Set(snapCfg.sender_ids);
+function pickTradeQueueDialog(isOneToMany){
+  const snapCfg=ensureTradeShape(clone(S.tradeDraft||S.trade?.config));
+  const currentList=isOneToMany?snapCfg.distribute.receiver_ids:snapCfg.sender_ids;
+  const anchorId=isOneToMany?snapCfg.distribute.sender_id:snapCfg.receiver_id;
+  const chosen=new Set(currentList);
   const list=E('div',{class:'dialog-form'});
   for(const acc of S.accounts){
-    if(acc.id===snapCfg.receiver_id)continue;
+    if(acc.id===anchorId)continue;
     const cb=E('input',{type:'checkbox',checked:chosen.has(acc.id),onChange:e=>{e.target.checked?chosen.add(acc.id):chosen.delete(acc.id);}});
     list.append(E('label',{class:'check'},cb,`${acc.id} · ${acc.name} (${acc.online?'Online':'Offline'} · 1581: ${fmt(acc.ruby)})`));
   }
-  const ordered=()=>[...snapCfg.sender_ids.filter(id=>chosen.has(id)),...[...chosen].filter(id=>!snapCfg.sender_ids.includes(id))];
-  list.append(E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'button',class:'primary',onClick:()=>perform(async()=>{const next=clone(S.tradeDraft||snapCfg);next.sender_ids=ordered();S.tradeDirty=true;await saveTradeConfig(next);$('dialog').close();toast(`Đã chọn ${next.sender_ids.length} acc gửi vào hàng chờ`);})},'Lưu hàng chờ')));
-  openDialog('Chọn các Acc giao dịch (Hàng chờ)',list);
+  const ordered=()=>[...currentList.filter(id=>chosen.has(id)),...[...chosen].filter(id=>!currentList.includes(id))];
+  list.append(E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'button',class:'primary',onClick:()=>perform(async()=>{const next=ensureTradeShape(clone(S.tradeDraft||snapCfg));if(isOneToMany)next.distribute.receiver_ids=ordered();else next.sender_ids=ordered();S.tradeDirty=true;await saveTradeConfig(next);$('dialog').close();toast(`Đã chọn ${ordered().length} acc vào hàng chờ`);})},'Lưu hàng chờ')));
+  openDialog(isOneToMany?'Chọn các Acc nhận GD (Hàng chờ)':'Chọn các Acc giao dịch (Hàng chờ)',list);
 }
-function pickReceiverDialog(){
-  const snapCfg=clone(S.tradeDraft||S.trade?.config);if(!snapCfg)return;
+function pickTradeAnchorDialog(isOneToMany){
+  const snapCfg=ensureTradeShape(clone(S.tradeDraft||S.trade?.config));
+  const currentAnchor=isOneToMany?snapCfg.distribute.sender_id:snapCfg.receiver_id;
   const list=E('div',{class:'dialog-form'});
   for(const acc of S.accounts){
-    list.append(E('div',{class:'list-item'},E('div',{},E('p',{},`${acc.id} · ${acc.name}`),E('small',{},`${acc.online?'Online':'Offline'} · ${acc.map} · 1581: ${fmt(acc.ruby)}`)),E('button',{type:'button',class:snapCfg.receiver_id===acc.id?'primary':'',onClick:()=>perform(async()=>{const next=clone(S.tradeDraft||snapCfg);next.receiver_id=acc.id;next.sender_ids=next.sender_ids.filter(id=>id!==acc.id);S.tradeDirty=true;await saveTradeConfig(next);$('dialog').close();toast(`Đã chọn Acc nhận: ${acc.id}`);})},snapCfg.receiver_id===acc.id?'Đang chọn':'Chọn')));
+    list.append(E('div',{class:'list-item'},E('div',{},E('p',{},`${acc.id} · ${acc.name}`),E('small',{},`${acc.online?'Online':'Offline'} · ${acc.map} · 1581: ${fmt(acc.ruby)}`)),E('button',{type:'button',class:currentAnchor===acc.id?'primary':'',onClick:()=>perform(async()=>{const next=ensureTradeShape(clone(S.tradeDraft||snapCfg));if(isOneToMany){next.distribute.sender_id=acc.id;next.distribute.receiver_ids=next.distribute.receiver_ids.filter(id=>id!==acc.id);}else{next.receiver_id=acc.id;next.sender_ids=next.sender_ids.filter(id=>id!==acc.id);}S.tradeDirty=true;await saveTradeConfig(next);$('dialog').close();toast(`Đã chọn ${isOneToMany?'Acc gửi':'Acc nhận'}: ${acc.id}`);})},currentAnchor===acc.id?'Đang chọn':'Chọn')));
   }
-  openDialog('Chọn 1 Acc nhận giao dịch',list);
+  openDialog(isOneToMany?'Chọn 1 Acc gửi đồ (Kho phát)':'Chọn 1 Acc nhận giao dịch',list);
 }
 function renderTrade(force=false){
   const root=$('trade-view');if(!root||root.hidden)return;
   if(!force && root.contains(document.activeElement) && ['INPUT','SELECT'].includes(document.activeElement.tagName))return;
-  const t=S.trade||{running:false,status:'Chưa chạy',queue_items:[],receiver_info:null,total_trades_done:0,total_items_traded:0,logs:[]};
-  const cfg=S.tradeDraft||(t.config?clone(t.config):{sender_ids:[],receiver_id:null,item_id:1581,keep_qty:400000,qty_per_trade:200000,delay_between_trades_ms:5500,delay_lock_accept_ms:300,map_name:'Làng Mori',zone_id:5,resume_auto:true,auto_disconnect_hours_enabled:false,auto_disconnect_minutes:300});
+  const t=S.trade||{mode:'ManyToOne',running:false,status:'Chưa chạy',queue_items:[],receiver_info:null,total_trades_done:0,total_items_traded:0,traded_by_item:[],logs:[]};
+  const cfg=ensureTradeShape(S.tradeDraft||(t.config?clone(t.config):defaultTradeConfig()));
   S.tradeDraft=cfg;
   const locked=Boolean(t.running);
+  const isOneToMany=cfg.mode==='OneToMany';
+  const activeCfg=isOneToMany?cfg.distribute:cfg;
+  const rules=activeCfg.items;
+  const queueIds=isOneToMany?cfg.distribute.receiver_ids:cfg.sender_ids;
+  const anchorId=isOneToMany?cfg.distribute.sender_id:cfg.receiver_id;
 
-  // Khối trên: 2 cột (Acc giao dịch | Acc nhận GD)
-  const queueRows=cfg.sender_ids.map((id,idx)=>{
-    const live=t.queue_items?.find(r=>r.account_id===id);
-    const acc=S.accounts.find(a=>a.id===id);
-    const qty=live?live.item_qty:(cfg.item_id===1581?(acc?.ruby||0):cfg.item_id===459?(acc?.coupon||0):0);
-    const turns=live&&!S.tradeDirty?live.turns:computeTradeTurns(qty,cfg.keep_qty,cfg.qty_per_trade);
-    const move=dir=>perform(async()=>{const next=clone(S.tradeDraft||cfg);const ni=idx+dir;if(ni<0||ni>=next.sender_ids.length)return;[next.sender_ids[idx],next.sender_ids[ni]]=[next.sender_ids[ni],next.sender_ids[idx]];S.tradeDirty=true;await saveTradeConfig(next);});
-    const remove=()=>perform(async()=>{const next=clone(S.tradeDraft||cfg);next.sender_ids.splice(idx,1);S.tradeDirty=true;await saveTradeConfig(next);});
-    return E('div',{class:`trade-queue-row${live?.active?' active':''}`},
-      E('div',{},E('strong',{},`${idx+1}. ${id}`),E('span',{class:'muted'},` (${live?.char_name||acc?.name||id}) — `),E('strong',{},`Số lượt: ${turns}`),E('small',{class:'muted'},` · Túi: ${fmt(qty)}`)),
-      E('div',{class:'action-row'},E('button',{disabled:locked||idx===0,onClick:()=>move(-1)},'▲'),E('button',{disabled:locked||idx===cfg.sender_ids.length-1,onClick:()=>move(1)},'▼'),E('button',{class:'danger-text',disabled:locked,onClick:remove},'✕')));
+  // Thanh chuyển đổi cơ chế cũ (Nhiều -> 1) / mới (1 -> Nhiều)
+  const switchMode=nextMode=>perform(async()=>{
+    if(locked||cfg.mode===nextMode)return;
+    const next=ensureTradeShape(clone(S.tradeDraft||cfg));
+    next.mode=nextMode;
+    S.tradeDirty=true;
+    await saveTradeConfig(next);
+    toast(nextMode==='OneToMany'?'Đã bật cơ chế mới: 1 gửi → Nhiều nhận':'Đã chuyển cơ chế cũ: Nhiều gửi → 1 nhận');
   });
-  const leftCol=E('div',{class:'trade-col'},
-    E('div',{class:'trade-col-head'},E('h3',{},`Acc giao dịch (Hàng chờ: ${cfg.sender_ids.length})`),E('div',{class:'action-row'},
-      E('button',{disabled:locked||!S.checked.size,onClick:()=>perform(async()=>{const next=clone(S.tradeDraft||cfg);const ids=[...S.checked].filter(id=>id!==next.receiver_id);next.sender_ids=[...new Set([...next.sender_ids,...ids])];S.tradeDirty=true;await saveTradeConfig(next);toast(`Đã thêm ${ids.length} acc tick vào hàng chờ`);})},'Lấy các acc đã tick'),
-      E('button',{disabled:locked,onClick:()=>pickSendersDialog()},'Chọn từ DS'))),
-    E('div',{class:'trade-queue-list'},...(queueRows.length?queueRows:[E('p',{class:'subtle-note'},'Chưa chọn acc giao dịch nào. Bấm "Chọn từ DS" hoặc tick acc ở tab Tài khoản rồi bấm "Lấy các acc đã tick".')])));
+  const modeBar=E('div',{class:'trade-mode-switch'},
+    E('div',{class:'trade-mode-tabs'},
+      E('button',{type:'button',class:!isOneToMany?'primary':'',disabled:locked,onClick:()=>switchMode('ManyToOne')},'Cơ chế cũ · Gom đồ (Nhiều gửi → 1 nhận)'),
+      E('button',{type:'button',class:isOneToMany?'primary':'',disabled:locked,onClick:()=>switchMode('OneToMany')},'Cơ chế mới · Phát đồ (1 gửi → Nhiều nhận)')),
+    E('span',{class:'subtle-note'},'Cấu hình 2 chiều được lưu riêng biệt; đổi chiều không mất danh sách acc & item.'));
 
-  const recv=t.receiver_info;
-  const rightCol=E('div',{class:'trade-col'},
-    E('div',{class:'trade-col-head'},E('h3',{},'Acc nhận GD'),E('button',{disabled:locked,onClick:()=>pickReceiverDialog()},'Chọn acc')),
-    recv?E('div',{class:'trade-queue-row active'},E('div',{},E('strong',{},`1. ${recv.account_id}`),E('span',{class:'muted'},` (${recv.char_name})`),E('div',{class:'muted'},`${recv.online?'Online':'Offline'} · ${recv.map_zone} · Item ${cfg.item_id}: ${fmt(recv.item_qty)}`))):E('p',{class:'subtle-note'},'Chưa chọn Acc nhận giao dịch (chỉ chọn 1 acc).'));
+  const bagMapFor=(liveRow,acc)=>{
+    const m={};
+    if(liveRow?.item_counts?.length){for(const ic of liveRow.item_counts)m[ic.item_id]=ic.qty;}
+    else if(acc){m[1581]=acc.ruby||0;m[459]=acc.coupon||0;}
+    return m;
+  };
 
-  // Khối giữa: Cấu hình
-  const itemSelect=E('select',{disabled:locked,onChange:e=>{const v=Number(e.target.value);if(v>=0){cfg.item_id=v;S.tradeDirty=true;renderTrade(true);}}},
-    ...TRADE_ITEMS.map(([id,label])=>E('option',{value:String(id),selected:cfg.item_id===id},label)),
-    E('option',{value:'-1',selected:!TRADE_ITEMS.some(([id])=>id===cfg.item_id)},'ID tùy chỉnh…'));
-  const numInput=(key,min,max)=>E('input',{type:'number',min,max,step:1,disabled:locked,value:cfg[key],onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){cfg[key]=Math.trunc(v);S.tradeDirty=true;}}});
-  const mapInput=E('input',{type:'text',list:'trade-map-list',disabled:locked,value:cfg.map_name,onInput:e=>{cfg.map_name=e.target.value;S.tradeDirty=true;}});
+  // Cột hàng chờ (Acc gửi ở Nhiều->1 | Acc nhận ở 1->Nhiều)
+  const queueRows=queueIds.map((id,idx)=>{
+    const live=(t.mode===cfg.mode)?t.queue_items?.find(r=>r.account_id===id):null;
+    const acc=S.accounts.find(a=>a.id===id);
+    const bagMap=bagMapFor(live,acc);
+    const turns=live&&!S.tradeDirty?live.turns:computeMultiTradeTurns(rules,bagMap,cfg.mode);
+    const summaryText=isOneToMany
+      ?`Nhận: ${rules.map(r=>`${r.item_id}×${fmt(computeItemTotalPerReceiver(r))}`).join(', ')}`
+      :`Túi: ${rules.map(r=>`${r.item_id}:${fmt(bagMap[r.item_id]||0)}`).join(' · ')}`;
+    const move=dir=>perform(async()=>{const next=ensureTradeShape(clone(S.tradeDraft||cfg));const arr=isOneToMany?next.distribute.receiver_ids:next.sender_ids;const ni=idx+dir;if(ni<0||ni>=arr.length)return;[arr[idx],arr[ni]]=[arr[ni],arr[idx]];S.tradeDirty=true;await saveTradeConfig(next);});
+    const remove=()=>perform(async()=>{const next=ensureTradeShape(clone(S.tradeDraft||cfg));const arr=isOneToMany?next.distribute.receiver_ids:next.sender_ids;arr.splice(idx,1);S.tradeDirty=true;await saveTradeConfig(next);});
+    return E('div',{class:`trade-queue-row${live?.active?' active':''}`},
+      E('div',{},E('strong',{},`${idx+1}. ${id}`),E('span',{class:'muted'},` (${live?.char_name||acc?.name||id}) — `),E('strong',{},`Số lượt: ${turns}`),E('div',{class:'muted'},summaryText)),
+      E('div',{class:'action-row'},E('button',{disabled:locked||idx===0,onClick:()=>move(-1)},'▲'),E('button',{disabled:locked||idx===queueIds.length-1,onClick:()=>move(1)},'▼'),E('button',{class:'danger-text',disabled:locked,onClick:remove},'✕')));
+  });
+
+  const queueCol=E('div',{class:'trade-col'},
+    E('div',{class:'trade-col-head'},
+      E('h3',{},isOneToMany?`Các Acc nhận GD (Hàng chờ: ${queueIds.length})`:`Acc giao dịch (Hàng chờ: ${queueIds.length})`),
+      E('div',{class:'action-row'},
+        E('button',{disabled:locked||!S.checked.size,onClick:()=>perform(async()=>{const next=ensureTradeShape(clone(S.tradeDraft||cfg));const ids=[...S.checked].filter(id=>id!==anchorId);if(isOneToMany)next.distribute.receiver_ids=[...new Set([...next.distribute.receiver_ids,...ids])];else next.sender_ids=[...new Set([...next.sender_ids,...ids])];S.tradeDirty=true;await saveTradeConfig(next);toast(`Đã thêm ${ids.length} acc tick vào hàng chờ`);})},'Lấy các acc đã tick'),
+        E('button',{disabled:locked,onClick:()=>pickTradeQueueDialog(isOneToMany)},'Chọn từ DS'))),
+    E('div',{class:'trade-queue-list'},...(queueRows.length?queueRows:[E('p',{class:'subtle-note'},isOneToMany?'Chưa chọn Acc nhận nào. Bấm "Chọn từ DS" hoặc tick acc rồi bấm "Lấy các acc đã tick".':'Chưa chọn acc giao dịch nào. Bấm "Chọn từ DS" hoặc tick acc ở tab Tài khoản rồi bấm "Lấy các acc đã tick".')])));
+
+  // Cột Anchor (1 Acc nhận ở Nhiều->1 | 1 Acc gửi ở 1->Nhiều)
+  const liveAnchor=(t.mode===cfg.mode)?t.receiver_info:null;
+  const anchorAcc=anchorId?S.accounts.find(a=>a.id===anchorId):null;
+  const anchorCountsText=rules.map(r=>{
+    const liveCnt=liveAnchor?.item_counts?.find(c=>c.item_id===r.item_id)?.qty;
+    const fallback=r.item_id===1581?(anchorAcc?.ruby||0):r.item_id===459?(anchorAcc?.coupon||0):0;
+    return `ID ${r.item_id}: ${fmt(liveCnt??fallback)}`;
+  }).join(' · ');
+  const anchorCol=E('div',{class:'trade-col'},
+    E('div',{class:'trade-col-head'},
+      E('h3',{},isOneToMany?'1 Acc gửi đồ (Kho phát)':'1 Acc nhận GD'),
+      E('button',{disabled:locked,onClick:()=>pickTradeAnchorDialog(isOneToMany)},'Chọn acc')),
+    anchorId
+      ?E('div',{class:'trade-queue-row active'},
+        E('div',{},
+          E('strong',{},`1. ${anchorId}`),
+          E('span',{class:'muted'},` (${liveAnchor?.char_name||anchorAcc?.name||anchorId})`),
+          E('div',{class:'muted'},`${(liveAnchor?.online??anchorAcc?.online)?'Online':'Offline'} · ${liveAnchor?.map_zone||anchorAcc?.map||'--'}`),
+          E('div',{class:'muted'},anchorCountsText)))
+      :E('p',{class:'subtle-note'},isOneToMany?'Chưa chọn 1 Acc gửi đồ (dùng chung luôn cho Tạo Acc Treo).':'Chưa chọn Acc nhận giao dịch (chỉ chọn 1 acc).'));
+
+  const topBlock=isOneToMany?E('div',{class:'trade-top'},anchorCol,queueCol):E('div',{class:'trade-top'},queueCol,anchorCol);
+
+  // Bảng cấu hình đa vật phẩm (áp dụng cho cả 2 chiều)
+  const neededList=isOneToMany?computeDistributeNeeded(rules,queueIds.length):[];
+  const itemsBox=E('div',{class:'trade-items-box'},
+    E('div',{class:'trade-col-head'},
+      E('div',{},
+        E('h3',{},`Danh sách vật phẩm giao dịch (${rules.length} item — gộp chung khung GD)`),
+        E('small',{class:'subtle-note'},isOneToMany
+          ?'VD: Item 1 SL 100 × 1 lần, Item 2 SL 10 × 2 lần → lượt 1 bỏ cả 2 item, lượt 2 bỏ Item 2. Thiếu đồ sẽ dừng toàn bộ.'
+          :'Số lần = 0 sẽ gom hết phần dư (túi - giữ lại); > 0 sẽ giới hạn tối đa N lượt mỗi acc gửi.')),
+      E('button',{type:'button',disabled:locked,onClick:()=>{
+        const used=new Set(rules.map(r=>Number(r.item_id)));
+        const nextPreset=TRADE_ITEMS.find(([id])=>!used.has(id))?.[0]??0;
+        rules.push({item_id:nextPreset,keep_qty:0,qty_per_trade:isOneToMany?10:1000,trade_count:isOneToMany?1:0});
+        S.tradeDirty=true;renderTrade(true);
+      }},'+ Thêm vật phẩm')),
+    ...rules.map((rule,idx)=>{
+      const quickSel=E('select',{disabled:locked,onChange:e=>{const v=Number(e.target.value);if(v>=0){rule.item_id=v;S.tradeDirty=true;renderTrade(true);}}},
+        ...TRADE_ITEMS.map(([id,label])=>E('option',{value:String(id),selected:Number(rule.item_id)===id},label)),
+        E('option',{value:'-1',selected:!TRADE_ITEMS.some(([id])=>id===Number(rule.item_id))},'ID tùy chỉnh…'));
+      const idInp=E('input',{type:'number',min:0,max:32767,step:1,disabled:locked,value:rule.item_id,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.item_id=Math.trunc(v);S.tradeDirty=true;}}});
+      const qtyInp=E('input',{type:'number',min:1,max:2000000000,step:1,disabled:locked,value:rule.qty_per_trade,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.qty_per_trade=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);}});
+      const countInp=E('input',{type:'number',min:isOneToMany?1:0,max:100000,step:1,disabled:locked,value:rule.trade_count??(isOneToMany?1:0),onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.trade_count=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);}});
+      const keepInp=E('input',{type:'number',min:0,max:2000000000,step:1,disabled:locked,value:rule.keep_qty??0,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.keep_qty=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);}});
+      const summaryEl=E('div',{class:'trade-item-summary'});
+      renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);
+      if(isOneToMany&&neededList[idx]&&queueIds.length>1){
+        summaryEl.append(E('small',{class:'muted'},`Tổng cần (${queueIds.length} acc): ${fmt(neededList[idx].total_needed)}`));
+      }
+      return E('div',{class:'trade-item-row'},
+        E('label',{class:'field'},E('span',{},`Item #${idx+1}`),quickSel),
+        E('label',{class:'field'},E('span',{},'ID Item'),idInp),
+        E('label',{class:'field'},E('span',{},'SL / lần GD'),qtyInp),
+        E('label',{class:'field'},E('span',{},isOneToMany?'Số lần / acc':'Số lần (0=hết)'),countInp),
+        E('label',{class:'field'},E('span',{},'Giữ lại'),keepInp),
+        summaryEl,
+        E('button',{type:'button',class:'danger-text',disabled:locked||rules.length<=1,onClick:()=>{rules.splice(idx,1);S.tradeDirty=true;renderTrade(true);}},'✕'));
+    }));
+
+  // Khối cài đặt chung của chiều đang chọn
+  const numInput=(key,min,max)=>E('input',{type:'number',min,max,step:1,disabled:locked,value:activeCfg[key],onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){activeCfg[key]=Math.trunc(v);S.tradeDirty=true;}}});
+  const mapInput=E('input',{type:'text',list:'trade-map-list',disabled:locked,value:activeCfg.map_name,onInput:e=>{activeCfg.map_name=e.target.value;S.tradeDirty=true;}});
   const mapList=E('datalist',{id:'trade-map-list'},...TRADE_MAPS.map(m=>E('option',{value:m})));
-  const resumeCheck=E('input',{type:'checkbox',disabled:locked,checked:cfg.resume_auto,onChange:e=>{cfg.resume_auto=e.target.checked;S.tradeDirty=true;}});
-  const tradeDiscCheck=E('input',{type:'checkbox',disabled:locked,checked:Boolean(cfg.auto_disconnect_hours_enabled),onChange:e=>{cfg.auto_disconnect_hours_enabled=e.target.checked;S.tradeDirty=true;}});
-  const tradeDiscHoursInput=E('input',{type:'text',disabled:locked,value:minutesToHoursText(cfg.auto_disconnect_minutes??300),placeholder:'5 hoặc 1.5','aria-label':'Giờ online tự ngắt Acc nhận'});
+  const resumeCheck=E('input',{type:'checkbox',disabled:locked,checked:activeCfg.resume_auto,onChange:e=>{activeCfg.resume_auto=e.target.checked;S.tradeDirty=true;}});
+  const tradeDiscCheck=E('input',{type:'checkbox',disabled:locked,checked:Boolean(activeCfg.auto_disconnect_hours_enabled),onChange:e=>{activeCfg.auto_disconnect_hours_enabled=e.target.checked;S.tradeDirty=true;}});
+  const tradeDiscHoursInput=E('input',{type:'text',disabled:locked,value:minutesToHoursText(activeCfg.auto_disconnect_minutes??300),placeholder:'5 hoặc 1.5','aria-label':'Giờ online tự ngắt Acc neo'});
   const syncTradeHours=()=>{
     tradeDiscHoursInput.setCustomValidity('');
-    try{cfg.auto_disconnect_minutes=hoursToMinutes(tradeDiscHoursInput.value);S.tradeDirty=true;}
+    try{activeCfg.auto_disconnect_minutes=hoursToMinutes(tradeDiscHoursInput.value);S.tradeDirty=true;}
     catch(err){tradeDiscHoursInput.setCustomValidity(err.message);}
   };
   tradeDiscHoursInput.addEventListener('input',syncTradeHours);tradeDiscHoursInput.addEventListener('change',syncTradeHours);
 
   const formGrid=E('div',{class:'trade-form-grid'},
-    E('label',{class:'field'},E('span',{},'Chọn Items nhanh'),itemSelect),
-    E('label',{class:'field'},E('span',{},'Hoặc nhập ID Item'),numInput('item_id',0,32767)),
-    E('label',{class:'field'},E('span',{},'Nhập số giữ lại trong túi'),numInput('keep_qty',0,2000000000),E('small',{},'Số lượt = floor((Túi - Giữ lại) / SL mỗi lần)')),
-    E('label',{class:'field'},E('span',{},'Số lượng / lần GD'),numInput('qty_per_trade',1,2000000000)),
     E('label',{class:'field'},E('span',{},'Delay mỗi lượt (ms)'),numInput('delay_between_trades_ms',200,60000)),
     E('label',{class:'field'},E('span',{},'Delay Khóa & XN (ms)'),numInput('delay_lock_accept_ms',50,10000)),
     E('label',{class:'field'},E('span',{},'Map giao dịch (Capsule VIP 194)'),mapInput,mapList),
     E('label',{class:'field'},E('span',{},'Khu'),numInput('zone_id',0,99)),
     E('label',{class:'field checkbox'},resumeCheck,E('span',{},'Quay lại Auto cũ sau khi GD xong')),
-    E('label',{class:'field checkbox'},tradeDiscCheck,E('span',{},'Tự ngắt kết nối Acc nhận theo giờ')),
-    E('label',{class:'field'},E('span',{},'Số giờ online Acc nhận'),tradeDiscHoursInput,E('small',{},'Tính từ lúc bấm Chạy Auto GD (hỗ trợ số lẻ vd: 1.5)')));
+    E('label',{class:'field checkbox'},tradeDiscCheck,E('span',{},isOneToMany?'Tự ngắt kết nối Acc gửi theo giờ':'Tự ngắt kết nối Acc nhận theo giờ')),
+    E('label',{class:'field'},E('span',{},isOneToMany?'Số giờ online Acc gửi':'Số giờ online Acc nhận'),tradeDiscHoursInput,E('small',{},'Tính từ lúc bấm Chạy Auto GD (hỗ trợ số lẻ vd: 1.5)')));
 
   const validateTradeInputs=()=>{
-    for(const inp of formGrid.querySelectorAll('input'))if(!inp.reportValidity())return false;
+    for(const inp of root.querySelectorAll('input'))if(!inp.reportValidity())return false;
     return true;
   };
 
-  // Khối dưới: 3 cột (Chạy/Dừng | Log GD | Thống kê Nhận GD)
+  // Khối dưới: 3 cột (Chạy/Dừng | Log GD | Thống kê)
   const runBox=E('div',{class:'trade-run-box'},
     E('button',{class:`trade-run-btn ${locked?'danger':'primary'}`,onClick:()=>perform(async()=>{
       if(locked){const res=await api('trade/stop',{method:'POST'});S.trade=res.trade;toast('Đã dừng Auto Giao Dịch');renderTrade(true);}
@@ -557,17 +677,165 @@ function renderTrade(force=false){
       }
     })},locked?'Dừng Auto GD':'Chạy Auto GD'),
     E('button',{disabled:locked||!S.tradeDirty,onClick:()=>perform(async()=>{if(!validateTradeInputs())return;await saveTradeConfig();toast('Đã lưu cấu hình Auto Giao Dịch');})},'Lưu cấu hình'),
-    t.disconnect_remaining_secs!=null?E('span',{class:'badge wait'},`Ngắt Acc nhận sau ${formatCountdownSecs(t.disconnect_remaining_secs)}${t.disconnect_at_label?` (${t.disconnect_at_label})`:''}`):null,
+    t.disconnect_remaining_secs!=null?E('span',{class:'badge wait'},`Ngắt ${isOneToMany?'Acc gửi':'Acc nhận'} sau ${formatCountdownSecs(t.disconnect_remaining_secs)}${t.disconnect_at_label?` (${t.disconnect_at_label})`:''}`):null,
     E('p',{class:'subtle-note'},t.status||'Chưa chạy'));
 
-  const activeLabel=t.running?(t.active_sender_id?`Đang chạy: ${t.active_sender_id} → ${cfg.receiver_id||'--'} (lượt ${t.active_sender_turn}/${t.active_sender_target})`:`Đang chuẩn bị Acc nhận: ${cfg.receiver_id||'--'}`):'Chưa chạy';
+  const peerId=t.active_peer_id;
+  const activeLabel=t.running
+    ?(peerId?(isOneToMany?`Đang phát: ${anchorId||'--'} → ${peerId} (lượt ${t.active_sender_turn}/${t.active_sender_target})`:`Đang gom: ${peerId} → ${anchorId||'--'} (lượt ${t.active_sender_turn}/${t.active_sender_target})`):`Đang chuẩn bị: ${anchorId||'--'}`)
+    :'Chưa chạy';
   const logBox=E('div',{class:'trade-log-box'},E('div',{class:'trade-col-head'},E('strong',{},'Log GD'),E('span',{class:`badge ${t.running?'good':'wait'}`},activeLabel)),...(t.logs?.length?t.logs.slice().reverse().map(l=>E('div',{class:`log-entry ${l.level}`},E('time',{},l.time),l.message)):[E('p',{class:'subtle-note'},'Log giao dịch sẽ hiện tại đây khi chạy.')]));
 
+  const statDetails=(t.traded_by_item||[]).map(it=>E('p',{class:'subtle-note'},`Item ${it.item_id}: ${fmt(it.qty)}`));
   const statBox=E('div',{class:'trade-stat-box'},
-    E('h3',{class:'section-heading'},'Nhận GD'),
+    E('h3',{class:'section-heading'},isOneToMany?'Phát GD':'Nhận GD'),
     E('div',{class:'trade-stat-big'},`Đã GD ${fmt(t.total_trades_done)} lần`),
-    E('p',{class:'subtle-note'},`Tổng item ${cfg.item_id}: ${fmt(t.total_items_traded)}`),
-    t.active_sender_id?E('p',{class:'subtle-note'},`Đang xử lý: ${t.active_sender_id} (${t.active_sender_turn}/${t.active_sender_target})`):null);
+    E('p',{class:'subtle-note'},`Tổng vật phẩm: ${fmt(t.total_items_traded)}`),
+    ...statDetails,
+    peerId?E('p',{class:'subtle-note'},`Đang xử lý: ${peerId} (${t.active_sender_turn}/${t.active_sender_target})`):null);
+
+  root.replaceChildren(
+    modeBar,
+    topBlock,
+    itemsBox,
+    formGrid,
+    E('div',{class:'trade-bottom'},runBox,logBox,statBox));
+}
+function renderTradeSummaryOnly(el,rule,idx,isOneToMany,queueLen){
+  const totalPer=computeItemTotalPerReceiver(rule);
+  if(isOneToMany){
+    el.replaceChildren(
+      E('strong',{},`Mỗi acc nhận: ${fmt(totalPer)}`),
+      queueLen>1?E('small',{class:'muted'},`Tổng cần (${queueLen} acc): ${fmt(totalPer*queueLen)}`):null);
+  }else{
+    const cnt=Math.max(0,Math.trunc(Number(rule.trade_count||0)));
+    el.replaceChildren(
+      E('strong',{},cnt>0?`Tối đa ${fmt(Math.max(0,Number(rule.qty_per_trade||0))*cnt)}/acc`:'Gom hết phần dư'));
+  }
+}
+
+async function saveBootstrapConfig(nextCfg=S.bootstrapDraft){
+  if(!nextCfg)return;
+  S.bootstrapDraft=nextCfg;
+  const res=await api('bootstrap/config',{method:'PUT',body:nextCfg});
+  S.bootstrap=res.bootstrap;S.bootstrapDraft=clone(res.bootstrap.config);S.bootstrapDirty=false;
+  renderBootstrap(true);
+}
+function pickBootstrapAccountsDialog(){
+  const snapCfg=clone(S.bootstrapDraft||S.bootstrap?.config||{account_ids:[],post_auto:'None',action_delay_ms:350,zeno_ticket_id:1583});
+  const tradeCfg=ensureTradeShape(S.tradeDraft||S.trade?.config);
+  const senderId=tradeCfg.distribute.sender_id;
+  const chosen=new Set(snapCfg.account_ids||[]);
+  const list=E('div',{class:'dialog-form'});
+  for(const acc of S.accounts){
+    if(acc.id===senderId)continue;
+    const cb=E('input',{type:'checkbox',checked:chosen.has(acc.id),onChange:e=>{e.target.checked?chosen.add(acc.id):chosen.delete(acc.id);}});
+    list.append(E('label',{class:'check'},cb,`${acc.id} · ${acc.name} (${acc.online?'Online':'Offline'} · ${acc.map})`));
+  }
+  const ordered=()=>[...(snapCfg.account_ids||[]).filter(id=>chosen.has(id)),...[...chosen].filter(id=>!(snapCfg.account_ids||[]).includes(id))];
+  list.append(E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'button',class:'primary',onClick:()=>perform(async()=>{const next=clone(S.bootstrapDraft||snapCfg);next.account_ids=ordered();S.bootstrapDirty=true;await saveBootstrapConfig(next);$('dialog').close();toast(`Đã chọn ${next.account_ids.length} acc để Tạo Acc Treo`);})},'Lưu danh sách')));
+  openDialog('Chọn các Acc mới cần Tạo Acc Treo',list);
+}
+function renderBootstrap(force=false){
+  const root=$('bootstrap-view');if(!root||root.hidden)return;
+  if(!force && root.contains(document.activeElement) && ['INPUT','SELECT'].includes(document.activeElement.tagName))return;
+  const b=S.bootstrap||{running:false,status:'Chưa chạy',sender_id:null,sender_map_zone:'--',active_trade_account:null,completed_count:0,failed_count:0,total_count:0,accounts:[],logs:[]};
+  const cfg=S.bootstrapDraft||(b.config?clone(b.config):{account_ids:[],post_auto:'None',action_delay_ms:350,zeno_ticket_id:1583});
+  S.bootstrapDraft=cfg;
+  const locked=Boolean(b.running);
+  const tradeCfg=ensureTradeShape(S.tradeDraft||S.trade?.config);
+  const dist=tradeCfg.distribute;
+  const senderId=b.sender_id||dist.sender_id;
+  const senderAcc=senderId?S.accounts.find(a=>a.id===senderId):null;
+
+  // Cột trái: Danh sách Acc treo & tiến độ Bước 1/2/3
+  const rows=(cfg.account_ids||[]).map((id,idx)=>{
+    const live=b.accounts?.find(r=>r.account_id===id);
+    const acc=S.accounts.find(a=>a.id===id);
+    const badgeInfo=bootstrapStepBadge(live?.step||'Pending');
+    const isTrading=b.active_trade_account===id;
+    const remove=()=>perform(async()=>{const next=clone(S.bootstrapDraft||cfg);next.account_ids.splice(idx,1);S.bootstrapDirty=true;await saveBootstrapConfig(next);});
+    return E('div',{class:`bootstrap-acc-row${isTrading?' active':''}`},
+      E('div',{},
+        E('div',{},
+          E('strong',{},`${idx+1}. ${id}`),
+          E('span',{class:'muted'},` (${live?.char_name||acc?.name||id}) · `),
+          E('span',{class:`badge ${badgeInfo.tone}`},badgeInfo.label)),
+        E('div',{class:'bootstrap-acc-meta'},
+          E('span',{class:`badge ${(live?.online??acc?.online)?'good':'neutral'}`},(live?.online??acc?.online)?'Online':'Offline'),
+          E('small',{class:'muted'},live?.map_zone||acc?.map||'--'),
+          live?E('small',{class:'muted'},`Cap 194: ${live.has_capsule?'Có':'Chưa'} · Vé Zeno: ${fmt(live.zeno_tickets)}`):null,
+          live&&live.trade_target>0?E('small',{class:'muted'},`GD: ${live.trade_turn}/${live.trade_target}`):null),
+        live?.detail?E('small',{class:'subtle-note'},live.detail):null),
+      E('button',{type:'button',class:'danger-text',disabled:locked,onClick:remove},'✕'));
+  });
+
+  const leftCol=E('div',{class:'trade-col'},
+    E('div',{class:'trade-col-head'},
+      E('h3',{},`Acc cần Tạo Treo (${(cfg.account_ids||[]).length})`),
+      E('div',{class:'action-row'},
+        E('button',{disabled:locked||!S.checked.size,onClick:()=>perform(async()=>{const next=clone(S.bootstrapDraft||cfg);const ids=[...S.checked].filter(id=>id!==senderId);next.account_ids=[...new Set([...(next.account_ids||[]),...ids])];S.bootstrapDirty=true;await saveBootstrapConfig(next);toast(`Đã thêm ${ids.length} acc tick vào Tạo Acc Treo`);})},'Lấy các acc đã tick'),
+        E('button',{disabled:locked,onClick:()=>pickBootstrapAccountsDialog()},'Chọn từ DS'))),
+    E('div',{class:'trade-queue-list'},...(rows.length?rows:[E('p',{class:'subtle-note'},'Chưa chọn acc mới nào. Tick acc ở tab Tài khoản hoặc bấm "Chọn từ DS".')])));
+
+  // Cột phải: Cấu hình phát đồ dùng chung từ Auto GD (1 -> Nhiều)
+  const neededRows=computeDistributeNeeded(dist.items,(cfg.account_ids||[]).length);
+  const rightCol=E('div',{class:'trade-col'},
+    E('div',{class:'trade-col-head'},
+      E('h3',{},'Cấu hình phát đồ (dùng chung 1 → Nhiều)'),
+      E('button',{type:'button',disabled:locked,onClick:()=>perform(async()=>{
+        const nextTrade=ensureTradeShape(clone(S.tradeDraft||S.trade?.config));
+        if(nextTrade.mode!=='OneToMany'&&!S.trade?.running){nextTrade.mode='OneToMany';await saveTradeConfig(nextTrade);}
+        setNav('trade');
+      })},'Chỉnh ở Auto GD (1→Nhiều)')),
+    senderId
+      ?E('div',{class:'trade-queue-row active'},
+        E('div',{},
+          E('strong',{},`Acc gửi: ${senderId}`),
+          E('span',{class:'muted'},` (${senderAcc?.name||senderId})`),
+          E('div',{class:'muted'},`${senderAcc?.online?'Online':'Offline'} · Map bay tới: ${b.sender_map_zone!=='--'?b.sender_map_zone:(senderAcc?.map||'--')}`)))
+      :E('p',{class:'subtle-note'},'Chưa chọn 1 Acc gửi đồ. Bấm "Chỉnh ở Auto GD (1→Nhiều)" để chọn Acc gửi và vật phẩm.'),
+    E('div',{class:'trade-queue-list'},
+      ...dist.items.map((r,i)=>E('div',{class:'trade-queue-row'},
+        E('div',{},E('strong',{},`Item ${r.item_id}`),E('span',{class:'muted'},` · ${fmt(r.qty_per_trade)} × ${r.trade_count} lần`)),
+        E('div',{},E('strong',{},`Mỗi acc: ${fmt(neededRows[i]?.per_receiver||0)}`),E('small',{class:'muted'},` (Tổng: ${fmt(neededRows[i]?.total_needed||0)})`))))));
+
+  // Khối giữa: Cấu hình Tạo Acc Treo
+  const postAutoSel=E('select',{disabled:locked,onChange:e=>{cfg.post_auto=e.target.value;S.bootstrapDirty=true;}},
+    ...BOOTSTRAP_POST_AUTOS.map(([val,label])=>E('option',{value:val,selected:(cfg.post_auto||'None')===val},label)));
+  const bNumInput=(key,min,max)=>E('input',{type:'number',min,max,step:1,disabled:locked,value:cfg[key],onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){cfg[key]=Math.trunc(v);S.bootstrapDirty=true;}}});
+  const formGrid=E('div',{class:'trade-form-grid'},
+    E('label',{class:'field'},E('span',{},'Tự bật Auto sau khi đổi Zeno xong'),postAutoSel,E('small',{},'Mặc định: Không (chỉ dừng & báo hoàn tất)')),
+    E('label',{class:'field'},E('span',{},'ID Vé Zeno (đổi hết tại Thần Mèo 18)'),bNumInput('zeno_ticket_id',1,32767)),
+    E('label',{class:'field'},E('span',{},'Delay thao tác NPC/Shop (ms)'),bNumInput('action_delay_ms',100,10000)));
+
+  const validateBootstrapInputs=()=>{
+    for(const inp of root.querySelectorAll('input'))if(!inp.reportValidity())return false;
+    return true;
+  };
+
+  // Khối dưới: Điều khiển | Log | Thống kê
+  const runBox=E('div',{class:'trade-run-box'},
+    E('button',{class:`trade-run-btn ${locked?'danger':'primary'}`,onClick:()=>perform(async()=>{
+      if(locked){const res=await api('bootstrap/stop',{method:'POST'});S.bootstrap=res.bootstrap;toast('Đã dừng Tạo Acc Treo');renderBootstrap(true);}
+      else{
+        if(!validateBootstrapInputs())return;
+        try{await saveBootstrapConfig(S.bootstrapDraft);const res=await api('bootstrap/start',{method:'POST'});S.bootstrap=res.bootstrap;toast('Đã bắt đầu Tạo Acc Treo');renderBootstrap(true);}
+        catch(err){await loadWorld();renderBootstrap(true);throw err;}
+      }
+    })},locked?'Dừng Tạo Acc Treo':'Chạy Tạo Acc Treo'),
+    E('button',{disabled:locked||!S.bootstrapDirty,onClick:()=>perform(async()=>{if(!validateBootstrapInputs())return;await saveBootstrapConfig();toast('Đã lưu cấu hình Tạo Acc Treo');})},'Lưu cấu hình'),
+    E('p',{class:'subtle-note'},b.status||'Chưa chạy'));
+
+  const logBox=E('div',{class:'trade-log-box'},
+    E('div',{class:'trade-col-head'},E('strong',{},'Log Tạo Acc Treo'),E('span',{class:`badge ${b.running?'good':'wait'}`},b.running?(b.active_trade_account?`Đang GD: ${b.active_trade_account}`:'Đang xử lý song song'):'Chưa chạy')),
+    ...(b.logs?.length?b.logs.slice().reverse().map(l=>E('div',{class:`log-entry ${l.level}`},E('time',{},l.time),l.message)):[E('p',{class:'subtle-note'},'Log Tạo Acc Treo sẽ hiện tại đây khi chạy.')]));
+
+  const statBox=E('div',{class:'trade-stat-box'},
+    E('h3',{class:'section-heading'},'Tiến độ'),
+    E('div',{class:'trade-stat-big'},`${b.completed_count}/${b.total_count} xong`),
+    E('p',{class:'subtle-note'},`Lỗi: ${b.failed_count} acc`),
+    E('p',{class:'subtle-note'},`Luồng: Nhà→Làng mua 194 → GD ${senderId||'--'} → Đảo Kamê đổi hết ${cfg.zeno_ticket_id}`));
 
   root.replaceChildren(
     E('div',{class:'trade-top'},leftCol,rightCol),

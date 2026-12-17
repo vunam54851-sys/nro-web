@@ -1,31 +1,58 @@
-//! Điều phối Auto Giao Dịch đa tài khoản (hàng đợi Sender -> 1 Receiver).
-//! Dùng chung 100% giữa bản Web (`NroWeb`) và bản Desktop (`NroRustClient`).
+//! Điều phối Auto Giao Dịch đa tài khoản (2 chiều: Nhiều -> 1 và 1 -> Nhiều, hỗ trợ đa vật phẩm).
+//! Dùng chung giữa bản Web (`NroWeb`) và lõi điều phối `AccBootstrapCoordinator`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use nro_autos::AutoKind;
 use nro_protocol::{CapsuleDestination, TradeEvent, ITEM_ID_RUONG_HONG_NGOC};
 use serde::{Deserialize, Serialize};
 
 use crate::manager::{AccountCommand, AccountManager};
-use crate::state::{AccountSnapshot, LogEntry, LogLevel};
+use crate::state::{AccountSnapshot, BagState, LogEntry, LogLevel};
 
 const MAX_TRADE_LOGS: usize = 200;
 const TRAVEL_TIMEOUT_MS: u64 = 10_000;
 const ZONE_TIMEOUT_MS: u64 = 4_000;
 const TRADE_STEP_TIMEOUT_MS: u64 = 15_000;
-const RECEIVER_RECONNECT_GRACE_MS: u64 = 90_000;
-const SENDER_RECONNECT_GRACE_MS: u64 = 60_000;
-const MAX_SENDER_RETRIES: u8 = 3;
+const ANCHOR_RECONNECT_GRACE_MS: u64 = 90_000;
+const PEER_RECONNECT_GRACE_MS: u64 = 60_000;
+const MAX_PEER_RETRIES: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TradeDirection {
+    #[default]
+    ManyToOne,
+    OneToMany,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TradeQueueConfig {
-    pub sender_ids: Vec<String>,
-    pub receiver_id: Option<String>,
+pub struct TradeItemRule {
     pub item_id: i16,
     pub keep_qty: i64,
     pub qty_per_trade: i32,
+    /// `OneToMany`: số lần giao dịch mỗi acc nhận (>= 1).
+    /// `ManyToOne`: `0` = gom hết phần dư trên acc gửi, `> 0` = giới hạn tối đa N lượt mỗi acc gửi.
+    pub trade_count: u32,
+}
+
+impl Default for TradeItemRule {
+    fn default() -> Self {
+        Self {
+            item_id: ITEM_ID_RUONG_HONG_NGOC,
+            keep_qty: 0,
+            qty_per_trade: 100,
+            trade_count: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DistributeTradeConfig {
+    pub sender_id: Option<String>,
+    pub receiver_ids: Vec<String>,
+    pub items: Vec<TradeItemRule>,
     pub delay_between_trades_ms: u64,
     pub delay_lock_accept_ms: u64,
     pub map_name: String,
@@ -35,14 +62,17 @@ pub struct TradeQueueConfig {
     pub auto_disconnect_minutes: u32,
 }
 
-impl Default for TradeQueueConfig {
+impl Default for DistributeTradeConfig {
     fn default() -> Self {
         Self {
-            sender_ids: Vec::new(),
-            receiver_id: None,
-            item_id: ITEM_ID_RUONG_HONG_NGOC,
-            keep_qty: 400_000,
-            qty_per_trade: 200_000,
+            sender_id: None,
+            receiver_ids: Vec::new(),
+            items: vec![TradeItemRule {
+                item_id: ITEM_ID_RUONG_HONG_NGOC,
+                keep_qty: 0,
+                qty_per_trade: 100,
+                trade_count: 1,
+            }],
             delay_between_trades_ms: 5_500,
             delay_lock_accept_ms: 300,
             map_name: "Làng Moori".to_string(),
@@ -50,6 +80,53 @@ impl Default for TradeQueueConfig {
             resume_auto: true,
             auto_disconnect_hours_enabled: false,
             auto_disconnect_minutes: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TradeQueueConfig {
+    pub mode: TradeDirection,
+    pub sender_ids: Vec<String>,
+    pub receiver_id: Option<String>,
+    pub item_id: i16,
+    pub keep_qty: i64,
+    pub qty_per_trade: i32,
+    pub items: Vec<TradeItemRule>,
+    pub delay_between_trades_ms: u64,
+    pub delay_lock_accept_ms: u64,
+    pub map_name: String,
+    pub zone_id: i8,
+    pub resume_auto: bool,
+    pub auto_disconnect_hours_enabled: bool,
+    pub auto_disconnect_minutes: u32,
+    pub distribute: DistributeTradeConfig,
+}
+
+impl Default for TradeQueueConfig {
+    fn default() -> Self {
+        Self {
+            mode: TradeDirection::ManyToOne,
+            sender_ids: Vec::new(),
+            receiver_id: None,
+            item_id: ITEM_ID_RUONG_HONG_NGOC,
+            keep_qty: 400_000,
+            qty_per_trade: 200_000,
+            items: vec![TradeItemRule {
+                item_id: ITEM_ID_RUONG_HONG_NGOC,
+                keep_qty: 400_000,
+                qty_per_trade: 200_000,
+                trade_count: 0,
+            }],
+            delay_between_trades_ms: 5_500,
+            delay_lock_accept_ms: 300,
+            map_name: "Làng Moori".to_string(),
+            zone_id: 5,
+            resume_auto: true,
+            auto_disconnect_hours_enabled: false,
+            auto_disconnect_minutes: 300,
+            distribute: DistributeTradeConfig::default(),
         }
     }
 }
@@ -67,12 +144,142 @@ pub fn compute_trade_turns(bag_qty: i64, keep_qty: i64, qty_per_trade: i32) -> u
     }
 }
 
+/// Tính kế hoạch từng lượt giao dịch (gộp nhiều vật phẩm vào cùng 1 khung GD).
+///
+/// - Với `is_one_to_many = true`: kiểm tra túi Acc gửi phải đủ cho TOÀN BỘ item (tính cả `keep_qty`).
+///   Nếu thiếu bất kỳ item nào, trả `Err` nêu rõ ID item thiếu để dừng ngay.
+/// - Với `is_one_to_many = false`: tính số lượt khả dụng cho từng item trên Acc gửi (cắt theo
+///   `trade_count` nếu `> 0`) và gộp vào `max_turns` khung GD.
+pub fn build_bundled_trade_turns(
+    rules: &[TradeItemRule],
+    sender_bag: &BagState,
+    is_one_to_many: bool,
+) -> Result<Vec<Vec<(i16, i32)>>, String> {
+    if rules.is_empty() {
+        return Err("Danh sách vật phẩm giao dịch đang trống".into());
+    }
+    if is_one_to_many {
+        let mut max_turns = 0usize;
+        for r in rules {
+            if r.qty_per_trade <= 0 {
+                return Err(format!("SL mỗi lần của item {} phải > 0", r.item_id));
+            }
+            let count = r.trade_count.max(1);
+            let needed = i64::from(r.qty_per_trade).saturating_mul(i64::from(count));
+            let bag_qty = sender_bag.count_item(r.item_id);
+            let keep = r.keep_qty.max(0);
+            let usable = bag_qty.saturating_sub(keep);
+            if usable < needed {
+                return Err(format!(
+                    "Acc gửi thiếu item {} (túi {}, giữ lại {}, cần {} cho {} lượt)",
+                    r.item_id, bag_qty, keep, needed, count
+                ));
+            }
+            max_turns = max_turns.max(count as usize);
+        }
+        let mut turns = Vec::with_capacity(max_turns);
+        for turn_idx in 0..max_turns {
+            let bundle: Vec<(i16, i32)> = rules
+                .iter()
+                .filter(|r| (turn_idx as u32) < r.trade_count.max(1))
+                .map(|r| (r.item_id, r.qty_per_trade))
+                .collect();
+            if !bundle.is_empty() {
+                turns.push(bundle);
+            }
+        }
+        return Ok(turns);
+    }
+
+    let mut per_rule_turns: Vec<(i16, i32, u64)> = Vec::with_capacity(rules.len());
+    let mut max_turns: u64 = 0;
+    for r in rules {
+        let bag_qty = sender_bag.count_item(r.item_id);
+        let avail = compute_trade_turns(bag_qty, r.keep_qty, r.qty_per_trade);
+        let t = if r.trade_count > 0 {
+            avail.min(u64::from(r.trade_count))
+        } else {
+            avail
+        };
+        max_turns = max_turns.max(t);
+        per_rule_turns.push((r.item_id, r.qty_per_trade, t));
+    }
+    let mut turns = Vec::with_capacity(max_turns as usize);
+    for turn_idx in 0..max_turns {
+        let bundle: Vec<(i16, i32)> = per_rule_turns
+            .iter()
+            .filter(|&&(_, qty, t)| qty > 0 && turn_idx < t)
+            .map(|&(id, qty, _)| (id, qty))
+            .collect();
+        if !bundle.is_empty() {
+            turns.push(bundle);
+        }
+    }
+    Ok(turns)
+}
+
+/// Chọn danh sách `(slot_index, qty)` từ hành trang để bỏ toàn bộ `bundle` vào 1 khung GD.
+/// Hỗ trợ nhiều item khác nhau và tự tách nhiều slot nếu 1 item bị chia stack.
+pub(crate) fn select_trade_slots(
+    bag: &BagState,
+    bundle: &[(i16, i32)],
+) -> Result<Vec<(usize, i32)>, i16> {
+    let mut remaining: Vec<i32> = bag
+        .slots
+        .iter()
+        .map(|s| s.as_ref().map_or(0, |it| it.quantity.max(0)))
+        .collect();
+    let mut picks = Vec::with_capacity(bundle.len());
+
+    for &(item_id, need_qty) in bundle {
+        if need_qty <= 0 {
+            continue;
+        }
+        // Ưu tiên chọn 1 ô đơn đủ toàn bộ số lượng
+        if let Some(slot_idx) = bag.slots.iter().enumerate().find_map(|(i, s)| {
+            s.as_ref()
+                .filter(|it| it.template_id == item_id && remaining[i] >= need_qty)
+                .map(|_| i)
+        }) {
+            remaining[slot_idx] -= need_qty;
+            picks.push((slot_idx, need_qty));
+            continue;
+        }
+        // Fallback: gom từ nhiều ô
+        let mut left = need_qty;
+        for (i, slot) in bag.slots.iter().enumerate() {
+            if left <= 0 {
+                break;
+            }
+            if let Some(it) = slot.as_ref() {
+                if it.template_id == item_id && remaining[i] > 0 {
+                    let take = left.min(remaining[i]);
+                    remaining[i] -= take;
+                    left -= take;
+                    picks.push((i, take));
+                }
+            }
+        }
+        if left > 0 {
+            return Err(item_id);
+        }
+    }
+    Ok(picks)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeItemQty {
+    pub item_id: i16,
+    pub qty: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeQueueRow {
     pub account_id: String,
     pub char_name: String,
     pub online: bool,
     pub item_qty: i64,
+    pub item_counts: Vec<TradeItemQty>,
     pub turns: u64,
     pub active: bool,
 }
@@ -84,18 +291,22 @@ pub struct TradeReceiverRow {
     pub online: bool,
     pub map_zone: String,
     pub item_qty: i64,
+    pub item_counts: Vec<TradeItemQty>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeCoordinatorSnapshot {
+    pub mode: TradeDirection,
     pub config: TradeQueueConfig,
     pub running: bool,
     pub status: String,
     pub active_sender_id: Option<String>,
+    pub active_peer_id: Option<String>,
     pub active_sender_turn: u64,
     pub active_sender_target: u64,
     pub total_trades_done: u64,
     pub total_items_traded: u64,
+    pub traded_by_item: Vec<TradeItemQty>,
     pub queue_items: Vec<TradeQueueRow>,
     pub receiver_info: Option<TradeReceiverRow>,
     pub disconnect_remaining_secs: Option<u64>,
@@ -104,7 +315,7 @@ pub struct TradeCoordinatorSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TravelPhase {
+pub(crate) enum TravelPhase {
     Idle,
     WaitCapsuleList { since: u64, last_seq: u64 },
     WaitMapArrival { since: u64 },
@@ -112,7 +323,7 @@ enum TravelPhase {
 }
 
 #[derive(Debug, Clone)]
-struct TravelDriver {
+pub(crate) struct TravelDriver {
     phase: TravelPhase,
     attempts: u8,
 }
@@ -126,32 +337,33 @@ impl Default for TravelDriver {
     }
 }
 
-enum TravelStep {
+pub(crate) enum TravelStep {
     InProgress(Option<String>),
     Ready,
     Failed(String),
 }
 
 impl TravelDriver {
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.phase = TravelPhase::Idle;
         self.attempts = 0;
     }
 
-    fn step(
+    pub(crate) fn step(
         &mut self,
         now: u64,
         account_id: &str,
         snap: &AccountSnapshot,
         target_map: &str,
-        target_zone: i8,
+        target_zone: Option<i8>,
         mgr: &AccountManager,
     ) -> TravelStep {
         if !snap.connection.is_online() || snap.char_id == 0 {
             return TravelStep::Failed(format!("{account_id} đang Offline"));
         }
         let on_map = map_matches(&snap.map_name, target_map);
-        if on_map && snap.zone_id == target_zone {
+        let on_zone = target_zone.is_none_or(|z| snap.zone_id == z);
+        if on_map && on_zone {
             self.reset();
             return TravelStep::Ready;
         }
@@ -214,6 +426,11 @@ impl TravelDriver {
             )));
         }
 
+        let Some(zone) = target_zone else {
+            self.reset();
+            return TravelStep::Ready;
+        };
+
         // Đã đúng map -> đổi khu
         match self.phase {
             TravelPhase::WaitZoneChange { since } => {
@@ -227,14 +444,14 @@ impl TravelDriver {
         }
         if self.attempts >= 3 {
             return TravelStep::Failed(format!(
-                "{account_id} không đổi được sang khu {target_zone} sau 3 lần thử"
+                "{account_id} không đổi được sang khu {zone} sau 3 lần thử"
             ));
         }
         self.attempts += 1;
         self.phase = TravelPhase::WaitZoneChange { since: now };
-        mgr.send(account_id, AccountCommand::ChangeZone(target_zone));
+        mgr.send(account_id, AccountCommand::ChangeZone(zone));
         TravelStep::InProgress(Some(format!(
-            "Đang đổi từ K{} sang K{target_zone} (lần {}/3)...",
+            "Đang đổi từ K{} sang K{zone} (lần {}/3)...",
             snap.zone_id, self.attempts
         )))
     }
@@ -243,9 +460,9 @@ impl TravelDriver {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CoordPhase {
     Idle,
-    PrepReceiver,
-    PickNextSender,
-    PrepSender,
+    PrepAnchor,
+    PickNextPeer,
+    PrepPeer,
     ApproachDelay { until: u64 },
     SendInvite { since: u64 },
     WaitOpen { since: u64 },
@@ -261,20 +478,21 @@ pub struct TradeCoordinator {
     running: bool,
     status: String,
     phase: CoordPhase,
-    receiver_prev_auto: AutoKind,
-    receiver_travel: TravelDriver,
-    receiver_last_trade_seq: u64,
-    receiver_last_info_seq: u64,
-    receiver_offline_since: Option<u64>,
-    active_sender_id: Option<String>,
-    sender_prev_auto: AutoKind,
-    sender_travel: TravelDriver,
-    sender_last_trade_seq: u64,
-    sender_last_info_seq: u64,
-    sender_offline_since: Option<u64>,
-    sender_turns_target: u64,
-    sender_turns_done: u64,
-    sender_retries: u8,
+    anchor_prev_auto: AutoKind,
+    anchor_travel: TravelDriver,
+    anchor_last_trade_seq: u64,
+    anchor_last_info_seq: u64,
+    anchor_offline_since: Option<u64>,
+    active_peer_id: Option<String>,
+    peer_prev_auto: AutoKind,
+    peer_travel: TravelDriver,
+    peer_last_trade_seq: u64,
+    peer_last_info_seq: u64,
+    peer_offline_since: Option<u64>,
+    active_turn_plan: Vec<Vec<(i16, i32)>>,
+    peer_turns_target: u64,
+    peer_turns_done: u64,
+    peer_retries: u8,
     sender_locked: bool,
     receiver_locked: bool,
     sender_saw_partner_lock: bool,
@@ -286,6 +504,7 @@ pub struct TradeCoordinator {
     next_invite_allowed_ms: u64,
     total_trades_done: u64,
     total_items_traded: u64,
+    traded_by_item: BTreeMap<i16, u64>,
     disconnect_deadline_ms: Option<u64>,
     disconnect_deadline_instant: Option<std::time::Instant>,
     disconnect_at_label: String,
@@ -299,26 +518,28 @@ impl Default for TradeCoordinator {
 }
 
 impl TradeCoordinator {
-    pub fn new(config: TradeQueueConfig) -> Self {
+    pub fn new(mut config: TradeQueueConfig) -> Self {
+        normalize_trade_config(&mut config);
         Self {
             config,
             running: false,
             status: "Chưa chạy".to_string(),
             phase: CoordPhase::Idle,
-            receiver_prev_auto: AutoKind::None,
-            receiver_travel: TravelDriver::default(),
-            receiver_last_trade_seq: 0,
-            receiver_last_info_seq: 0,
-            receiver_offline_since: None,
-            active_sender_id: None,
-            sender_prev_auto: AutoKind::None,
-            sender_travel: TravelDriver::default(),
-            sender_last_trade_seq: 0,
-            sender_last_info_seq: 0,
-            sender_offline_since: None,
-            sender_turns_target: 0,
-            sender_turns_done: 0,
-            sender_retries: 0,
+            anchor_prev_auto: AutoKind::None,
+            anchor_travel: TravelDriver::default(),
+            anchor_last_trade_seq: 0,
+            anchor_last_info_seq: 0,
+            anchor_offline_since: None,
+            active_peer_id: None,
+            peer_prev_auto: AutoKind::None,
+            peer_travel: TravelDriver::default(),
+            peer_last_trade_seq: 0,
+            peer_last_info_seq: 0,
+            peer_offline_since: None,
+            active_turn_plan: Vec::new(),
+            peer_turns_target: 0,
+            peer_turns_done: 0,
+            peer_retries: 0,
             sender_locked: false,
             receiver_locked: false,
             sender_saw_partner_lock: false,
@@ -330,6 +551,7 @@ impl TradeCoordinator {
             next_invite_allowed_ms: 0,
             total_trades_done: 0,
             total_items_traded: 0,
+            traded_by_item: BTreeMap::new(),
             disconnect_deadline_ms: None,
             disconnect_deadline_instant: None,
             disconnect_at_label: String::new(),
@@ -349,26 +571,107 @@ impl TradeCoordinator {
         if self.running {
             return Err("Hãy Dừng Auto Giao Dịch trước khi sửa cấu hình".into());
         }
-        cfg.qty_per_trade = cfg.qty_per_trade.max(1);
-        cfg.keep_qty = cfg.keep_qty.max(0);
-        cfg.delay_between_trades_ms = cfg.delay_between_trades_ms.clamp(200, 60_000);
-        cfg.delay_lock_accept_ms = cfg.delay_lock_accept_ms.clamp(50, 10_000);
-        cfg.zone_id = cfg.zone_id.clamp(0, 99);
-        cfg.auto_disconnect_minutes = cfg.auto_disconnect_minutes.clamp(1, 10_080);
-        cfg.map_name = cfg.map_name.trim().to_string();
-        if cfg.map_name.is_empty() {
-            cfg.map_name = "Làng Moori".to_string();
-        }
-        // Loại bỏ trùng lặp và không cho Acc nhận nằm trong danh sách Acc gửi
-        let mut seen = Vec::new();
-        for id in cfg.sender_ids {
-            if cfg.receiver_id.as_deref() != Some(id.as_str()) && !seen.contains(&id) {
-                seen.push(id);
-            }
-        }
-        cfg.sender_ids = seen;
+        normalize_trade_config(&mut cfg);
         self.config = cfg;
         Ok(())
+    }
+
+    fn is_one_to_many(&self) -> bool {
+        self.config.mode == TradeDirection::OneToMany
+    }
+
+    fn active_anchor_id(&self) -> Option<&str> {
+        if self.is_one_to_many() {
+            self.config.distribute.sender_id.as_deref()
+        } else {
+            self.config.receiver_id.as_deref()
+        }
+    }
+
+    fn active_queue(&self) -> &[String] {
+        if self.is_one_to_many() {
+            &self.config.distribute.receiver_ids
+        } else {
+            &self.config.sender_ids
+        }
+    }
+
+    fn active_queue_mut(&mut self) -> &mut Vec<String> {
+        if self.config.mode == TradeDirection::OneToMany {
+            &mut self.config.distribute.receiver_ids
+        } else {
+            &mut self.config.sender_ids
+        }
+    }
+
+    fn active_rules(&self) -> &[TradeItemRule] {
+        if self.is_one_to_many() {
+            &self.config.distribute.items
+        } else {
+            &self.config.items
+        }
+    }
+
+    fn active_map_zone(&self) -> (&str, i8) {
+        if self.is_one_to_many() {
+            (
+                self.config.distribute.map_name.as_str(),
+                self.config.distribute.zone_id,
+            )
+        } else {
+            (self.config.map_name.as_str(), self.config.zone_id)
+        }
+    }
+
+    fn active_delays(&self) -> (u64, u64) {
+        if self.is_one_to_many() {
+            (
+                self.config.distribute.delay_between_trades_ms,
+                self.config.distribute.delay_lock_accept_ms,
+            )
+        } else {
+            (
+                self.config.delay_between_trades_ms,
+                self.config.delay_lock_accept_ms,
+            )
+        }
+    }
+
+    fn active_resume_auto(&self) -> bool {
+        if self.is_one_to_many() {
+            self.config.distribute.resume_auto
+        } else {
+            self.config.resume_auto
+        }
+    }
+
+    fn active_disconnect_timer(&self) -> Option<u32> {
+        if self.is_one_to_many() {
+            self.config
+                .distribute
+                .auto_disconnect_hours_enabled
+                .then_some(self.config.distribute.auto_disconnect_minutes)
+        } else {
+            self.config
+                .auto_disconnect_hours_enabled
+                .then_some(self.config.auto_disconnect_minutes)
+        }
+    }
+
+    fn anchor_label(&self) -> &'static str {
+        if self.is_one_to_many() {
+            "Acc gửi"
+        } else {
+            "Acc nhận"
+        }
+    }
+
+    fn peer_label(&self) -> &'static str {
+        if self.is_one_to_many() {
+            "Acc nhận"
+        } else {
+            "Acc gửi"
+        }
     }
 
     fn push_log(&mut self, level: LogLevel, msg: impl Into<String>) {
@@ -387,35 +690,59 @@ impl TradeCoordinator {
             this.push_log(LogLevel::Error, format!("Không thể chạy Auto GD: {msg}"));
             Err(msg)
         };
-        let Some(receiver_id) = self.config.receiver_id.clone().filter(|s| !s.is_empty()) else {
-            return fail(self, "Chưa chọn Acc nhận giao dịch".into());
+        let anchor_role = self.anchor_label();
+        let peer_role = self.peer_label();
+        let Some(anchor_id) = self
+            .active_anchor_id()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return fail(self, format!("Chưa chọn {anchor_role} giao dịch"));
         };
-        if self.config.sender_ids.is_empty() {
-            return fail(self, "Hàng chờ Acc giao dịch đang trống".into());
+        if self.active_queue().is_empty() {
+            return fail(self, format!("Hàng chờ {peer_role} đang trống"));
         }
-        if self.config.qty_per_trade <= 0 {
-            return fail(self, "Số lượng mỗi lần phải > 0".into());
+        if self.active_rules().is_empty() {
+            return fail(self, "Chưa cấu hình vật phẩm giao dịch".into());
         }
-        if self.config.map_name.trim().is_empty() {
+        if let Some(bad_rule) = self.active_rules().iter().find(|r| r.qty_per_trade <= 0) {
+            return fail(
+                self,
+                format!("Số lượng mỗi lần của item {} phải > 0", bad_rule.item_id),
+            );
+        }
+        let (map_name, zone_id) = {
+            let (m, z) = self.active_map_zone();
+            (m.to_string(), z)
+        };
+        if map_name.trim().is_empty() {
             return fail(self, "Chưa nhập tên Map giao dịch".into());
         }
-        let Some(recv) = mgr.snapshot(&receiver_id) else {
-            return fail(self, format!("Không tìm thấy Acc nhận '{receiver_id}'"));
+        let Some(anchor_snap) = mgr.snapshot(&anchor_id) else {
+            return fail(self, format!("Không tìm thấy {anchor_role} '{anchor_id}'"));
         };
-        if !recv.connection.is_online() || recv.char_id == 0 {
-            return fail(self, format!("Acc nhận '{receiver_id}' chưa Online"));
+        if !anchor_snap.connection.is_online() || anchor_snap.char_id == 0 {
+            return fail(self, format!("{anchor_role} '{anchor_id}' chưa Online"));
+        }
+        if self.is_one_to_many() {
+            if let Err(err) = build_bundled_trade_turns(self.active_rules(), &anchor_snap.bag, true)
+            {
+                return fail(self, err);
+            }
         }
 
         self.running = true;
         self.total_trades_done = 0;
         self.total_items_traded = 0;
-        self.active_sender_id = None;
-        self.sender_prev_auto = AutoKind::None;
-        self.sender_turns_done = 0;
-        self.sender_turns_target = 0;
+        self.traded_by_item.clear();
+        self.active_peer_id = None;
+        self.peer_prev_auto = AutoKind::None;
+        self.active_turn_plan.clear();
+        self.peer_turns_done = 0;
+        self.peer_turns_target = 0;
         self.next_invite_allowed_ms = now_ms;
-        if self.config.auto_disconnect_hours_enabled {
-            let mins = u64::from(self.config.auto_disconnect_minutes.clamp(1, 10_080));
+        if let Some(mins_raw) = self.active_disconnect_timer() {
+            let mins = u64::from(mins_raw.clamp(1, 10_080));
             self.disconnect_deadline_ms = Some(now_ms.saturating_add(mins * 60_000));
             self.disconnect_deadline_instant =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(mins * 60));
@@ -428,34 +755,53 @@ impl TradeCoordinator {
             self.disconnect_deadline_instant = None;
             self.disconnect_at_label.clear();
         }
-        self.receiver_travel.reset();
-        self.receiver_offline_since = None;
-        self.sender_offline_since = None;
-        self.receiver_last_trade_seq = recv.trade_event_seq;
-        self.receiver_last_info_seq = recv.info_seq;
-        self.receiver_prev_auto = recv.active_auto_kind();
-        if self.receiver_prev_auto != AutoKind::None {
+        self.anchor_travel.reset();
+        self.anchor_offline_since = None;
+        self.peer_offline_since = None;
+        self.anchor_last_trade_seq = anchor_snap.trade_event_seq;
+        self.anchor_last_info_seq = anchor_snap.info_seq;
+        self.anchor_prev_auto = anchor_snap.active_auto_kind();
+        if self.anchor_prev_auto != AutoKind::None {
             mgr.send(
-                &receiver_id,
-                AccountCommand::StopAuto("Tạm dừng để nhận Auto Giao Dịch".into()),
+                &anchor_id,
+                AccountCommand::StopAuto("Tạm dừng để chạy Auto Giao Dịch".into()),
             );
         }
-        self.phase = CoordPhase::PrepReceiver;
-        self.status = format!(
-            "Đang đưa Acc nhận {receiver_id} tới {} K{}",
-            self.config.map_name, self.config.zone_id
-        );
+        self.phase = CoordPhase::PrepAnchor;
+        self.status = format!("Đang đưa {anchor_role} {anchor_id} tới {map_name} K{zone_id}");
+        let items_summary = self
+            .active_rules()
+            .iter()
+            .map(|r| {
+                if self.is_one_to_many() {
+                    format!(
+                        "{}:{}x{}l (giữ {})",
+                        r.item_id,
+                        r.qty_per_trade,
+                        r.trade_count.max(1),
+                        r.keep_qty
+                    )
+                } else {
+                    format!("{}:{} (giữ {})", r.item_id, r.qty_per_trade, r.keep_qty)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dir_label = if self.is_one_to_many() {
+            format!(
+                "1 gửi ({anchor_id}) -> {} acc nhận",
+                self.active_queue().len()
+            )
+        } else {
+            format!(
+                "{} acc gửi -> 1 nhận ({anchor_id})",
+                self.active_queue().len()
+            )
+        };
         self.push_log(
             LogLevel::Info,
             format!(
-                "Bắt đầu hàng đợi GD ({} acc gửi -> {}), item {}, giữ lại {}, SL/lần {}, điểm hẹn {} K{}.",
-                self.config.sender_ids.len(),
-                receiver_id,
-                self.config.item_id,
-                self.config.keep_qty,
-                self.config.qty_per_trade,
-                self.config.map_name,
-                self.config.zone_id
+                "Bắt đầu Auto GD ({dir_label}), vật phẩm [{items_summary}], điểm hẹn {map_name} K{zone_id}."
             ),
         );
         self.step(now_ms, mgr);
@@ -467,8 +813,8 @@ impl TradeCoordinator {
             return;
         }
         self.cancel_open_trade(mgr);
-        self.restore_active_sender(mgr, false);
-        self.restore_receiver(mgr);
+        self.restore_active_peer(mgr, false);
+        self.restore_anchor(mgr);
         self.running = false;
         self.phase = CoordPhase::Idle;
         self.disconnect_deadline_ms = None;
@@ -479,9 +825,9 @@ impl TradeCoordinator {
     }
 
     fn cancel_open_trade(&self, mgr: &AccountManager) {
-        if let Some(ref sid) = self.active_sender_id {
+        if let Some(ref pid) = self.active_peer_id {
             mgr.send(
-                sid,
+                pid,
                 AccountCommand::SendTrade {
                     action: 3,
                     player_id: -1,
@@ -490,9 +836,9 @@ impl TradeCoordinator {
                 },
             );
         }
-        if let Some(ref rid) = self.config.receiver_id {
+        if let Some(aid) = self.active_anchor_id() {
             mgr.send(
-                rid,
+                aid,
                 AccountCommand::SendTrade {
                     action: 3,
                     player_id: -1,
@@ -503,37 +849,42 @@ impl TradeCoordinator {
         }
     }
 
-    fn restore_active_sender(&mut self, mgr: &AccountManager, remove_from_queue: bool) {
-        if let Some(sid) = self.active_sender_id.take() {
+    fn restore_active_peer(&mut self, mgr: &AccountManager, remove_from_queue: bool) {
+        if let Some(pid) = self.active_peer_id.take() {
             if remove_from_queue {
-                self.config.sender_ids.retain(|x| x != &sid);
+                self.active_queue_mut().retain(|x| x != &pid);
             }
-            let prev = self.sender_prev_auto;
-            self.sender_prev_auto = AutoKind::None;
-            if self.config.resume_auto && prev != AutoKind::None {
-                mgr.send(&sid, AccountCommand::StartAuto(prev));
+            let prev = self.peer_prev_auto;
+            self.peer_prev_auto = AutoKind::None;
+            if self.active_resume_auto() && prev != AutoKind::None {
+                mgr.send(&pid, AccountCommand::StartAuto(prev));
                 self.push_log(
                     LogLevel::Info,
-                    format!("Khôi phục Auto {:?} cho acc gửi {sid}.", prev),
+                    format!("Khôi phục Auto {:?} cho {} {pid}.", prev, self.peer_label()),
                 );
             }
         }
-        self.sender_turns_done = 0;
-        self.sender_turns_target = 0;
-        self.sender_retries = 0;
-        self.sender_offline_since = None;
-        self.sender_travel.reset();
+        self.active_turn_plan.clear();
+        self.peer_turns_done = 0;
+        self.peer_turns_target = 0;
+        self.peer_retries = 0;
+        self.peer_offline_since = None;
+        self.peer_travel.reset();
     }
 
-    fn restore_receiver(&mut self, mgr: &AccountManager) {
-        let prev = self.receiver_prev_auto;
-        self.receiver_prev_auto = AutoKind::None;
-        if self.config.resume_auto && prev != AutoKind::None {
-            if let Some(ref rid) = self.config.receiver_id {
-                mgr.send(rid, AccountCommand::StartAuto(prev));
+    fn restore_anchor(&mut self, mgr: &AccountManager) {
+        let prev = self.anchor_prev_auto;
+        self.anchor_prev_auto = AutoKind::None;
+        if self.active_resume_auto() && prev != AutoKind::None {
+            if let Some(aid) = self.active_anchor_id().map(ToOwned::to_owned) {
+                mgr.send(&aid, AccountCommand::StartAuto(prev));
                 self.push_log(
                     LogLevel::Info,
-                    format!("Khôi phục Auto {:?} cho acc nhận {rid}.", prev),
+                    format!(
+                        "Khôi phục Auto {:?} cho {} {aid}.",
+                        prev,
+                        self.anchor_label()
+                    ),
                 );
             }
         }
@@ -554,58 +905,58 @@ impl TradeCoordinator {
         if !self.running {
             return;
         }
+        let anchor_role = self.anchor_label();
+        let peer_role = self.peer_label();
         if self.disconnect_deadline_ms.is_some_and(|d| now_ms >= d) {
-            let recv_id = self.config.receiver_id.clone();
-            self.receiver_prev_auto = AutoKind::None;
+            let aid = self.active_anchor_id().map(ToOwned::to_owned);
+            self.anchor_prev_auto = AutoKind::None;
             self.stop(mgr, "Hết giờ hẹn online Auto Giao Dịch");
-            if let Some(id) = recv_id {
+            if let Some(id) = aid {
                 mgr.send(&id, AccountCommand::Disconnect);
                 self.push_log(
                     LogLevel::Warn,
-                    format!(
-                        "Hết giờ hẹn online -> Đã ngắt kết nối Acc nhận {id} (giữ các acc gửi)."
-                    ),
+                    format!("Hết giờ hẹn online -> Đã ngắt kết nối {anchor_role} {id}."),
                 );
             }
             return;
         }
-        let Some(rid) = self.config.receiver_id.clone() else {
-            self.stop(mgr, "Mất cấu hình Acc nhận");
+        let Some(aid) = self.active_anchor_id().map(ToOwned::to_owned) else {
+            self.stop(mgr, &format!("Mất cấu hình {anchor_role}"));
             return;
         };
-        let Some(recv) = mgr.snapshot(&rid) else {
-            self.stop(mgr, "Acc nhận không còn tồn tại");
+        let Some(anchor) = mgr.snapshot(&aid) else {
+            self.stop(mgr, &format!("{anchor_role} không còn tồn tại"));
             return;
         };
-        if !recv.connection.is_online() || recv.char_id == 0 {
-            if is_reconnecting(&recv) {
-                let since = match self.receiver_offline_since {
+        if !anchor.connection.is_online() || anchor.char_id == 0 {
+            if is_reconnecting(&anchor) {
+                let since = match self.anchor_offline_since {
                     Some(t) => t,
                     None => {
                         self.cancel_open_trade(mgr);
                         self.reset_single_trade_flags();
-                        self.receiver_offline_since = Some(now_ms);
+                        self.anchor_offline_since = Some(now_ms);
                         self.status = format!(
-                            "Acc nhận {rid} đang kết nối lại ({})...",
-                            recv.connection.label()
+                            "{anchor_role} {aid} đang kết nối lại ({})...",
+                            anchor.connection.label()
                         );
                         self.push_log(
                             LogLevel::Warn,
                             format!(
-                                "[Acc nhận: {rid}] Tạm mất kết nối ({}); chờ tối đa {}s để tự tiếp tục GD...",
-                                recv.connection.label(),
-                                RECEIVER_RECONNECT_GRACE_MS / 1000
+                                "[{anchor_role}: {aid}] Tạm mất kết nối ({}); chờ tối đa {}s để tự tiếp tục GD...",
+                                anchor.connection.label(),
+                                ANCHOR_RECONNECT_GRACE_MS / 1000
                             ),
                         );
                         now_ms
                     }
                 };
-                if now_ms.saturating_sub(since) >= RECEIVER_RECONNECT_GRACE_MS {
+                if now_ms.saturating_sub(since) >= ANCHOR_RECONNECT_GRACE_MS {
                     self.stop(
                         mgr,
                         &format!(
-                            "Acc nhận {rid} không kết nối lại được sau {}s",
-                            RECEIVER_RECONNECT_GRACE_MS / 1000
+                            "{anchor_role} {aid} không kết nối lại được sau {}s",
+                            ANCHOR_RECONNECT_GRACE_MS / 1000
                         ),
                     );
                 }
@@ -613,128 +964,140 @@ impl TradeCoordinator {
             }
             self.stop(
                 mgr,
-                &format!("Acc nhận {rid} bị mất kết nối / {}", recv.connection.label()),
+                &format!(
+                    "{anchor_role} {aid} bị mất kết nối / {}",
+                    anchor.connection.label()
+                ),
             );
             return;
         }
-        if self.receiver_offline_since.take().is_some() {
-            self.receiver_last_trade_seq = recv.trade_event_seq;
-            self.receiver_last_info_seq = recv.info_seq;
-            self.receiver_travel.reset();
+        if self.anchor_offline_since.take().is_some() {
+            self.anchor_last_trade_seq = anchor.trade_event_seq;
+            self.anchor_last_info_seq = anchor.info_seq;
+            self.anchor_travel.reset();
             self.reset_single_trade_flags();
-            self.phase = CoordPhase::PrepReceiver;
+            self.phase = CoordPhase::PrepAnchor;
             self.push_log(
                 LogLevel::Info,
-                format!("[Acc nhận: {rid}] Đã kết nối lại Online; kiểm tra map/khu để tiếp tục GD."),
+                format!("[{anchor_role}: {aid}] Đã kết nối lại Online; kiểm tra map/khu để tiếp tục GD."),
             );
         }
 
-        // Nếu đang có Acc gửi và Acc gửi tạm reconnect -> chờ tối đa 60s rồi tự tiếp tục lượt đang dở
-        if let Some(sid) = self.active_sender_id.clone() {
-            if let Some(sender) = mgr.snapshot(&sid) {
-                if !sender.connection.is_online() || sender.char_id == 0 {
-                    if is_reconnecting(&sender) {
-                        let since = match self.sender_offline_since {
+        // Nếu đang có peer và peer tạm reconnect -> chờ tối đa 60s rồi tự tiếp tục
+        if let Some(pid) = self.active_peer_id.clone() {
+            if let Some(peer) = mgr.snapshot(&pid) {
+                if !peer.connection.is_online() || peer.char_id == 0 {
+                    if is_reconnecting(&peer) {
+                        let since = match self.peer_offline_since {
                             Some(t) => t,
                             None => {
                                 self.cancel_open_trade(mgr);
                                 self.reset_single_trade_flags();
-                                self.sender_offline_since = Some(now_ms);
+                                self.peer_offline_since = Some(now_ms);
                                 self.status = format!(
-                                    "Acc gửi {sid} đang kết nối lại ({})...",
-                                    sender.connection.label()
+                                    "{peer_role} {pid} đang kết nối lại ({})...",
+                                    peer.connection.label()
                                 );
                                 self.push_log(
                                     LogLevel::Warn,
                                     format!(
-                                        "[Acc gửi: {sid}] Tạm mất kết nối ({}); chờ tối đa {}s để tiếp tục...",
-                                        sender.connection.label(),
-                                        SENDER_RECONNECT_GRACE_MS / 1000
+                                        "[{peer_role}: {pid}] Tạm mất kết nối ({}); chờ tối đa {}s để tiếp tục...",
+                                        peer.connection.label(),
+                                        PEER_RECONNECT_GRACE_MS / 1000
                                     ),
                                 );
                                 now_ms
                             }
                         };
-                        if now_ms.saturating_sub(since) >= SENDER_RECONNECT_GRACE_MS {
-                            self.skip_active_sender(
+                        if now_ms.saturating_sub(since) >= PEER_RECONNECT_GRACE_MS {
+                            self.skip_active_peer(
                                 mgr,
                                 &format!(
                                     "Không kết nối lại được sau {}s",
-                                    SENDER_RECONNECT_GRACE_MS / 1000
+                                    PEER_RECONNECT_GRACE_MS / 1000
                                 ),
                             );
                         }
                         return;
                     }
-                } else if self.sender_offline_since.take().is_some() {
-                    self.sender_last_trade_seq = sender.trade_event_seq;
-                    self.sender_last_info_seq = sender.info_seq;
-                    self.sender_travel.reset();
+                } else if self.peer_offline_since.take().is_some() {
+                    self.peer_last_trade_seq = peer.trade_event_seq;
+                    self.peer_last_info_seq = peer.info_seq;
+                    self.peer_travel.reset();
                     self.reset_single_trade_flags();
-                    if self.phase != CoordPhase::PrepReceiver {
-                        self.phase = CoordPhase::PrepSender;
+                    if self.phase != CoordPhase::PrepAnchor {
+                        self.phase = CoordPhase::PrepPeer;
                     }
                     self.push_log(
                         LogLevel::Info,
                         format!(
-                            "[Acc gửi: {sid}] Đã kết nối lại Online; quay lại điểm hẹn để tiếp tục lượt {}/{}.",
-                            self.sender_turns_done + 1,
-                            self.sender_turns_target
+                            "[{peer_role}: {pid}] Đã kết nối lại Online; quay lại điểm hẹn để tiếp tục lượt {}/{}.",
+                            self.peer_turns_done + 1,
+                            self.peer_turns_target
                         ),
                     );
                 }
             }
         }
 
-        // Kiểm tra thông báo lỗi nghiêm trọng từ server trên Acc nhận (đầy túi, không thể GD...)
-        if recv.info_seq != self.receiver_last_info_seq {
-            self.receiver_last_info_seq = recv.info_seq;
-            if is_fatal_trade_info(&recv.last_server_info) {
+        // Kiểm tra thông báo lỗi nghiêm trọng / cooldown từ server trên Anchor
+        if anchor.info_seq != self.anchor_last_info_seq {
+            self.anchor_last_info_seq = anchor.info_seq;
+            if is_fatal_trade_info(&anchor.last_server_info) {
                 self.stop(
                     mgr,
-                    &format!("Acc nhận {rid} báo lỗi: {}", recv.last_server_info),
+                    &format!("{anchor_role} {aid} báo lỗi: {}", anchor.last_server_info),
                 );
+                return;
+            }
+            if self.handle_cooldown_info(now_ms, &aid, &anchor.last_server_info) {
                 return;
             }
         }
 
-        // Xử lý sự kiện -86 mới trên Acc nhận (nếu có)
-        let mut recv_event: Option<TradeEvent> = None;
-        if recv.trade_event_seq != self.receiver_last_trade_seq {
-            self.receiver_last_trade_seq = recv.trade_event_seq;
-            recv_event = recv.last_trade_event.clone();
+        let mut anchor_event: Option<TradeEvent> = None;
+        if anchor.trade_event_seq != self.anchor_last_trade_seq {
+            self.anchor_last_trade_seq = anchor.trade_event_seq;
+            anchor_event = anchor.last_trade_event.clone();
         }
+
+        let (map_name, zone_id) = {
+            let (m, z) = self.active_map_zone();
+            (m.to_string(), z)
+        };
+        let (delay_between, delay_lock_accept) = self.active_delays();
+        let one_to_many = self.is_one_to_many();
 
         match self.phase.clone() {
             CoordPhase::Idle => {}
-            CoordPhase::PrepReceiver => {
-                match self.receiver_travel.step(
+            CoordPhase::PrepAnchor => {
+                match self.anchor_travel.step(
                     now_ms,
-                    &rid,
-                    &recv,
-                    &self.config.map_name,
-                    self.config.zone_id,
+                    &aid,
+                    &anchor,
+                    &map_name,
+                    Some(zone_id),
                     mgr,
                 ) {
                     TravelStep::InProgress(note) => {
                         if let Some(msg) = note {
-                            self.push_log(LogLevel::Info, format!("[Acc nhận: {rid}] {msg}"));
-                            self.status = format!("[Acc nhận: {rid}] {msg}");
+                            self.push_log(LogLevel::Info, format!("[{anchor_role}: {aid}] {msg}"));
+                            self.status = format!("[{anchor_role}: {aid}] {msg}");
                         }
                     }
                     TravelStep::Ready => {
                         self.push_log(
                             LogLevel::Info,
                             format!(
-                                "Acc nhận {rid} đã tới {} K{} ({}, {}).",
-                                recv.map_name, recv.zone_id, recv.x, recv.y
+                                "{anchor_role} {aid} đã tới {} K{} ({}, {}).",
+                                anchor.map_name, anchor.zone_id, anchor.x, anchor.y
                             ),
                         );
-                        self.phase = if self.active_sender_id.is_some() {
-                            self.sender_travel.reset();
-                            CoordPhase::PrepSender
+                        self.phase = if self.active_peer_id.is_some() {
+                            self.peer_travel.reset();
+                            CoordPhase::PrepPeer
                         } else {
-                            CoordPhase::PickNextSender
+                            CoordPhase::PickNextPeer
                         };
                     }
                     TravelStep::Failed(err) => {
@@ -742,122 +1105,113 @@ impl TradeCoordinator {
                     }
                 }
             }
-            CoordPhase::PickNextSender => {
-                while let Some(next_id) = self.config.sender_ids.first().cloned() {
+            CoordPhase::PickNextPeer => {
+                while let Some(next_id) = self.active_queue().first().cloned() {
+                    if one_to_many {
+                        // Kiểm tra túi Acc gửi phải đủ cho cả acc nhận tiếp theo trước khi gọi qua map
+                        match build_bundled_trade_turns(self.active_rules(), &anchor.bag, true) {
+                            Ok(plan) => {
+                                let Some(snap) = mgr.snapshot(&next_id) else {
+                                    self.push_log(
+                                        LogLevel::Warn,
+                                        format!("Bỏ qua {next_id}: không tồn tại."),
+                                    );
+                                    self.active_queue_mut().remove(0);
+                                    continue;
+                                };
+                                if !snap.connection.is_online() || snap.char_id == 0 {
+                                    self.push_log(
+                                        LogLevel::Warn,
+                                        format!("Bỏ qua {next_id}: đang Offline."),
+                                    );
+                                    self.active_queue_mut().remove(0);
+                                    continue;
+                                }
+                                self.assign_next_peer(&next_id, &snap, plan, &map_name, zone_id, mgr);
+                                return;
+                            }
+                            Err(err) => {
+                                self.stop(mgr, &err);
+                                return;
+                            }
+                        }
+                    }
+
                     let Some(snap) = mgr.snapshot(&next_id) else {
                         self.push_log(LogLevel::Warn, format!("Bỏ qua {next_id}: không tồn tại."));
-                        self.config.sender_ids.remove(0);
+                        self.active_queue_mut().remove(0);
                         continue;
                     };
                     if !snap.connection.is_online() || snap.char_id == 0 {
                         self.push_log(LogLevel::Warn, format!("Bỏ qua {next_id}: đang Offline."));
-                        self.config.sender_ids.remove(0);
+                        self.active_queue_mut().remove(0);
                         continue;
                     }
-                    let bag_qty = snap.bag.count_item(self.config.item_id);
-                    let turns = compute_trade_turns(
-                        bag_qty,
-                        self.config.keep_qty,
-                        self.config.qty_per_trade,
-                    );
-                    if turns == 0 {
+                    let plan = build_bundled_trade_turns(self.active_rules(), &snap.bag, false)
+                        .unwrap_or_default();
+                    if plan.is_empty() {
                         self.push_log(
                             LogLevel::Info,
-                            format!(
-                                "Bỏ qua {next_id}: túi có {bag_qty} (<= mức giữ lại {} + SL/lần {}), 0 lượt GD.",
-                                self.config.keep_qty, self.config.qty_per_trade
-                            ),
+                            format!("Bỏ qua {next_id}: không đủ số lượng dư ở bất kỳ item nào."),
                         );
-                        self.config.sender_ids.remove(0);
+                        self.active_queue_mut().remove(0);
                         continue;
                     }
-
-                    // Chọn acc gửi này làm acc đang chạy; các acc sau trong hàng chờ vẫn farm bình thường
-                    self.active_sender_id = Some(next_id.clone());
-                    self.sender_prev_auto = snap.active_auto_kind();
-                    if self.sender_prev_auto != AutoKind::None {
-                        mgr.send(
-                            &next_id,
-                            AccountCommand::StopAuto("Tạm dừng để thực hiện Auto Giao Dịch".into()),
-                        );
-                    }
-                    self.sender_turns_target = turns;
-                    self.sender_turns_done = 0;
-                    self.sender_retries = 0;
-                    self.sender_travel.reset();
-                    self.sender_last_trade_seq = snap.trade_event_seq;
-                    self.sender_last_info_seq = snap.info_seq;
-                    self.phase = CoordPhase::PrepSender;
-                    self.status = format!(
-                        "Đưa {next_id} tới {} K{} ({turns} lượt)",
-                        self.config.map_name, self.config.zone_id
-                    );
-                    self.push_log(
-                        LogLevel::Info,
-                        format!(
-                            "Tới lượt acc gửi {next_id}: túi {bag_qty} -> dự kiến {turns} lượt GD."
-                        ),
-                    );
+                    self.assign_next_peer(&next_id, &snap, plan, &map_name, zone_id, mgr);
                     return;
                 }
 
                 // Hết hàng đợi -> hoàn tất!
-                self.restore_receiver(mgr);
+                self.restore_anchor(mgr);
                 self.running = false;
                 self.phase = CoordPhase::Idle;
                 self.status = format!(
-                    "Hoàn tất! Đã GD {} lượt ({} item {})",
-                    self.total_trades_done, self.total_items_traded, self.config.item_id
+                    "Hoàn tất! Đã GD {} lượt (tổng {} vật phẩm)",
+                    self.total_trades_done, self.total_items_traded
                 );
                 self.push_log(LogLevel::Info, self.status.clone());
             }
-            CoordPhase::PrepSender => {
-                let Some(sid) = self.active_sender_id.clone() else {
-                    self.phase = CoordPhase::PickNextSender;
+            CoordPhase::PrepPeer => {
+                let Some(pid) = self.active_peer_id.clone() else {
+                    self.phase = CoordPhase::PickNextPeer;
                     return;
                 };
-                let Some(sender) = mgr.snapshot(&sid) else {
-                    self.restore_active_sender(mgr, true);
-                    self.phase = CoordPhase::PickNextSender;
+                let Some(peer) = mgr.snapshot(&pid) else {
+                    self.restore_active_peer(mgr, true);
+                    self.phase = CoordPhase::PickNextPeer;
                     return;
                 };
-                match self.sender_travel.step(
+                match self.peer_travel.step(
                     now_ms,
-                    &sid,
-                    &sender,
-                    &self.config.map_name,
-                    self.config.zone_id,
+                    &pid,
+                    &peer,
+                    &map_name,
+                    Some(zone_id),
                     mgr,
                 ) {
                     TravelStep::InProgress(note) => {
                         if let Some(msg) = note {
-                            self.push_log(LogLevel::Info, format!("[Acc gửi: {sid}] {msg}"));
-                            self.status = format!("[Acc gửi: {sid}] {msg}");
+                            self.push_log(LogLevel::Info, format!("[{peer_role}: {pid}] {msg}"));
+                            self.status = format!("[{peer_role}: {pid}] {msg}");
                         }
                     }
                     TravelStep::Ready => {
-                        // Áp sát đúng tọa độ nhân vật Acc nhận
                         mgr.send(
-                            &sid,
+                            &pid,
                             AccountCommand::MoveTo {
-                                x: recv.x,
-                                y: recv.y,
+                                x: anchor.x,
+                                y: anchor.y,
                             },
                         );
                         self.phase = CoordPhase::ApproachDelay {
                             until: now_ms.saturating_add(300),
                         };
-                        self.status = format!("Acc {sid} áp sát Acc nhận {rid}...");
+                        self.status = format!("{pid} áp sát {anchor_role} {aid}...");
                     }
                     TravelStep::Failed(err) => {
-                        self.push_log(LogLevel::Warn, format!("Bỏ qua {sid}: {err}"));
-                        self.restore_active_sender(mgr, true);
-                        self.phase = if self.active_sender_id.is_some() {
-                            self.sender_travel.reset();
-                            CoordPhase::PrepSender
-                        } else {
-                            CoordPhase::PickNextSender
-                        };
+                        self.push_log(LogLevel::Warn, format!("Bỏ qua {pid}: {err}"));
+                        self.restore_active_peer(mgr, true);
+                        self.phase = CoordPhase::PickNextPeer;
                     }
                 }
             }
@@ -868,144 +1222,211 @@ impl TradeCoordinator {
                 }
             }
             CoordPhase::SendInvite { since: _ } => {
-                let Some((sid, sender)) = self.active_sender_snap(mgr) else {
-                    self.skip_active_sender(mgr, "Acc gửi mất kết nối");
+                let Some((pid, peer)) = self.active_peer_snap(mgr) else {
+                    self.skip_active_peer(mgr, &format!("{peer_role} mất kết nối"));
                     return;
                 };
                 if now_ms < self.next_invite_allowed_ms {
                     return;
                 }
-                let bag_qty = sender.bag.count_item(self.config.item_id);
-                if bag_qty < self.config.keep_qty + i64::from(self.config.qty_per_trade)
-                    || self.sender_turns_done >= self.sender_turns_target
-                {
+                let Some(bundle) = self
+                    .active_turn_plan
+                    .get(self.peer_turns_done as usize)
+                    .cloned()
+                else {
                     self.push_log(
                         LogLevel::Info,
                         format!(
-                            "Acc {sid} hoàn tất ({}/{} lượt, túi còn {bag_qty}).",
-                            self.sender_turns_done, self.sender_turns_target
+                            "Acc {pid} hoàn tất ({}/{} lượt).",
+                            self.peer_turns_done, self.peer_turns_target
                         ),
                     );
-                    self.restore_active_sender(mgr, true);
-                    self.phase = CoordPhase::PickNextSender;
+                    self.restore_active_peer(mgr, true);
+                    self.phase = CoordPhase::PickNextPeer;
+                    return;
+                };
+
+                let (sender_id, sender_snap, receiver_id, receiver_snap) = if one_to_many {
+                    (&aid, &anchor, &pid, &peer)
+                } else {
+                    (&pid, &peer, &aid, &anchor)
+                };
+
+                if one_to_many {
+                    // Kiểm tra còn đủ phần dư (trừ keep_qty) cho toàn bộ các lượt còn lại của acc này
+                    let mut needed_remaining: BTreeMap<i16, i64> = BTreeMap::new();
+                    for rem_bundle in &self.active_turn_plan[self.peer_turns_done as usize..] {
+                        for &(item_id, qty) in rem_bundle {
+                            *needed_remaining.entry(item_id).or_default() += i64::from(qty);
+                        }
+                    }
+                    for (item_id, need_qty) in needed_remaining {
+                        let keep = self
+                            .active_rules()
+                            .iter()
+                            .find(|r| r.item_id == item_id)
+                            .map_or(0, |r| r.keep_qty.max(0));
+                        let bag_qty = sender_snap.bag.count_item(item_id);
+                        if bag_qty.saturating_sub(keep) < need_qty {
+                            self.stop(
+                                mgr,
+                                &format!(
+                                    "Acc gửi thiếu item {item_id} (túi {bag_qty}, giữ lại {keep}, cần {need_qty})"
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                } else if let Err(missing_id) = select_trade_slots(&sender_snap.bag, &bundle) {
+                    self.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Acc {pid} thiếu item {missing_id} ở lượt {}/{}; hoàn tất acc này.",
+                            self.peer_turns_done + 1,
+                            self.peer_turns_target
+                        ),
+                    );
+                    self.restore_active_peer(mgr, true);
+                    self.phase = CoordPhase::PickNextPeer;
                     return;
                 }
+
                 self.reset_single_trade_flags();
-                self.sender_last_trade_seq = sender.trade_event_seq;
-                self.sender_last_info_seq = sender.info_seq;
-                // Acc gửi CHỈ mời đúng char_id của Acc nhận
+                self.anchor_last_trade_seq = anchor.trade_event_seq;
+                self.peer_last_trade_seq = peer.trade_event_seq;
+                self.peer_last_info_seq = peer.info_seq;
                 mgr.send(
-                    &sid,
+                    sender_id,
                     AccountCommand::SendTrade {
                         action: 0,
-                        player_id: recv.char_id,
+                        player_id: receiver_snap.char_id,
                         index: -1,
                         num: -1,
                     },
                 );
                 self.phase = CoordPhase::WaitOpen { since: now_ms };
                 self.status = format!(
-                    "Đang GD: {sid} -> {rid} (lượt {}/{})",
-                    self.sender_turns_done + 1,
-                    self.sender_turns_target
+                    "Đang GD: {sender_id} -> {receiver_id} (lượt {}/{})",
+                    self.peer_turns_done + 1,
+                    self.peer_turns_target
                 );
                 self.push_log(
                     LogLevel::Info,
                     format!(
-                        "[GD: {sid} -> {rid}] Gửi lời mời GD (lượt {}/{})...",
-                        self.sender_turns_done + 1,
-                        self.sender_turns_target
+                        "[GD: {sender_id} -> {receiver_id}] Gửi lời mời GD (lượt {}/{})...",
+                        self.peer_turns_done + 1,
+                        self.peer_turns_target
                     ),
                 );
             }
             CoordPhase::WaitOpen { since } => {
-                let Some((sid, sender)) = self.active_sender_snap(mgr) else {
-                    self.skip_active_sender(mgr, "Acc gửi mất kết nối");
+                let Some((pid, peer)) = self.active_peer_snap(mgr) else {
+                    self.skip_active_peer(mgr, &format!("{peer_role} mất kết nối"));
                     return;
                 };
-                if self.check_sender_server_info(now_ms, &sid, &sender, mgr) {
+                if self.check_peer_server_info(now_ms, &pid, &peer, mgr) {
                     return;
                 }
-                let sender_ev = self.take_sender_trade_event(&sender);
+                let peer_ev = self.take_peer_trade_event(&peer);
+                let (sender_id, sender_snap, sender_ev, receiver_id, receiver_snap, receiver_ev) =
+                    if one_to_many {
+                        (&aid, &anchor, anchor_event, &pid, &peer, peer_ev)
+                    } else {
+                        (&pid, &peer, peer_ev, &aid, &anchor, anchor_event)
+                    };
 
-                // Acc nhận CHỈ đồng ý lời mời khi player_id == sender.char_id
-                if let Some(TradeEvent::Invite { player_id }) = recv_event.clone() {
-                    if player_id == sender.char_id {
+                if let Some(TradeEvent::Invite { player_id }) = receiver_ev.clone() {
+                    if player_id == sender_snap.char_id {
                         mgr.send(
-                            &rid,
+                            receiver_id,
                             AccountCommand::SendTrade {
                                 action: 1,
-                                player_id: sender.char_id,
+                                player_id: sender_snap.char_id,
                                 index: -1,
                                 num: -1,
                             },
                         );
                     }
                 }
-                if let Some(TradeEvent::Opened { player_id }) = recv_event {
-                    if player_id == sender.char_id {
+                if let Some(TradeEvent::Opened { player_id }) = receiver_ev {
+                    if player_id == sender_snap.char_id {
                         self.receiver_saw_open = true;
                     }
                 }
                 if let Some(TradeEvent::Opened { player_id }) = sender_ev {
-                    if player_id == recv.char_id {
+                    if player_id == receiver_snap.char_id {
                         self.sender_saw_open = true;
                     }
                 }
 
                 if self.sender_saw_open && self.receiver_saw_open {
-                    // Acc gửi bỏ đúng item & số lượng vào khung GD
-                    let slot = sender
-                        .bag
-                        .slots
-                        .iter()
-                        .enumerate()
-                        .find_map(|(i, s)| {
-                            s.as_ref()
-                                .filter(|it| {
-                                    it.template_id == self.config.item_id
-                                        && it.quantity >= self.config.qty_per_trade
-                                })
-                                .map(|_| i)
-                        })
-                        .or_else(|| sender.bag.find_first_slot(self.config.item_id));
-                    let Some(slot) = slot else {
+                    let Some(bundle) = self
+                        .active_turn_plan
+                        .get(self.peer_turns_done as usize)
+                        .cloned()
+                    else {
                         self.cancel_open_trade(mgr);
-                        self.skip_active_sender(mgr, "Không tìm thấy vật phẩm trong túi");
+                        self.restore_active_peer(mgr, true);
+                        self.phase = CoordPhase::PickNextPeer;
                         return;
                     };
-                    mgr.send(
-                        &sid,
-                        AccountCommand::SendTrade {
-                            action: 2,
-                            player_id: -1,
-                            index: slot as i8,
-                            num: self.config.qty_per_trade,
-                        },
-                    );
+                    let slots = match select_trade_slots(&sender_snap.bag, &bundle) {
+                        Ok(s) => s,
+                        Err(missing_id) => {
+                            self.cancel_open_trade(mgr);
+                            if one_to_many {
+                                self.stop(
+                                    mgr,
+                                    &format!("Acc gửi thiếu item {missing_id} trong hành trang"),
+                                );
+                            } else {
+                                self.skip_active_peer(
+                                    mgr,
+                                    &format!("Không đủ vật phẩm {missing_id} trong túi"),
+                                );
+                            }
+                            return;
+                        }
+                    };
+                    for (slot, qty) in slots {
+                        mgr.send(
+                            sender_id,
+                            AccountCommand::SendTrade {
+                                action: 2,
+                                player_id: -1,
+                                index: slot as i8,
+                                num: qty,
+                            },
+                        );
+                    }
                     self.phase = CoordPhase::WaitLockDelay {
-                        until: now_ms.saturating_add(self.config.delay_lock_accept_ms),
+                        until: now_ms.saturating_add(delay_lock_accept),
                     };
                     return;
                 }
 
                 if now_ms.saturating_sub(since) >= TRADE_STEP_TIMEOUT_MS {
-                    self.handle_sender_retry(now_ms, mgr, "Hết thời gian chờ mở khung GD");
+                    self.handle_peer_retry(now_ms, mgr, "Hết thời gian chờ mở khung GD");
                 }
             }
             CoordPhase::WaitLockDelay { until } => {
-                let Some((sid, sender)) = self.active_sender_snap(mgr) else {
-                    self.skip_active_sender(mgr, "Acc gửi mất kết nối");
+                let Some((pid, peer)) = self.active_peer_snap(mgr) else {
+                    self.skip_active_peer(mgr, &format!("{peer_role} mất kết nối"));
                     return;
                 };
-                if self.check_sender_server_info(now_ms, &sid, &sender, mgr) {
+                if self.check_peer_server_info(now_ms, &pid, &peer, mgr) {
                     return;
                 }
                 if now_ms >= until {
+                    let (sender_id, receiver_id) = if one_to_many {
+                        (aid.as_str(), pid.as_str())
+                    } else {
+                        (pid.as_str(), aid.as_str())
+                    };
                     if !self.sender_locked {
                         self.sender_locked = true;
                         mgr.send(
-                            &sid,
+                            sender_id,
                             AccountCommand::SendTrade {
                                 action: 5,
                                 player_id: -1,
@@ -1017,7 +1438,7 @@ impl TradeCoordinator {
                     if !self.receiver_locked {
                         self.receiver_locked = true;
                         mgr.send(
-                            &rid,
+                            receiver_id,
                             AccountCommand::SendTrade {
                                 action: 5,
                                 player_id: -1,
@@ -1030,48 +1451,57 @@ impl TradeCoordinator {
                 }
             }
             CoordPhase::WaitBothLocked { since } => {
-                let Some((sid, sender)) = self.active_sender_snap(mgr) else {
-                    self.skip_active_sender(mgr, "Acc gửi mất kết nối");
+                let Some((pid, peer)) = self.active_peer_snap(mgr) else {
+                    self.skip_active_peer(mgr, &format!("{peer_role} mất kết nối"));
                     return;
                 };
-                if self.check_sender_server_info(now_ms, &sid, &sender, mgr) {
+                if self.check_peer_server_info(now_ms, &pid, &peer, mgr) {
                     return;
                 }
-                let sender_ev = self.take_sender_trade_event(&sender);
+                let peer_ev = self.take_peer_trade_event(&peer);
+                let (sender_ev, receiver_ev) = if one_to_many {
+                    (anchor_event, peer_ev)
+                } else {
+                    (peer_ev, anchor_event)
+                };
                 if matches!(sender_ev, Some(TradeEvent::PartnerLocked)) {
                     self.sender_saw_partner_lock = true;
                 }
-                if matches!(recv_event, Some(TradeEvent::PartnerLocked)) {
+                if matches!(receiver_ev, Some(TradeEvent::PartnerLocked)) {
                     self.receiver_saw_partner_lock = true;
                 }
                 if matches!(sender_ev, Some(TradeEvent::Closed))
-                    || matches!(recv_event, Some(TradeEvent::Closed))
+                    || matches!(receiver_ev, Some(TradeEvent::Closed))
                 {
-                    self.handle_sender_retry(now_ms, mgr, "Phiên GD bị đóng trước khi khóa xong");
+                    self.handle_peer_retry(now_ms, mgr, "Phiên GD bị đóng trước khi khóa xong");
                     return;
                 }
                 if self.sender_saw_partner_lock && self.receiver_saw_partner_lock {
                     self.phase = CoordPhase::WaitAcceptDelay {
-                        until: now_ms.saturating_add(self.config.delay_lock_accept_ms),
+                        until: now_ms.saturating_add(delay_lock_accept),
                     };
                     return;
                 }
                 if now_ms.saturating_sub(since) >= TRADE_STEP_TIMEOUT_MS {
-                    self.handle_sender_retry(now_ms, mgr, "Hết thời gian chờ cả 2 khóa GD");
+                    self.handle_peer_retry(now_ms, mgr, "Hết thời gian chờ cả 2 khóa GD");
                 }
             }
             CoordPhase::WaitAcceptDelay { until } => {
-                let Some((sid, sender)) = self.active_sender_snap(mgr) else {
-                    self.skip_active_sender(mgr, "Acc gửi mất kết nối");
+                let Some((pid, peer)) = self.active_peer_snap(mgr) else {
+                    self.skip_active_peer(mgr, &format!("{peer_role} mất kết nối"));
                     return;
                 };
-                if self.check_sender_server_info(now_ms, &sid, &sender, mgr) {
+                if self.check_peer_server_info(now_ms, &pid, &peer, mgr) {
                     return;
                 }
                 if now_ms >= until {
-                    let bag_seq_before = sender.bag_seq;
+                    let (sender_id, sender_bag_seq, receiver_id) = if one_to_many {
+                        (aid.as_str(), anchor.bag_seq, pid.as_str())
+                    } else {
+                        (pid.as_str(), peer.bag_seq, aid.as_str())
+                    };
                     mgr.send(
-                        &sid,
+                        sender_id,
                         AccountCommand::SendTrade {
                             action: 7,
                             player_id: -1,
@@ -1080,7 +1510,7 @@ impl TradeCoordinator {
                         },
                     );
                     mgr.send(
-                        &rid,
+                        receiver_id,
                         AccountCommand::SendTrade {
                             action: 7,
                             player_id: -1,
@@ -1090,7 +1520,7 @@ impl TradeCoordinator {
                     );
                     self.phase = CoordPhase::WaitClose {
                         since: now_ms,
-                        bag_seq_before,
+                        bag_seq_before: sender_bag_seq,
                     };
                 }
             }
@@ -1098,62 +1528,72 @@ impl TradeCoordinator {
                 since,
                 bag_seq_before: _,
             } => {
-                let Some((sid, sender)) = self.active_sender_snap(mgr) else {
-                    self.skip_active_sender(mgr, "Acc gửi mất kết nối");
+                let Some((pid, peer)) = self.active_peer_snap(mgr) else {
+                    self.skip_active_peer(mgr, &format!("{peer_role} mất kết nối"));
                     return;
                 };
-                if self.check_sender_server_info(now_ms, &sid, &sender, mgr) {
+                if self.check_peer_server_info(now_ms, &pid, &peer, mgr) {
                     return;
                 }
-                let sender_ev = self.take_sender_trade_event(&sender);
+                let peer_ev = self.take_peer_trade_event(&peer);
+                let (sender_id, sender_ev, receiver_id, receiver_ev) = if one_to_many {
+                    (aid.as_str(), anchor_event, pid.as_str(), peer_ev)
+                } else {
+                    (pid.as_str(), peer_ev, aid.as_str(), anchor_event)
+                };
                 if matches!(sender_ev, Some(TradeEvent::Closed)) {
                     self.sender_closed = true;
                 }
-                if matches!(recv_event, Some(TradeEvent::Closed)) {
+                if matches!(receiver_ev, Some(TradeEvent::Closed)) {
                     self.receiver_closed = true;
                 }
                 if self.sender_closed && self.receiver_closed {
-                    self.sender_turns_done += 1;
-                    self.sender_retries = 0;
+                    let bundle = self
+                        .active_turn_plan
+                        .get(self.peer_turns_done as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.peer_turns_done += 1;
+                    self.peer_retries = 0;
                     self.total_trades_done += 1;
-                    self.total_items_traded += self.config.qty_per_trade as u64;
+                    let mut turn_detail = Vec::with_capacity(bundle.len());
+                    for &(item_id, qty) in &bundle {
+                        let q = qty.max(0) as u64;
+                        self.total_items_traded += q;
+                        *self.traded_by_item.entry(item_id).or_default() += q;
+                        turn_detail.push(format!("+{q} item {item_id}"));
+                    }
                     self.push_log(
                         LogLevel::Info,
                         format!(
-                            "GD xong lượt {}/{} ({sid} -> {rid}: +{} item {}). Tổng đã GD: {}.",
-                            self.sender_turns_done,
-                            self.sender_turns_target,
-                            self.config.qty_per_trade,
-                            self.config.item_id,
+                            "GD xong lượt {}/{} ({sender_id} -> {receiver_id}: [{}]). Tổng đã GD: {}.",
+                            self.peer_turns_done,
+                            self.peer_turns_target,
+                            turn_detail.join(", "),
                             self.total_trades_done
                         ),
                     );
-                    if self.sender_turns_done >= self.sender_turns_target {
+                    if self.peer_turns_done >= self.peer_turns_target {
                         self.push_log(
                             LogLevel::Info,
-                            format!("Hoàn tất acc gửi {sid}; chuyển sang acc kế tiếp."),
+                            format!("Hoàn tất {peer_role} {pid}; chuyển sang acc kế tiếp."),
                         );
-                        self.restore_active_sender(mgr, true);
-                        self.phase = if self.active_sender_id.is_some() {
-                            self.sender_travel.reset();
-                            CoordPhase::PrepSender
-                        } else {
-                            CoordPhase::PickNextSender
-                        };
+                        self.restore_active_peer(mgr, true);
+                        self.phase = CoordPhase::PickNextPeer;
                     } else {
                         self.phase = CoordPhase::CooldownNextTrade {
-                            until: now_ms.saturating_add(self.config.delay_between_trades_ms),
+                            until: now_ms.saturating_add(delay_between),
                         };
                     }
                     return;
                 }
                 if now_ms.saturating_sub(since) >= TRADE_STEP_TIMEOUT_MS {
-                    self.handle_sender_retry(now_ms, mgr, "Hết thời gian chờ đóng phiên GD");
+                    self.handle_peer_retry(now_ms, mgr, "Hết thời gian chờ đóng phiên GD");
                 }
             }
             CoordPhase::CooldownNextTrade { until } => {
-                if let Some((sid, sender)) = self.active_sender_snap(mgr) {
-                    if self.check_sender_server_info(now_ms, &sid, &sender, mgr) {
+                if let Some((pid, peer)) = self.active_peer_snap(mgr) {
+                    if self.check_peer_server_info(now_ms, &pid, &peer, mgr) {
                         return;
                     }
                 }
@@ -1164,50 +1604,70 @@ impl TradeCoordinator {
         }
     }
 
-    fn active_sender_snap(&self, mgr: &AccountManager) -> Option<(String, AccountSnapshot)> {
-        let sid = self.active_sender_id.clone()?;
-        let snap = mgr.snapshot(&sid)?;
+    fn assign_next_peer(
+        &mut self,
+        next_id: &str,
+        snap: &AccountSnapshot,
+        plan: Vec<Vec<(i16, i32)>>,
+        map_name: &str,
+        zone_id: i8,
+        mgr: &AccountManager,
+    ) {
+        let turns = plan.len() as u64;
+        self.active_peer_id = Some(next_id.to_string());
+        self.peer_prev_auto = snap.active_auto_kind();
+        if self.peer_prev_auto != AutoKind::None {
+            mgr.send(
+                next_id,
+                AccountCommand::StopAuto("Tạm dừng để thực hiện Auto Giao Dịch".into()),
+            );
+        }
+        self.active_turn_plan = plan;
+        self.peer_turns_target = turns;
+        self.peer_turns_done = 0;
+        self.peer_retries = 0;
+        self.peer_travel.reset();
+        self.peer_last_trade_seq = snap.trade_event_seq;
+        self.peer_last_info_seq = snap.info_seq;
+        self.phase = CoordPhase::PrepPeer;
+        self.status = format!("Đưa {next_id} tới {map_name} K{zone_id} ({turns} lượt)");
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Tới lượt {} {next_id}: dự kiến {turns} lượt GD.",
+                self.peer_label()
+            ),
+        );
+    }
+
+    fn active_peer_snap(&self, mgr: &AccountManager) -> Option<(String, AccountSnapshot)> {
+        let pid = self.active_peer_id.clone()?;
+        let snap = mgr.snapshot(&pid)?;
         if !snap.connection.is_online() || snap.char_id == 0 {
             return None;
         }
-        Some((sid, snap))
+        Some((pid, snap))
     }
 
-    fn take_sender_trade_event(&mut self, sender: &AccountSnapshot) -> Option<TradeEvent> {
-        if sender.trade_event_seq != self.sender_last_trade_seq {
-            self.sender_last_trade_seq = sender.trade_event_seq;
-            sender.last_trade_event.clone()
+    fn take_peer_trade_event(&mut self, peer: &AccountSnapshot) -> Option<TradeEvent> {
+        if peer.trade_event_seq != self.peer_last_trade_seq {
+            self.peer_last_trade_seq = peer.trade_event_seq;
+            peer.last_trade_event.clone()
         } else {
             None
         }
     }
 
-    fn check_sender_server_info(
-        &mut self,
-        now_ms: u64,
-        sid: &str,
-        sender: &AccountSnapshot,
-        mgr: &AccountManager,
-    ) -> bool {
-        if sender.info_seq == self.sender_last_info_seq {
-            return false;
-        }
-        self.sender_last_info_seq = sender.info_seq;
-        let text = sender.last_server_info.clone();
-        if is_fatal_trade_info(&text) {
-            self.cancel_open_trade(mgr);
-            self.skip_active_sender(mgr, &format!("Server: {text}"));
-            return true;
-        }
+    fn handle_cooldown_info(&mut self, now_ms: u64, account_id: &str, text: &str) -> bool {
         let low = text.to_lowercase();
         if low.contains("vui lòng chờ") || (low.contains("chờ ") && low.contains("giây")) {
-            let secs = extract_first_positive_u64(&text, 5).clamp(1, 60);
+            let secs = extract_first_positive_u64(text, 5).clamp(1, 60);
             self.next_invite_allowed_ms = self
                 .next_invite_allowed_ms
                 .max(now_ms.saturating_add(secs * 1000 + 250));
             self.push_log(
                 LogLevel::Warn,
-                format!("Acc {sid} chờ cooldown {secs}s: {text}"),
+                format!("Acc {account_id} chờ cooldown {secs}s: {text}"),
             );
             self.phase = CoordPhase::CooldownNextTrade {
                 until: self.next_invite_allowed_ms,
@@ -1217,18 +1677,38 @@ impl TradeCoordinator {
         false
     }
 
-    fn handle_sender_retry(&mut self, now_ms: u64, mgr: &AccountManager, reason: &str) {
+    fn check_peer_server_info(
+        &mut self,
+        now_ms: u64,
+        pid: &str,
+        peer: &AccountSnapshot,
+        mgr: &AccountManager,
+    ) -> bool {
+        if peer.info_seq == self.peer_last_info_seq {
+            return false;
+        }
+        self.peer_last_info_seq = peer.info_seq;
+        let text = peer.last_server_info.clone();
+        if is_fatal_trade_info(&text) {
+            self.cancel_open_trade(mgr);
+            self.skip_active_peer(mgr, &format!("Server: {text}"));
+            return true;
+        }
+        self.handle_cooldown_info(now_ms, pid, &text)
+    }
+
+    fn handle_peer_retry(&mut self, now_ms: u64, mgr: &AccountManager, reason: &str) {
         self.cancel_open_trade(mgr);
-        self.sender_retries += 1;
-        let sid = self.active_sender_id.clone().unwrap_or_default();
-        if self.sender_retries > MAX_SENDER_RETRIES {
-            self.skip_active_sender(mgr, &format!("{reason} (quá {MAX_SENDER_RETRIES} lần thử)"));
+        self.peer_retries += 1;
+        let pid = self.active_peer_id.clone().unwrap_or_default();
+        if self.peer_retries > MAX_PEER_RETRIES {
+            self.skip_active_peer(mgr, &format!("{reason} (quá {MAX_PEER_RETRIES} lần thử)"));
         } else {
             self.push_log(
                 LogLevel::Warn,
                 format!(
-                    "Acc {sid}: {reason} — thử lại lần {}/{MAX_SENDER_RETRIES}.",
-                    self.sender_retries
+                    "Acc {pid}: {reason} — thử lại lần {}/{MAX_PEER_RETRIES}.",
+                    self.peer_retries
                 ),
             );
             self.phase = CoordPhase::CooldownNextTrade {
@@ -1237,28 +1717,49 @@ impl TradeCoordinator {
         }
     }
 
-    fn skip_active_sender(&mut self, mgr: &AccountManager, reason: &str) {
-        let sid = self.active_sender_id.clone().unwrap_or_default();
-        self.push_log(LogLevel::Warn, format!("Bỏ qua acc gửi {sid}: {reason}"));
-        self.restore_active_sender(mgr, true);
-        self.phase = CoordPhase::PickNextSender;
+    fn skip_active_peer(&mut self, mgr: &AccountManager, reason: &str) {
+        let pid = self.active_peer_id.clone().unwrap_or_default();
+        self.push_log(
+            LogLevel::Warn,
+            format!("Bỏ qua {} {pid}: {reason}", self.peer_label()),
+        );
+        self.restore_active_peer(mgr, true);
+        self.phase = CoordPhase::PickNextPeer;
     }
 
     pub fn snapshot(&self, mgr: &AccountManager) -> TradeCoordinatorSnapshot {
+        let rules = self.active_rules();
+        let primary_item_id = rules.first().map_or(self.config.item_id, |r| r.item_id);
+        let one_to_many = self.is_one_to_many();
+
         let queue_items = self
-            .config
-            .sender_ids
+            .active_queue()
             .iter()
             .map(|id| {
                 let snap = mgr.snapshot(id);
+                let item_counts: Vec<TradeItemQty> = rules
+                    .iter()
+                    .map(|r| TradeItemQty {
+                        item_id: r.item_id,
+                        qty: snap
+                            .as_ref()
+                            .map_or(0, |s| s.bag.count_item(r.item_id).max(0) as u64),
+                    })
+                    .collect();
                 let item_qty = snap
                     .as_ref()
-                    .map_or(0, |s| s.bag.count_item(self.config.item_id));
-                let turns = compute_trade_turns(
-                    item_qty,
-                    self.config.keep_qty,
-                    self.config.qty_per_trade,
-                );
+                    .map_or(0, |s| s.bag.count_item(primary_item_id));
+                let turns = if one_to_many {
+                    rules
+                        .iter()
+                        .map(|r| u64::from(r.trade_count.max(1)))
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    snap.as_ref()
+                        .and_then(|s| build_bundled_trade_turns(rules, &s.bag, false).ok())
+                        .map_or(0, |p| p.len() as u64)
+                };
                 TradeQueueRow {
                     account_id: id.clone(),
                     char_name: snap
@@ -1267,20 +1768,30 @@ impl TradeCoordinator {
                         .unwrap_or_else(|| id.clone()),
                     online: snap.as_ref().is_some_and(|s| s.connection.is_online()),
                     item_qty,
+                    item_counts,
                     turns,
-                    active: self.active_sender_id.as_deref() == Some(id.as_str()),
+                    active: self.active_peer_id.as_deref() == Some(id.as_str()),
                 }
             })
             .collect();
 
-        let receiver_info = self.config.receiver_id.as_ref().map(|id| {
+        let receiver_info = self.active_anchor_id().map(|id| {
             let snap = mgr.snapshot(id);
+            let item_counts: Vec<TradeItemQty> = rules
+                .iter()
+                .map(|r| TradeItemQty {
+                    item_id: r.item_id,
+                    qty: snap
+                        .as_ref()
+                        .map_or(0, |s| s.bag.count_item(r.item_id).max(0) as u64),
+                })
+                .collect();
             TradeReceiverRow {
-                account_id: id.clone(),
+                account_id: id.to_string(),
                 char_name: snap
                     .as_ref()
                     .map(|s| s.display_name().to_string())
-                    .unwrap_or_else(|| id.clone()),
+                    .unwrap_or_else(|| id.to_string()),
                 online: snap.as_ref().is_some_and(|s| s.connection.is_online()),
                 map_zone: snap
                     .as_ref()
@@ -1288,7 +1799,8 @@ impl TradeCoordinator {
                     .unwrap_or_else(|| "--".to_string()),
                 item_qty: snap
                     .as_ref()
-                    .map_or(0, |s| s.bag.count_item(self.config.item_id)),
+                    .map_or(0, |s| s.bag.count_item(primary_item_id)),
+                item_counts,
             }
         });
 
@@ -1299,15 +1811,30 @@ impl TradeCoordinator {
             None
         };
 
+        let traded_by_item = self
+            .traded_by_item
+            .iter()
+            .map(|(&item_id, &qty)| TradeItemQty { item_id, qty })
+            .collect();
+
+        let active_sender_id = if one_to_many {
+            self.config.distribute.sender_id.clone()
+        } else {
+            self.active_peer_id.clone()
+        };
+
         TradeCoordinatorSnapshot {
+            mode: self.config.mode,
             config: self.config.clone(),
             running: self.running,
             status: self.status.clone(),
-            active_sender_id: self.active_sender_id.clone(),
-            active_sender_turn: self.sender_turns_done,
-            active_sender_target: self.sender_turns_target,
+            active_sender_id,
+            active_peer_id: self.active_peer_id.clone(),
+            active_sender_turn: self.peer_turns_done,
+            active_sender_target: self.peer_turns_target,
             total_trades_done: self.total_trades_done,
             total_items_traded: self.total_items_traded,
+            traded_by_item,
             queue_items,
             receiver_info,
             disconnect_remaining_secs,
@@ -1321,7 +1848,88 @@ impl TradeCoordinator {
     }
 }
 
-fn normalize_map_name(s: &str) -> String {
+fn normalize_rules(rules: &mut Vec<TradeItemRule>, min_trade_count: u32) {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for mut r in rules.drain(..) {
+        if r.item_id < 0 || seen.contains(&r.item_id) {
+            continue;
+        }
+        seen.push(r.item_id);
+        r.keep_qty = r.keep_qty.max(0);
+        r.qty_per_trade = r.qty_per_trade.max(1);
+        r.trade_count = r.trade_count.max(min_trade_count);
+        out.push(r);
+    }
+    *rules = out;
+}
+
+fn normalize_trade_config(cfg: &mut TradeQueueConfig) {
+    let default_legacy = (ITEM_ID_RUONG_HONG_NGOC, 400_000i64, 200_000i32);
+    let default_rules = TradeQueueConfig::default().items;
+    cfg.qty_per_trade = cfg.qty_per_trade.max(1);
+    cfg.keep_qty = cfg.keep_qty.max(0);
+    if cfg.items.is_empty()
+        || (cfg.items == default_rules
+            && (cfg.item_id, cfg.keep_qty, cfg.qty_per_trade) != default_legacy)
+    {
+        cfg.items = vec![TradeItemRule {
+            item_id: cfg.item_id.max(0),
+            keep_qty: cfg.keep_qty,
+            qty_per_trade: cfg.qty_per_trade,
+            trade_count: 0,
+        }];
+    }
+    normalize_rules(&mut cfg.items, 0);
+    if cfg.items.is_empty() {
+        cfg.items = default_rules;
+    }
+    cfg.item_id = cfg.items[0].item_id;
+    cfg.keep_qty = cfg.items[0].keep_qty;
+    cfg.qty_per_trade = cfg.items[0].qty_per_trade;
+
+    cfg.delay_between_trades_ms = cfg.delay_between_trades_ms.clamp(200, 60_000);
+    cfg.delay_lock_accept_ms = cfg.delay_lock_accept_ms.clamp(50, 10_000);
+    cfg.zone_id = cfg.zone_id.clamp(0, 99);
+    cfg.auto_disconnect_minutes = cfg.auto_disconnect_minutes.clamp(1, 10_080);
+    cfg.map_name = cfg.map_name.trim().to_string();
+    if cfg.map_name.is_empty() {
+        cfg.map_name = "Làng Moori".to_string();
+    }
+    let mut seen_senders = Vec::new();
+    for id in cfg.sender_ids.drain(..) {
+        if cfg.receiver_id.as_deref() != Some(id.as_str()) && !seen_senders.contains(&id) {
+            seen_senders.push(id);
+        }
+    }
+    cfg.sender_ids = seen_senders;
+
+    // Chuẩn hóa cấu hình chế độ mới (1 -> Nhiều)
+    normalize_rules(&mut cfg.distribute.items, 1);
+    if cfg.distribute.items.is_empty() {
+        cfg.distribute.items = DistributeTradeConfig::default().items;
+    }
+    cfg.distribute.delay_between_trades_ms =
+        cfg.distribute.delay_between_trades_ms.clamp(200, 60_000);
+    cfg.distribute.delay_lock_accept_ms = cfg.distribute.delay_lock_accept_ms.clamp(50, 10_000);
+    cfg.distribute.zone_id = cfg.distribute.zone_id.clamp(0, 99);
+    cfg.distribute.auto_disconnect_minutes =
+        cfg.distribute.auto_disconnect_minutes.clamp(1, 10_080);
+    cfg.distribute.map_name = cfg.distribute.map_name.trim().to_string();
+    if cfg.distribute.map_name.is_empty() {
+        cfg.distribute.map_name = "Làng Moori".to_string();
+    }
+    let mut seen_receivers = Vec::new();
+    for id in cfg.distribute.receiver_ids.drain(..) {
+        if cfg.distribute.sender_id.as_deref() != Some(id.as_str()) && !seen_receivers.contains(&id)
+        {
+            seen_receivers.push(id);
+        }
+    }
+    cfg.distribute.receiver_ids = seen_receivers;
+}
+
+pub(crate) fn normalize_map_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.trim().to_lowercase().chars() {
         if ('\u{0300}'..='\u{036f}').contains(&c) {
@@ -1345,7 +1953,7 @@ fn normalize_map_name(s: &str) -> String {
     collapsed.replace("moori", "mori")
 }
 
-fn map_matches(current: &str, target: &str) -> bool {
+pub(crate) fn map_matches(current: &str, target: &str) -> bool {
     let cur = normalize_map_name(current);
     let tgt = normalize_map_name(target);
     !cur.is_empty() && !tgt.is_empty() && (cur == tgt || cur.contains(&tgt) || tgt.contains(&cur))
@@ -1367,7 +1975,7 @@ fn find_capsule_index(maps: &[CapsuleDestination], target: &str) -> Option<(u8, 
         .and_then(|(i, d)| u8::try_from(i).ok().map(|idx| (idx, d.map_name.clone())))
 }
 
-fn is_reconnecting(snap: &AccountSnapshot) -> bool {
+pub(crate) fn is_reconnecting(snap: &AccountSnapshot) -> bool {
     matches!(
         snap.connection,
         crate::state::ConnectionStatus::Connecting
@@ -1377,7 +1985,7 @@ fn is_reconnecting(snap: &AccountSnapshot) -> bool {
     )
 }
 
-fn is_fatal_trade_info(text: &str) -> bool {
+pub(crate) fn is_fatal_trade_info(text: &str) -> bool {
     let low = text.to_lowercase();
     low.contains("không thể giao dịch")
         || low.contains("khong the giao dich")
@@ -1393,7 +2001,7 @@ fn is_fatal_trade_info(text: &str) -> bool {
         || low.contains("vượt quá giới hạn")
 }
 
-fn extract_first_positive_u64(text: &str, fallback: u64) -> u64 {
+pub(crate) fn extract_first_positive_u64(text: &str, fallback: u64) -> u64 {
     let mut val: u64 = 0;
     let mut found = false;
     for ch in text.chars() {
@@ -1414,10 +2022,43 @@ fn extract_first_positive_u64(text: &str, fallback: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ConnectionStatus;
+    use nro_autos::ToolSettings;
+    use nro_protocol::BagItem;
+
+    fn make_item(slot: usize, id: i16, qty: i32) -> Option<BagItem> {
+        Some(BagItem {
+            index_ui: slot,
+            template_id: id,
+            quantity: qty,
+            info: String::new(),
+            content: String::new(),
+            options: Vec::new(),
+        })
+    }
+
+    fn make_online_snap(id: &str, char_id: i32, map: &str, zone: i8, slots: Vec<Option<BagItem>>) -> AccountSnapshot {
+        let mut s = AccountSnapshot::new(
+            id.into(),
+            "FARM".into(),
+            id.into(),
+            "default_farm".into(),
+            ToolSettings::default(),
+        );
+        s.connection = ConnectionStatus::Online;
+        s.char_id = char_id;
+        s.char_name = id.into();
+        s.map_id = 7;
+        s.map_name = map.into();
+        s.zone_id = zone;
+        s.x = 200;
+        s.y = 336;
+        s.bag.set_full_bag(slots);
+        s
+    }
 
     #[test]
     fn compute_trade_turns_matches_floor_formula_and_edge_cases() {
-        // VD user: (1.3M - 400K) / 200K = 4.5 -> trần dưới = 4
         assert_eq!(compute_trade_turns(1_300_000, 400_000, 200_000), 4);
         assert_eq!(compute_trade_turns(1_200_000, 400_000, 200_000), 4);
         assert_eq!(compute_trade_turns(600_000, 400_000, 200_000), 1);
@@ -1426,6 +2067,57 @@ mod tests {
         assert_eq!(compute_trade_turns(100_000, 400_000, 200_000), 0);
         assert_eq!(compute_trade_turns(1_000_000, 400_000, 0), 0);
         assert_eq!(compute_trade_turns(1_000_000, 400_000, -10), 0);
+    }
+
+    #[test]
+    fn bundled_trade_turns_matches_user_example_and_missing_check() {
+        let mut bag = BagState::default();
+        bag.set_full_bag(vec![
+            make_item(0, 1, 200),
+            make_item(1, 2, 40),
+        ]);
+        let rules = vec![
+            TradeItemRule {
+                item_id: 1,
+                keep_qty: 0,
+                qty_per_trade: 100,
+                trade_count: 1,
+            },
+            TradeItemRule {
+                item_id: 2,
+                keep_qty: 0,
+                qty_per_trade: 10,
+                trade_count: 2,
+            },
+        ];
+        let plan = build_bundled_trade_turns(&rules, &bag, true).unwrap();
+        assert_eq!(plan, vec![vec![(1, 100), (2, 10)], vec![(2, 10)]]);
+
+        // Nếu giữ lại 150 item 1 thì chỉ còn 50 khả dụng (< 100 cần) -> báo thiếu item 1
+        let rules_with_keep = vec![
+            TradeItemRule {
+                item_id: 1,
+                keep_qty: 150,
+                qty_per_trade: 100,
+                trade_count: 1,
+            },
+            rules[1].clone(),
+        ];
+        let err = build_bundled_trade_turns(&rules_with_keep, &bag, true).unwrap_err();
+        assert!(err.contains("item 1"));
+    }
+
+    #[test]
+    fn select_trade_slots_handles_multiple_items_and_split_stacks() {
+        let mut bag = BagState::default();
+        bag.set_full_bag(vec![
+            make_item(0, 1581, 60),
+            make_item(1, 459, 25),
+            make_item(2, 1581, 70),
+        ]);
+        let picks = select_trade_slots(&bag, &[(1581, 100), (459, 10)]).unwrap();
+        assert_eq!(picks, vec![(0, 60), (2, 40), (1, 10)]);
+        assert_eq!(select_trade_slots(&bag, &[(1581, 200)]), Err(1581));
     }
 
     #[test]
@@ -1441,9 +2133,10 @@ mod tests {
     }
 
     #[test]
-    fn update_config_deduplicates_and_excludes_receiver_from_senders() {
+    fn update_config_preserves_both_directions_and_deduplicates() {
         let mut c = TradeCoordinator::default();
         let cfg = TradeQueueConfig {
+            mode: TradeDirection::OneToMany,
             sender_ids: vec![
                 "acc_01".into(),
                 "acc_02".into(),
@@ -1453,10 +2146,239 @@ mod tests {
             receiver_id: Some("acc_recv".into()),
             qty_per_trade: 200_000,
             keep_qty: 400_000,
+            distribute: DistributeTradeConfig {
+                sender_id: Some("acc_A".into()),
+                receiver_ids: vec![
+                    "acc_B".into(),
+                    "acc_A".into(),
+                    "acc_C".into(),
+                    "acc_B".into(),
+                ],
+                items: vec![
+                    TradeItemRule {
+                        item_id: 1,
+                        keep_qty: 0,
+                        qty_per_trade: 100,
+                        trade_count: 1,
+                    },
+                    TradeItemRule {
+                        item_id: 2,
+                        keep_qty: 0,
+                        qty_per_trade: 10,
+                        trade_count: 2,
+                    },
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         };
         c.update_config(cfg).unwrap();
+        assert_eq!(c.config().mode, TradeDirection::OneToMany);
         assert_eq!(c.config().sender_ids, vec!["acc_01", "acc_02"]);
+        assert_eq!(
+            c.config().distribute.receiver_ids,
+            vec!["acc_B", "acc_C"]
+        );
+        assert_eq!(c.config().distribute.items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_to_many_distributes_bundled_items_to_two_receivers_and_stops_when_short() {
+        let store = crate::config_store::AppConfigStore {
+            config_dir: std::path::PathBuf::new(),
+            presets_file: Default::default(),
+            accounts_file: Default::default(),
+        };
+        let mut mgr = AccountManager::from_store(&store);
+        // Acc A có đủ cho 2 acc nhận (200 item 1, 40 item 2), thiếu cho acc nhận thứ 3
+        let (tx_a, mut rx_a) = mgr.insert_mock_account(make_online_snap(
+            "acc_A",
+            100,
+            "Làng Moori",
+            5,
+            vec![make_item(0, 1, 200), make_item(1, 2, 40)],
+        ));
+        let (tx_b, mut rx_b) = mgr.insert_mock_account(make_online_snap(
+            "acc_B",
+            200,
+            "Làng Moori",
+            5,
+            vec![],
+        ));
+        let (tx_c, mut rx_c) = mgr.insert_mock_account(make_online_snap(
+            "acc_C",
+            300,
+            "Làng Moori",
+            5,
+            vec![],
+        ));
+        let (_tx_d, _rx_d) = mgr.insert_mock_account(make_online_snap(
+            "acc_D",
+            400,
+            "Làng Moori",
+            5,
+            vec![],
+        ));
+
+        let mut c = TradeCoordinator::new(TradeQueueConfig {
+            mode: TradeDirection::OneToMany,
+            distribute: DistributeTradeConfig {
+                sender_id: Some("acc_A".into()),
+                receiver_ids: vec!["acc_B".into(), "acc_C".into(), "acc_D".into()],
+                items: vec![
+                    TradeItemRule {
+                        item_id: 1,
+                        keep_qty: 0,
+                        qty_per_trade: 100,
+                        trade_count: 1,
+                    },
+                    TradeItemRule {
+                        item_id: 2,
+                        keep_qty: 0,
+                        qty_per_trade: 10,
+                        trade_count: 2,
+                    },
+                ],
+                delay_between_trades_ms: 200,
+                delay_lock_accept_ms: 50,
+                map_name: "Làng Moori".into(),
+                zone_id: 5,
+                resume_auto: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut now = 1_000u64;
+        c.start(now, &mgr).unwrap();
+        assert!(c.is_running());
+
+        // Helper xử lý 1 lượt GD giữa acc_A và acc nhận
+        let mut run_one_turn = |now: &mut u64,
+                            c: &mut TradeCoordinator,
+                            mgr: &AccountManager,
+                            tx_recv: &tokio::sync::watch::Sender<AccountSnapshot>,
+                            rx_recv: &mut tokio::sync::mpsc::UnboundedReceiver<AccountCommand>,
+                            recv_char: i32,
+                            expected_slots: Vec<(i8, i32)>| {
+            // Đợi qua ApproachDelay (nếu lượt đầu) và gửi SendInvite
+            *now += 350;
+            c.step(*now, mgr);
+            while rx_recv.try_recv().is_ok() {}
+            *now += 20;
+            c.step(*now, mgr);
+            let invite = rx_a.try_recv().unwrap();
+            assert!(matches!(
+                invite,
+                AccountCommand::SendTrade { action: 0, player_id, .. } if player_id == recv_char
+            ));
+
+            // Server gửi Invite cho Receiver -> Receiver đồng ý (action 1)
+            tx_recv.send_modify(|s| {
+                s.trade_event_seq += 1;
+                s.last_trade_event = Some(TradeEvent::Invite { player_id: 100 });
+            });
+            *now += 20;
+            c.step(*now, mgr);
+            assert!(matches!(
+                rx_recv.try_recv().unwrap(),
+                AccountCommand::SendTrade { action: 1, player_id: 100, .. }
+            ));
+
+            // Cả 2 nhận Opened -> Sender bỏ items
+            tx_a.send_modify(|s| {
+                s.trade_event_seq += 1;
+                s.last_trade_event = Some(TradeEvent::Opened { player_id: recv_char });
+            });
+            tx_recv.send_modify(|s| {
+                s.trade_event_seq += 1;
+                s.last_trade_event = Some(TradeEvent::Opened { player_id: 100 });
+            });
+            *now += 20;
+            c.step(*now, mgr);
+            for (exp_slot, exp_qty) in expected_slots {
+                assert!(matches!(
+                    rx_a.try_recv().unwrap(),
+                    AccountCommand::SendTrade { action: 2, index, num, .. }
+                    if index == exp_slot && num == exp_qty
+                ));
+            }
+
+            // Lock delay -> cả 2 lock -> PartnerLocked -> Accept delay -> Accept -> Closed
+            *now += 60;
+            c.step(*now, mgr);
+            assert!(matches!(rx_a.try_recv().unwrap(), AccountCommand::SendTrade { action: 5, .. }));
+            assert!(matches!(rx_recv.try_recv().unwrap(), AccountCommand::SendTrade { action: 5, .. }));
+            tx_a.send_modify(|s| {
+                s.trade_event_seq += 1;
+                s.last_trade_event = Some(TradeEvent::PartnerLocked);
+            });
+            tx_recv.send_modify(|s| {
+                s.trade_event_seq += 1;
+                s.last_trade_event = Some(TradeEvent::PartnerLocked);
+            });
+            *now += 20;
+            c.step(*now, mgr);
+            *now += 60;
+            c.step(*now, mgr);
+            assert!(matches!(rx_a.try_recv().unwrap(), AccountCommand::SendTrade { action: 7, .. }));
+            assert!(matches!(rx_recv.try_recv().unwrap(), AccountCommand::SendTrade { action: 7, .. }));
+            tx_a.send_modify(|s| {
+                s.trade_event_seq += 1;
+                s.last_trade_event = Some(TradeEvent::Closed);
+            });
+            tx_recv.send_modify(|s| {
+                s.trade_event_seq += 1;
+                s.last_trade_event = Some(TradeEvent::Closed);
+            });
+            *now += 20;
+            c.step(*now, mgr);
+        };
+
+        // PickNextPeer -> PrepPeer -> Ready (acc_B)
+        now += 50;
+        c.step(now, &mgr);
+        now += 50;
+        c.step(now, &mgr);
+        // Lượt 1 acc_B: 100 item 1 + 10 item 2
+        run_one_turn(&mut now, &mut c, &mgr, &tx_b, &mut rx_b, 200, vec![(0, 100), (1, 10)]);
+        tx_a.send_modify(|s| {
+            s.bag.update_quantity(0, 100);
+            s.bag.update_quantity(1, 30);
+        });
+        // Cooldown -> Lượt 2 acc_B: 10 item 2
+        now += 250;
+        c.step(now, &mgr);
+        run_one_turn(&mut now, &mut c, &mgr, &tx_b, &mut rx_b, 200, vec![(1, 10)]);
+        tx_a.send_modify(|s| {
+            s.bag.update_quantity(1, 20);
+        });
+
+        // Chuyển sang acc_C
+        now += 50;
+        c.step(now, &mgr);
+        now += 50;
+        c.step(now, &mgr);
+        run_one_turn(&mut now, &mut c, &mgr, &tx_c, &mut rx_c, 300, vec![(0, 100), (1, 10)]);
+        tx_a.send_modify(|s| {
+            s.bag.update_quantity(0, 0);
+            s.bag.update_quantity(1, 10);
+        });
+        now += 250;
+        c.step(now, &mgr);
+        run_one_turn(&mut now, &mut c, &mgr, &tx_c, &mut rx_c, 300, vec![(1, 10)]);
+        tx_a.send_modify(|s| {
+            s.bag.update_quantity(1, 0);
+        });
+
+        // Sang acc_D -> túi acc_A hết đồ -> phải tự dừng và báo thiếu item
+        now += 50;
+        c.step(now, &mgr);
+        assert!(!c.is_running());
+        assert!(c.status.contains("thiếu item 1"));
+        assert_eq!(c.total_trades_done, 4);
+        assert_eq!(c.traded_by_item.get(&1), Some(&200));
+        assert_eq!(c.traded_by_item.get(&2), Some(&40));
     }
 
     #[tokio::test]
@@ -1475,13 +2397,7 @@ mod tests {
         };
         let mgr = AccountManager::from_store(&store);
         c.running = true;
-        c.phase = CoordPhase::PrepReceiver;
-        c.disconnect_deadline_ms = Some(120_000);
-        c.step(119_999, &mgr);
-        // Không tồn tại snapshot trong store rỗng -> dừng ngay ở 119_999 nếu không skip check;
-        // test chính xác nhánh deadline >= 120_000:
-        c.running = true;
-        c.phase = CoordPhase::PrepReceiver;
+        c.phase = CoordPhase::PrepAnchor;
         c.disconnect_deadline_ms = Some(120_000);
         c.step(120_000, &mgr);
         assert!(!c.is_running());

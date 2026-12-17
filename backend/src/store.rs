@@ -23,6 +23,10 @@ pub struct Stored {
     pub owner: Owner,
     pub accounts: AccountsFile,
     pub presets: PresetsFile,
+    #[serde(default)]
+    pub trade_config: Option<nro_core::TradeQueueConfig>,
+    #[serde(default)]
+    pub bootstrap_config: Option<nro_core::AccBootstrapConfig>,
 }
 
 impl Stored {
@@ -142,6 +146,8 @@ impl Vault {
             owner,
             accounts: AccountsFile::default(),
             presets: PresetsFile::default(),
+            trade_config: None,
+            bootstrap_config: None,
         };
         // Exclusive creation also prevents a concurrent setup from replacing
         // an owner initialized between the existence check and this write.
@@ -180,6 +186,8 @@ impl Vault {
             owner,
             accounts: AccountsFile::default(),
             presets: PresetsFile::default(),
+            trade_config: None,
+            bootstrap_config: None,
         };
         let bytes = vault.seal(&stored)?;
         store.insert_vault(&bytes).await?;

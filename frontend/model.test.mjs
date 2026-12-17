@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AUTO_NAMES,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,countPhapTacTypes,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
+import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,countPhapTacTypes,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
 const rows=[{id:'acc_01',name:'Alpha',username:'a',server:'PROJ1',online:true,ruby:10,coupon:2,auto_status:{Running:{step:'Dùng'}}},{id:'acc_03',name:'Beta',username:'b',server:'PROJ2',online:false,ruby:3,coupon:4,auto_status:{Paused:{reason:'Chờ'}}}];
 test('account filters, totals and selection reflect real snapshots',()=>{assert.equal(visibleAccounts(rows,'running','').length,1);assert.equal(visibleAccounts(rows,'offline','proj2')[0].id,'acc_03');assert.deepEqual(totals(rows),{online:1,running:1,paused:1,ruby:13,coupon:6});assert.equal(nextId(rows),'acc_02');assert.deepEqual([...cleanSelection(new Set(['acc_01','gone']),rows)],['acc_01']);});
 test('manual interaction is blocked for running and paused autos',()=>{assert.equal(manualAllowed({connection:'Online',auto_status:{Running:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Paused:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Stopped:{}}}),true);assert.equal(manualAllowed({connection:'Offline',auto_status:'Idle'}),false);});
@@ -143,4 +143,22 @@ test('countPhapTacTypes counts unique Thần Châu items 1802..1819 with positiv
   const full=Array.from({length:18},(_,i)=>({template_id:1802+i,quantity:1}));
   assert.equal(countPhapTacTypes({bag:{slots:full}}),18);
   assert.equal(countPhapTacTypes(null),0);
+});
+test('two-way multi-item trade and bootstrap helpers compute totals, turns and badges',()=>{
+  const rules=[{item_id:1,keep_qty:0,qty_per_trade:100,trade_count:1},{item_id:2,keep_qty:10,qty_per_trade:10,trade_count:2}];
+  assert.equal(computeItemTotalPerReceiver(rules[0]),100);
+  assert.equal(computeItemTotalPerReceiver(rules[1]),20);
+  assert.equal(computeMultiTradeTurns(rules,{},'OneToMany'),2);
+  assert.equal(computeMultiTradeTurns([{item_id:1,keep_qty:0,qty_per_trade:100,trade_count:0},{item_id:2,keep_qty:10,qty_per_trade:10,trade_count:0}],{1:500,2:25},'ManyToOne'),5);
+  assert.equal(computeMultiTradeTurns(rules,{1:500,2:25},'ManyToOne'),1);
+  assert.equal(computeMultiTradeTurns([{item_id:1,keep_qty:0,qty_per_trade:100,trade_count:3}],{1:500},'ManyToOne'),3);
+  assert.deepEqual(computeDistributeNeeded(rules,2),[
+    {item_id:1,per_receiver:100,total_needed:200,keep_qty:0,min_sender_bag:200},
+    {item_id:2,per_receiver:20,total_needed:40,keep_qty:10,min_sender_bag:50},
+  ]);
+  assert.equal(BOOTSTRAP_POST_AUTOS[0][0],'None');
+  assert.deepEqual(bootstrapStepBadge('Step1BuyCapsule'),{label:'B1 · Mua Capsule',tone:'wait'});
+  assert.deepEqual(bootstrapStepBadge('Step3ExchangeZeno'),{label:'B3 · Đổi vé Zeno',tone:'good'});
+  assert.deepEqual(bootstrapStepBadge('Completed'),{label:'Hoàn tất',tone:'good'});
+  assert.deepEqual(bootstrapStepBadge('Failed'),{label:'Lỗi',tone:'bad'});
 });

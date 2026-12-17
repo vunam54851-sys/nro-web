@@ -654,3 +654,6 @@ mod trich_xuat;
 
 #[path = "rong_than_api_tests.rs"]
 mod rong_than;
+
+#[path = "bootstrap_api_tests.rs"]
+mod bootstrap_api;
