@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,countPhapTacTypes,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
+import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,countPhapTacTypes,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
 const rows=[{id:'acc_01',name:'Alpha',username:'a',server:'PROJ1',online:true,ruby:10,coupon:2,auto_status:{Running:{step:'Dùng'}}},{id:'acc_03',name:'Beta',username:'b',server:'PROJ2',online:false,ruby:3,coupon:4,auto_status:{Paused:{reason:'Chờ'}}}];
 test('account filters, totals and selection reflect real snapshots',()=>{assert.equal(visibleAccounts(rows,'running','').length,1);assert.equal(visibleAccounts(rows,'offline','proj2')[0].id,'acc_03');assert.deepEqual(totals(rows),{online:1,running:1,paused:1,ruby:13,coupon:6});assert.equal(nextId(rows),'acc_02');assert.deepEqual([...cleanSelection(new Set(['acc_01','gone']),rows)],['acc_01']);});
 test('manual interaction is blocked for running and paused autos',()=>{assert.equal(manualAllowed({connection:'Online',auto_status:{Running:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Paused:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Stopped:{}}}),true);assert.equal(manualAllowed({connection:'Offline',auto_status:'Idle'}),false);});
@@ -161,4 +161,48 @@ test('two-way multi-item trade and bootstrap helpers compute totals, turns and b
   assert.deepEqual(bootstrapStepBadge('Step3ExchangeZeno'),{label:'B3 · Đổi vé Zeno',tone:'good'});
   assert.deepEqual(bootstrapStepBadge('Completed'),{label:'Hoàn tất',tone:'good'});
   assert.deepEqual(bootstrapStepBadge('Failed'),{label:'Lỗi',tone:'bad'});
+});
+test('normalizeSettings fills missing nested defaults without overwriting falsy values or arrays',()=>{
+  const defaults={
+    reconnect_wait_minutes:5,
+    auto_disconnect_hours_enabled:false,
+    auto_mua_nhieu:{target_npc_id:null,destination:{map_id:5,map_name:'Đảo Kamê'}},
+    auto_san_boss:{fast_hunt_mode:true,selected_bosses_normal:['Default'],boss_teleport_lead_ms:1000},
+    auto_farm_quai:{attack_delay_ms:180,items:[]},
+  };
+  const partial={
+    reconnect_wait_minutes:0,
+    auto_disconnect_hours_enabled:false,
+    auto_mua_nhieu:{target_npc_id:56,destination:{map_id:0,map_name:''}},
+    auto_san_boss:{fast_hunt_mode:false,selected_bosses_normal:[]},
+  };
+  const normalized=normalizeSettings(partial,defaults);
+  assert.equal(normalized.reconnect_wait_minutes,0);
+  assert.equal(normalized.auto_disconnect_hours_enabled,false);
+  assert.equal(normalized.auto_mua_nhieu.target_npc_id,56);
+  assert.equal(normalized.auto_mua_nhieu.destination.map_id,0);
+  assert.equal(normalized.auto_mua_nhieu.destination.map_name,'');
+  assert.equal(normalized.auto_san_boss.fast_hunt_mode,false);
+  assert.equal(normalized.auto_san_boss.boss_teleport_lead_ms,1000);
+  assert.deepEqual(normalized.auto_san_boss.selected_bosses_normal,[]);
+  assert.deepEqual(normalized.auto_farm_quai,{attack_delay_ms:180,items:[]});
+  assert.equal(partial.auto_san_boss.boss_teleport_lead_ms,undefined);
+});
+test('presetSummary formats san boss, trich xuat, farm quai, rong than and auto disconnect',()=>{
+  const summary=presetSummary({
+    auto_disconnect_hours_enabled:true,
+    auto_disconnect_minutes:90,
+    disconnect_on_hao_tai:true,
+    auto_san_boss:{selected_bosses_normal:['A','B'],selected_bosses_vip:['C'],selected_skill_ids:[0],fast_hunt_mode:false},
+    auto_trich_xuat:{items:[{item_id:1800}],use_saved_location:true,saved_map_name:'Kamê',saved_zone_id:5},
+    auto_farm_quai:{return_to_saved_map:true,saved_map_name:'Hang',items:[{item_id:1},{item_id:2}]},
+    auto_rong_than:{target_map_name:'Làng Aru',wish:'KhiVan20'},
+  });
+  assert.equal(summary.includes('2 thường / 1 VIP'),true);
+  assert.equal(summary.includes('1 skill'),true);
+  assert.equal(summary.includes('Cơ chế Cũ'),true);
+  assert.equal(summary.includes('Trích Xuất: 1 item · Map Kamê K5'),true);
+  assert.equal(summary.includes('Farm Quái: Map Hang · 2 item'),true);
+  assert.equal(summary.includes('Rồng Thần: Làng Aru (+20 Khí Vận (Panel B))'),true);
+  assert.equal(summary.includes('1.5h + Hao Tài'),true);
 });

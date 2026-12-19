@@ -269,6 +269,10 @@ impl AccBootstrapCoordinator {
         &self.config
     }
 
+    pub fn reserves_account(&self, id: &str) -> bool {
+        self.running && (self.sender_id.as_deref() == Some(id) || self.config.account_ids.iter().any(|acc| acc == id))
+    }
+
     pub fn is_running(&self) -> bool {
         self.running
     }

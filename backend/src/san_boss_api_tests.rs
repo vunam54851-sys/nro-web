@@ -13,6 +13,7 @@ async fn san_boss_bootstrap_settings_and_validation() {
     assert!(supported.iter().any(|v| v == "AutoSanBoss"));
     assert_eq!(boot["defaults"]["auto_san_boss"]["use_detector_normal"], true);
     assert_eq!(boot["defaults"]["auto_san_boss"]["boss_damage_timeout_sec"], 5);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["fast_hunt_mode"], true);
     assert_eq!(boot["defaults"]["auto_san_boss"]["auto_linh_hoi_phap_tac"], false);
     assert_eq!(boot["defaults"]["auto_san_boss"]["linh_hoi_discard_types_count"], 3);
     assert_eq!(boot["defaults"]["auto_san_boss"]["linh_hoi_min_keep_per_item"], 2);
@@ -33,6 +34,7 @@ async fn san_boss_bootstrap_settings_and_validation() {
     cfg.auto_san_boss.home_rescan_delay_ms = 1200;
     cfg.auto_san_boss.eat_pean_percent = 65;
     cfg.auto_san_boss.tan_sat_nguoi = true;
+    cfg.auto_san_boss.fast_hunt_mode = false;
     cfg.auto_san_boss.selected_bosses_normal = vec!["Fide Đại Đế".into()];
     cfg.auto_san_boss.selected_bosses_vip = vec!["Xen Bọ Hung".into()];
     cfg.auto_san_boss.selected_skill_ids = vec![0, 4];
@@ -56,6 +58,7 @@ async fn san_boss_bootstrap_settings_and_validation() {
     assert_eq!(saved.auto_san_boss.selected_bosses_normal, vec!["Fide Đại Đế"]);
     assert_eq!(saved.auto_san_boss.selected_bosses_vip, vec!["Xen Bọ Hung"]);
     assert_eq!(saved.auto_san_boss.selected_skill_ids, vec![0, 4]);
+    assert!(!saved.auto_san_boss.fast_hunt_mode);
 
     let mut world_json = Value::Null;
     for _ in 0..50 {

@@ -1643,6 +1643,42 @@ progress.stat-meter.ki::-moz-progress-bar {
   border-color: var(--warning-border);
 }
 
+.preset-bar {
+  margin-top: 0.75rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  display: grid;
+  gap: 0.5rem;
+}
+
+.preset-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.preset-bar-head strong {
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+
+.preset-summary {
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  display: grid;
+  gap: 0.25rem;
+}
+
+.preset-summary strong {
+  font-size: 0.76rem;
+}
+
 .list-item {
   padding: 0.75rem 0;
   border-bottom: 1px solid var(--border-subtle);
@@ -1898,6 +1934,17 @@ progress.stat-meter.ki::-moz-progress-bar {
   flex-direction: column;
   gap: 0.35rem;
   font-size: 0.8rem;
+}
+
+.trade-log-box,
+.trade-queue-list {
+  overscroll-behavior: contain;
+  min-width: 0;
+}
+
+.trade-log-box > *,
+.trade-queue-list > * {
+  flex-shrink: 0;
 }
 
 .trade-stat-big {

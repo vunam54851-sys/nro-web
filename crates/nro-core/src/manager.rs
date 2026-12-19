@@ -24,6 +24,8 @@ pub enum AccountCommand {
         new_endpoint: ServerEndpoint,
     },
     StartAuto(AutoKind),
+    StartAutoTracked { kind: AutoKind, generation: u64 },
+    RestoreAutoTracked { kind: AutoKind, review: bool, generation: u64 },
     RetryTravel,
     StopAuto(String),
     ScanBossList {
@@ -36,6 +38,7 @@ pub enum AccountCommand {
     RefreshSkills,
     ReviveOnSpot,
     ReturnTown,
+    RequestZoneList,
     ChangeZone(i8),
     SendChat(String),
     UseItemById(i16),

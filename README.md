@@ -157,7 +157,7 @@ NRO_ADMIN_PASSWORD=your-strong-password-12-chars
 - Tùy chọn: `SUPABASE_VAULT_TABLE` (mặc định `nro_vault`), `SUPABASE_VAULT_ID` (mặc định `default`), hoặc dùng `NRO_KEY_BASE64` thay cho `NRO_KEY_HEX`.
 - Khi `SUPABASE_URL` và `SUPABASE_SERVICE_ROLE_KEY` được đặt, backend tự đồng bộ `dashboard.vault` đã mã hóa lên Supabase, tự ping giữ hoạt động Supabase mỗi 12 giờ, và từ chối khởi động (fail closed) nếu thiếu khóa hoặc sai khóa thay vì ghi đè dữ liệu.
 - Sau khi container đã tạo admin lần đầu thành công, có thể xóa `NRO_ADMIN_PASSWORD` khỏi Variables.
-- Lưu ý: các lượt Auto đang chạy dở vẫn dừng nếu container bị hạ tầng restart bất ngờ (vì tiến độ Auto nằm trên RAM).
+- Lưu ý: giữ nguyên vault khi container khởi động lại để NroWeb đọc trạng thái phục hồi. Xem quy tắc của từng loại Auto bên dưới.
 
 ## Dữ liệu và vận hành
 
@@ -167,13 +167,15 @@ Docker Compose dùng hai named volume `dashboard_data`, `dashboard_keys` để t
 
 Setup từ chối ghi đè vault đã tồn tại. Khi dữ liệu hỏng hoặc sai khóa, backend dừng và báo lỗi, không tự tạo dữ liệu rỗng. Khi lưu thất bại, worker và dữ liệu trong bộ nhớ giữ trạng thái trước đó.
 
-Khởi động lại backend giữ tài khoản, preset và cài đặt; acc bật “Tự kết nối khi backend khởi động” sẽ kết nối lại. **Lượt Auto đang chạy không được phục hồi sau khi tiến trình backend bị dừng**, vì quota/tiến độ chỉ ở RAM. Bạn cần bắt đầu lượt mới sau khi kiểm tra tài nguyên. Reconnect mạng trong cùng tiến trình vẫn giữ tiến độ như desktop.
+Khởi động lại backend giữ tài khoản, preset và cài đặt; acc bật “Tự kết nối khi backend khởi động” sẽ kết nối lại. Các đợt Auto Giao Dịch đang chạy được lưu cùng tiến độ đã xác nhận. Nếu một lượt không đủ bằng chứng chuyển đồ, Auto ghi log và bỏ qua acc đang giao dịch để tiếp tục với acc kế tiếp. Lượt này không được tính thành công và không tự gửi lại.
+
+Với các Auto khởi chạy bằng nút **Chạy** trên dashboard, NroWeb lưu ý định chạy theo từng acc. **Farm Quái** không bật dùng item theo lịch hoặc vứt đồ sẽ tự kết nối và khởi động lại từ cấu hình hiện tại; các bộ đếm của lần chạy trước không được khôi phục. Các Auto khác, hoặc Farm Quái có cấu hình tác động tới hành trang, hiện **Chờ đối soát**: hãy kiểm tra số vật phẩm và hạn mức còn lại trước khi bấm **Chạy**. Không tự phát lại lệnh mua, đổi, dùng vật phẩm hoặc gọi Rồng. **Dừng**, **Ngắt kết nối** và xóa acc hủy trạng thái khôi phục. Reconnect mạng trong cùng tiến trình vẫn dùng cơ chế riêng để giữ tiến độ.
 
 ### Tự khôi phục Auto đã dừng
 
 Sau khi bạn bật một Auto, mọi lần Auto **tự dừng** đều được theo dõi riêng từng acc. Sau 20 giây dừng, tool bắt đầu lượt mới bằng cấu hình đã lưu và đặt lại bộ đếm đợt/vòng, kể cả khi lượt trước đã đủ hạn mức. Thử bật lại tối đa 2 lần, mỗi lần dừng tiếp sẽ chờ 20 giây; nếu vẫn chưa chạy được thì reconnect riêng acc đó và bật lại Auto. Chạy ổn định liên tục 20 giây sẽ làm mới ngân sách thử. Các vòng phục hồi tiếp tục cho tới khi bạn bấm Dừng/Ngắt.
 
-**Dừng, Ngắt, xóa acc** hủy ý định khôi phục. Sai mật khẩu/bị khóa vẫn dừng báo lỗi. Nhân vật chết, đăng nhập lại, chờ NPC hoặc Capsule ở trạng thái tạm dừng dùng luồng chờ riêng; không bị cơ chế này khởi động lại. Phần chi tiết acc hiển thị đếm ngược và số lần đã thử. Đây là phục hồi trong cùng tiến trình, không tự chạy Auto sau khi backend khởi động lại.
+**Dừng, Ngắt, xóa acc** hủy ý định khôi phục. Sai mật khẩu/bị khóa vẫn dừng báo lỗi. Nhân vật chết, đăng nhập lại, chờ NPC hoặc Capsule ở trạng thái tạm dừng dùng luồng chờ riêng; không bị cơ chế này khởi động lại. Phần chi tiết acc hiển thị đếm ngược và số lần đã thử. Đây là phục hồi trong cùng tiến trình; khi backend khởi động lại, NroWeb áp dụng quy tắc riêng ở trên.
 
 ### JSON tài khoản và lưu đè preset
 

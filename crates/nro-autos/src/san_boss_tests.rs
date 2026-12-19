@@ -240,15 +240,19 @@ fn fight_skill_selection_kill_loot_and_stats() {
         is_invisible: false,
     });
 
-    // Arrive tick -> transitions to FightBoss
-    runner.tick(1200, &w.ctx(), &settings);
-    // Fight tick -> selects skill template 0 (cmd 34) and attacks boss -777 (cmd -60)
-    let out = runner.tick(1350, &w.ctx(), &settings);
-    assert_eq!(out.packets.len(), 2);
-    assert_eq!(out.packets[0].cmd, 34);
-    assert_eq!(out.packets[0].reader().read_i16().unwrap(), 0);
-    assert_eq!(out.packets[1].cmd, -60);
-    assert_eq!(out.packets[1].reader().read_i32().unwrap(), -777);
+    // Arrive tick -> transitions to FightBoss AND immediately selects skill template 0 + attacks boss -777
+    let arrive_out = runner.tick(1200, &w.ctx(), &settings);
+    assert_eq!(arrive_out.packets.len(), 2);
+    assert_eq!(arrive_out.packets[0].cmd, 34);
+    assert_eq!(arrive_out.packets[0].reader().read_i16().unwrap(), 0);
+    assert_eq!(arrive_out.packets[1].cmd, -60);
+    assert_eq!(arrive_out.packets[1].reader().read_i32().unwrap(), -777);
+
+    // Next fight tick after cooldown (400 + 5ms) -> attacks again without re-sending cmd 34
+    let out = runner.tick(1610, &w.ctx(), &settings);
+    assert_eq!(out.packets.len(), 1);
+    assert_eq!(out.packets[0].cmd, -60);
+    assert_eq!(out.packets[0].reader().read_i32().unwrap(), -777);
 
     // Boss dies & drops item
     w.map_chars.clear();
@@ -259,12 +263,12 @@ fn fight_skill_selection_kill_loot_and_stats() {
         y: 200,
         player_id: -1,
     });
-    let out = runner.tick(1500, &w.ctx(), &settings);
+    let out = runner.tick(1700, &w.ctx(), &settings);
     assert_eq!(out.san_boss_stats.as_ref().unwrap().killed_count, 1);
     assert!(!out.logs.is_empty());
 
-    // After 500ms drop grace, picks item 55
-    let out = runner.tick(2050, &w.ctx(), &settings);
+    // Picks item 55 immediately without waiting full drop grace
+    let out = runner.tick(1750, &w.ctx(), &settings);
     assert_eq!(out.packets.len(), 1);
     assert_eq!(out.packets[0].cmd, -20);
     assert_eq!(out.packets[0].reader().read_i16().unwrap(), 55);
@@ -280,8 +284,8 @@ fn fight_skill_selection_kill_loot_and_stats() {
         },
         &settings,
     );
-    runner.tick(2150, &w.ctx(), &settings);
-    let out = runner.tick(2450, &w.ctx(), &settings);
+    runner.tick(2250, &w.ctx(), &settings);
+    let out = runner.tick(2510, &w.ctx(), &settings);
     assert!(out
         .san_boss_stats
         .unwrap()
@@ -395,6 +399,7 @@ fn legacy_tool_settings_json_without_san_boss_lists_deserializes() {
     assert!(!parsed.disconnect_on_hao_tai);
     assert!(!parsed.auto_san_boss.skip_hao_tai);
     assert!(parsed.auto_san_boss.auto_attack_ak);
+    assert!(parsed.auto_san_boss.fast_hunt_mode);
     assert_eq!(parsed.auto_san_boss.boss_teleport_lead_ms, 1000);
 }
 
@@ -493,11 +498,11 @@ fn fifteen_second_queue_orders_soonest_and_blocks_teleport_until_ready() {
     assert!(before_lead.packets.is_empty());
     assert!(!before_lead.san_boss_stats.unwrap().boss_queue[0].ready);
 
-    // Lúc t=16000 (còn <= 1s tới mốc 17000 của Boss B, trong khi Boss A còn 3s) -> sẵn sàng bay tới Boss B (index 1) luôn!
+    // Lúc t=16000 (còn <= 1s tới mốc 17000 của Boss B, trong khi Boss A còn 3s) -> mở lại máy dò ngay trong cùng tick!
     let wake_trigger = runner.tick(16_000, &w.ctx(), &settings);
     assert!(wake_trigger.san_boss_stats.unwrap().boss_queue[0].ready);
-    let wake_out = runner.tick(16_020, &w.ctx(), &settings);
-    assert_eq!(wake_out.packets.len(), 1); // mở lại máy dò ngay khi <= 1s
+    assert_eq!(wake_trigger.packets.len(), 1);
+    assert_eq!(wake_trigger.packets[0].cmd, -43);
     let ready_out = runner.on_event(16_050, &w.ctx(), AutoEvent::TopList(&live_early), &settings);
     assert_eq!(ready_out.packets.len(), 1);
     assert_eq!(ready_out.packets[0].cmd, -96);
@@ -592,12 +597,10 @@ fn auto_attack_ak_pre_attacks_during_last_second_and_respects_toggle() {
     let still_wait = off_runner.tick(1400, &w2.ctx(), &off_settings);
     assert!(still_wait.packets.is_empty());
 
-    // Khi type_pk đổi thành 5 -> bắt đầu vào đánh
+    // Khi type_pk đổi thành 5 -> bắt đầu vào đánh NGAY lập tức ở tick chuyển sang FightBoss
     w2.map_chars[0].type_pk = 5;
     let enter_fight = off_runner.tick(1600, &w2.ctx(), &off_settings);
-    assert!(enter_fight.packets.is_empty());
-    let attack_out = off_runner.tick(1750, &w2.ctx(), &off_settings);
-    assert!(attack_out.packets.iter().any(|p| p.cmd == -60));
+    assert!(enter_fight.packets.iter().any(|p| p.cmd == -60));
 }
 
 #[test]
@@ -1171,4 +1174,656 @@ fn phap_tac_ruby_shortage_opens_1581_then_retries_and_suspends_when_empty() {
     let back_to_hunt = runner.tick(1000, &w.ctx(), &settings);
     assert!(!back_to_hunt.stopped);
     assert!(back_to_hunt.packets.iter().any(|p| p.cmd == -43)); // Quét máy dò Boss tiếp!
+}
+
+#[test]
+fn smart_detector_ordering_and_50ms_switch_pacing() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        use_detector_vip: true,
+        go_home_when_empty: false,
+        home_rescan_delay_ms: 8000,
+        selected_bosses_normal: vec!["Boss Thường".into()],
+        selected_bosses_vip: vec!["Boss VIP".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let w = BossWorld::new();
+
+    // Initial scan on both detectors
+    runner.tick(1000, &w.ctx(), &settings);
+    runner.on_event(
+        1050,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![dead_entry(0, 1, "Boss Thường")])),
+        &settings,
+    );
+    // 50ms pacing switches from normal (1296) to VIP (1728)
+    let switch_out = runner.tick(1100, &w.ctx(), &settings);
+    assert_eq!(switch_out.packets.len(), 1);
+    assert_eq!(switch_out.packets[0].cmd, -43);
+    assert_eq!(switch_out.packets[0].reader().read_i8().unwrap(), 0);
+    runner.on_event(
+        1150,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss VIP", vec![dead_entry(0, 1, "Boss VIP")])),
+        &settings,
+    );
+
+    // Boss VIP spawns earlier (t=2000 -> ready 17000) than Boss Thường (t=4000 -> ready 19000)
+    runner.on_event(
+        2000,
+        &w.ctx(),
+        AutoEvent::Info("BOSS Boss VIP vừa xuất hiện tại Map 1"),
+        &settings,
+    );
+    runner.on_event(
+        4000,
+        &w.ctx(),
+        AutoEvent::Info("BOSS Boss Thường vừa xuất hiện tại Map 2"),
+        &settings,
+    );
+
+    // When waking up at 16000 (lead 1000ms), must scan VIP detector (slot 1) FIRST!
+    let wake = runner.tick(16_000, &w.ctx(), &settings);
+    assert_eq!(wake.packets.len(), 1);
+    let mut r = wake.packets[0].reader();
+    let _action = r.read_i8().unwrap();
+    let _where = r.read_i8().unwrap();
+    let slot = r.read_i8().unwrap();
+    assert_eq!(slot, 1, "Phải ưu tiên quét máy dò VIP (slot 1) trước");
+}
+
+#[test]
+fn skips_go_home_capsule_when_upcoming_boss_within_15s_and_wakes_without_500ms_guard() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        go_home_when_empty: true,
+        home_rescan_delay_ms: 10_000,
+        boss_teleport_lead_ms: 1000,
+        selected_bosses_normal: vec!["Fide".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+
+    // Initial scan: dead -> goes home or stays if we set initial map=21; here start at map 21 for initial scan, then move to map 5
+    w.map_id = 21;
+    runner.tick(1000, &w.ctx(), &settings);
+    runner.on_event(
+        1050,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![dead_entry(0, 1, "Fide")])),
+        &settings,
+    );
+
+    // Move to map 5 (non-home) and Fide spawns at t=1100 (ready at 16100).
+    // Rescan at 14_800 -> TopList at 14_850 (1170ms left <= 15s, > 1000ms lead):
+    // MUST stay in map 5 (WaitAtHome) instead of entering GoHomeCapsule!
+    let mut w_field = BossWorld::new();
+    w_field.map_id = 5;
+    runner.on_event(
+        1100,
+        &w_field.ctx(),
+        AutoEvent::Info("BOSS Fide vừa xuất hiện tại Map 1"),
+        &settings,
+    );
+    runner.tick(14_800, &w_field.ctx(), &settings); // ScanBoss
+    let top_res = runner.on_event(
+        14_850,
+        &w_field.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![alive_entry(0, 1, "Fide")])),
+        &settings,
+    );
+    assert!(top_res.packets.is_empty());
+
+    // At 14_900: must NOT send Capsule (-43) to go home!
+    let stay_tick = runner.tick(14_900, &w_field.ctx(), &settings);
+    assert!(
+        stay_tick.packets.is_empty(),
+        "Boss sắp ra <=15s không được mở Capsule về nhà"
+    );
+
+    // At 15_050 (only 200ms after entering WaitAtHome at 14_850, < 500ms!), Fide hits 1000ms lead (16100 - 15050 = 1050? Wait: 16100 - 15100 = 1000!)
+    // At 15_100 (only 250ms after 14_850, < 500ms!): must wake up immediately without waiting 500ms!
+    let wake_fast = runner.tick(15_100, &w_field.ctx(), &settings);
+    assert_eq!(wake_fast.packets.len(), 1);
+    assert_eq!(wake_fast.packets[0].cmd, -43);
+}
+
+#[test]
+fn equal_power_skill_rotation_dx_dy_batch_move_and_close_range_fallback() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_pick: false,
+        selected_bosses_normal: vec!["Cooler".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills = vec![
+        SkillInfo {
+            skill_id: 10,
+            template_id: 0,
+            name: "Đấm gần".into(),
+            point: 7,
+            skill_type: 1,
+            mana_use_type: 0,
+            mana_use: 10,
+            cool_down: 300,
+            dx: 48,
+            dy: 40,
+        },
+        SkillInfo {
+            skill_id: 20,
+            template_id: 1,
+            name: "Kame xa".into(),
+            point: 7,
+            skill_type: 1,
+            mana_use_type: 0,
+            mana_use: 10,
+            cool_down: 600,
+            dx: 200,
+            dy: 100,
+        },
+    ];
+
+    runner.tick(1000, &w.ctx(), &settings);
+    runner.on_event(
+        1050,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![alive_entry(0, 1, "Cooler")])),
+        &settings,
+    );
+
+    // Boss spawns 120px away: within 85% of Kame (170px), outside Đấm gần (48px)
+    w.map_id = 33;
+    w.zone_id = 2;
+    w.x = 100;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -700,
+        clan_id: -1,
+        name: "Cooler".into(),
+        hp: 5_000_000,
+        hp_full: 5_000_000,
+        x: 220,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // Must pick Kame (skill 1) and attack immediately WITHOUT sending move (-7)!
+    let t1 = runner.tick(1200, &w.ctx(), &settings);
+    assert_eq!(t1.packets.len(), 2);
+    assert_eq!(t1.packets[0].cmd, 34);
+    assert_eq!(t1.packets[0].reader().read_i16().unwrap(), 1);
+    assert_eq!(t1.packets[1].cmd, -60);
+
+    // 60ms later (>= ATTACK_PACING_MS 50ms, >= MOVE_PACING_MS 60ms): Kame is on cooldown (600ms), Đấm gần (skill 0) is out of range!
+    // Must batch [Move(-7), SelectSkill(34 -> 0), Attack(-60)] in ONE tick!
+    let t2 = runner.tick(1260, &w.ctx(), &settings);
+    assert_eq!(t2.packets.len(), 3);
+    assert_eq!(t2.packets[0].cmd, -7);
+    assert_eq!(t2.packets[1].cmd, 34);
+    assert_eq!(t2.packets[1].reader().read_i16().unwrap(), 0);
+    assert_eq!(t2.packets[2].cmd, -60);
+
+    // Test 1000ms ranged no-damage fallback: reset runner at 120px distance with only Kame (dx=200)
+    let mut runner2 = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w2 = BossWorld::new();
+    w2.skills = vec![w.skills[1].clone()];
+    runner2.tick(1000, &w2.ctx(), &settings);
+    runner2.on_event(
+        1050,
+        &w2.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![alive_entry(0, 1, "Cooler")])),
+        &settings,
+    );
+    w2.map_id = 33;
+    w2.zone_id = 2;
+    w2.x = 100;
+    w2.y = 200;
+    w2.map_chars.push(w.map_chars[0].clone());
+
+    let r1 = runner2.tick(1200, &w2.ctx(), &settings);
+    assert!(!r1.packets.iter().any(|p| p.cmd == -7)); // first ranged attack without move
+    // After 1050ms with HP still unchanged -> force_close_range activates and sends move (-7) + attack (-60)!
+    let r2 = runner2.tick(2250, &w2.ctx(), &settings);
+    assert!(r2.packets.iter().any(|p| p.cmd == -7));
+    assert!(r2.packets.iter().any(|p| p.cmd == -60));
+}
+
+#[test]
+fn clean_ak_preserves_other_skills_and_type_pk_event_triggers_immediate_burst() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_attack_ak: true,
+        auto_pick: false,
+        selected_bosses_normal: vec!["Boss AK".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    // Skill 0 (fast probe, 400ms cd) & Skill 17 (700ms cd)
+    w.skills[0].cool_down = 400;
+    w.skills[1].cool_down = 700;
+
+    runner.tick(1000, &w.ctx(), &settings);
+    runner.on_event(
+        1050,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![alive_entry(0, 1, "Boss AK")])),
+        &settings,
+    );
+    w.map_id = 33;
+    w.zone_id = 2;
+    w.map_chars.push(MapCharEntry {
+        char_id: -801,
+        clan_id: -1,
+        name: "Boss AK".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 0,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // At 1200: AK fires fast probe (skill 0)
+    let ak1 = runner.tick(1200, &w.ctx(), &settings);
+    assert_eq!(ak1.packets.len(), 2);
+    assert_eq!(ak1.packets[0].cmd, 34);
+    assert_eq!(ak1.packets[0].reader().read_i16().unwrap(), 0);
+    assert_eq!(ak1.packets[1].cmd, -60);
+
+    // At 1260 (probe skill 0 is still on 400ms cooldown): AK MUST NOT burn skill 17!
+    let ak2 = runner.tick(1260, &w.ctx(), &settings);
+    assert!(ak2.packets.is_empty(), "AK không được đốt cooldown của skill khác khi thăm dò");
+
+    // At 1280 (only 20ms later, < ATTACK_PACING_MS from 1200? wait: 80ms from 1200, or test < 50ms at 1230!):
+    // Server flips type_pk = 5 at 1230 -> CharTypePkChanged clears last_attack_at and fires fresh skill 17 IMMEDIATELY!
+    w.map_chars[0].type_pk = 5;
+    let burst = runner.on_event(
+        1230,
+        &w.ctx(),
+        AutoEvent::CharTypePkChanged {
+            char_id: -801,
+            type_pk: 5,
+        },
+        &settings,
+    );
+    assert_eq!(burst.packets.len(), 2);
+    assert_eq!(burst.packets[0].cmd, 34);
+    assert_eq!(burst.packets[0].reader().read_i16().unwrap(), 17);
+    assert_eq!(burst.packets[1].cmd, -60);
+}
+
+#[test]
+fn fast_mode_picks_immediately_on_drop_and_keeps_500ms_grace_for_delayed_drops_without_skipping_player_id(
+) {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_pick: true,
+        verify_loot_pickup: true,
+        fast_hunt_mode: true,
+        selected_bosses_normal: vec!["Fide".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+
+    runner.tick(1000, &w.ctx(), &settings);
+    runner.on_event(
+        1050,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![alive_entry(0, 1, "Fide")])),
+        &settings,
+    );
+    w.map_id = 33;
+    w.zone_id = 2;
+    w.map_chars.push(MapCharEntry {
+        char_id: -850,
+        clan_id: -1,
+        name: "Fide".into(),
+        hp: 1000,
+        hp_full: 1000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    runner.tick(1100, &w.ctx(), &settings);
+
+    // Boss dies at t=1200 with NO drops yet -> enters LootItems and MUST wait full 500ms grace!
+    w.map_chars.clear();
+    let enter_loot = runner.tick(1200, &w.ctx(), &settings);
+    assert_eq!(enter_loot.san_boss_stats.unwrap().killed_count, 1);
+
+    // At 1450 (250ms) and 1650 (450ms): MUST stay in LootItems waiting for delayed drops!
+    let at_250 = runner.tick(1450, &w.ctx(), &settings);
+    assert!(at_250
+        .san_boss_stats
+        .unwrap()
+        .state_label
+        .contains("nhặt đồ"));
+    let at_450 = runner.tick(1650, &w.ctx(), &settings);
+    assert!(at_450
+        .san_boss_stats
+        .unwrap()
+        .state_label
+        .contains("nhặt đồ"));
+
+    // Delayed drop arrives at 1660 (460ms after death) with non-matching player_id (e.g. 9999) -> MUST NOT skip it!
+    // MapItemAdded triggers immediate pick (-20)!
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 22,
+        template_id: 1802,
+        x: 105,
+        y: 200,
+        player_id: 9999,
+    });
+    let pick_now = runner.on_event(
+        1660,
+        &w.ctx(),
+        AutoEvent::MapItemAdded { item_map_id: 22 },
+        &settings,
+    );
+    assert_eq!(pick_now.packets.len(), 1);
+    assert_eq!(pick_now.packets[0].cmd, -20);
+    assert_eq!(pick_now.packets[0].reader().read_i16().unwrap(), 22);
+
+    // If server rejects item 22 as another player's item, runner marks it rejected and moves on after verify!
+    runner.on_event(
+        1680,
+        &w.ctx(),
+        AutoEvent::Info("Vật phẩm của người khác"),
+        &settings,
+    );
+    let after_reject = runner.tick(1700, &w.ctx(), &settings);
+    assert!(after_reject.packets.is_empty());
+    let done = runner.tick(1960, &w.ctx(), &settings);
+    assert!(done
+        .san_boss_stats
+        .unwrap()
+        .state_label
+        .to_lowercase()
+        .contains("chuyển boss"));
+}
+
+#[test]
+fn classic_mode_toggle_restores_original_san_boss_behavior() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        use_detector_vip: true,
+        fast_hunt_mode: false,
+        go_home_when_empty: true,
+        home_rescan_delay_ms: 8000,
+        selected_bosses_normal: vec!["Fide".into()],
+        selected_bosses_vip: vec!["Broly".into()],
+        auto_pick: true,
+        verify_loot_pickup: true,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.map_id = 21; // at home for initial queue test
+
+    // 1. Classic detector order: normal (slot 0) -> 350ms pacing -> VIP (slot 1) even if VIP boss is soonest!
+    let s1 = runner.tick(1000, &w.ctx(), &settings);
+    assert_eq!(s1.packets.len(), 1);
+    runner.on_event(
+        1050,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![dead_entry(0, 1, "Fide")])),
+        &settings,
+    );
+    // At 1200 (150ms < 350ms): must NOT switch yet in classic mode!
+    assert!(runner.tick(1200, &w.ctx(), &settings).packets.is_empty());
+    // At 1410 (>= 350ms): switches to VIP detector (slot 1)
+    let s2 = runner.tick(1410, &w.ctx(), &settings);
+    assert_eq!(s2.packets.len(), 1);
+    runner.on_event(
+        1450,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss VIP", vec![dead_entry(0, 1, "Broly")])),
+        &settings,
+    );
+
+    // Broly spawns at 1500 (ready at 16500); move away from home and rescan at 9500
+    w.map_id = 5;
+    runner.on_event(
+        1500,
+        &w.ctx(),
+        AutoEvent::Info("BOSS Broly vừa xuất hiện tại Map 1"),
+        &settings,
+    );
+    // In classic mode, WaitAtHome transitions to ScanBoss on tick 9500 (no packet), then tick 9520 uses slot 0 (normal 1296 first!)
+    let wake_classic = runner.tick(9500, &w.ctx(), &settings);
+    assert!(wake_classic.packets.is_empty());
+    let scan_n = runner.tick(9520, &w.ctx(), &settings);
+    assert_eq!(scan_n.packets.len(), 1);
+    let mut r_n = scan_n.packets[0].reader();
+    let _ = r_n.read_i8().unwrap();
+    let _ = r_n.read_i8().unwrap();
+    assert_eq!(r_n.read_i8().unwrap(), 0);
+    runner.on_event(
+        9550,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![dead_entry(0, 1, "Fide")])),
+        &settings,
+    );
+    // Wait 350ms -> slot 1 VIP
+    runner.tick(9910, &w.ctx(), &settings);
+    runner.on_event(
+        9950,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss VIP", vec![alive_entry(0, 1, "Broly")])),
+        &settings,
+    );
+    // Classic mode MUST still enter GoHomeCapsule even though Broly unlocks in < 15s (at 16500)!
+    let cap_out = runner.tick(9960, &w.ctx(), &settings);
+    assert_eq!(cap_out.packets.len(), 1);
+    assert_eq!(cap_out.packets[0].cmd, -43);
+
+    // Complete going home right before Broly lead (15500), then test classic WaitAtHome 500ms guard
+    w.map_id = 21;
+    runner.tick(15_400, &w.ctx(), &settings); // WaitCapsuleHome -> WaitAtHome (state_entered_at = 15_400)
+    // At 15_600 (200ms < 500ms guard): Broly is already ready (16500 - 15600 <= 1000), but classic WaitAtHome enforces 500ms guard!
+    assert!(runner.tick(15_600, &w.ctx(), &settings).packets.is_empty());
+    // At 15_910 (510ms >= 500ms): enters ScanBoss, then 15_920 sends detector!
+    runner.tick(15_910, &w.ctx(), &settings);
+    let scan_after_guard = runner.tick(15_920, &w.ctx(), &settings);
+    assert_eq!(scan_after_guard.packets.len(), 1);
+
+    // Test classic combat + loot in a fresh classic runner
+    let mut settings2 = ToolSettings::default();
+    settings2.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        fast_hunt_mode: false,
+        auto_pick: true,
+        verify_loot_pickup: true,
+        selected_bosses_normal: vec!["Cooler".into()],
+        ..Default::default()
+    };
+    let mut r2 = AutoRunner::new(AutoKind::AutoSanBoss, &settings2).unwrap();
+    let mut w2 = BossWorld::new();
+    w2.skills = vec![
+        SkillInfo {
+            skill_id: 10,
+            template_id: 0,
+            name: "Đấm".into(),
+            point: 7,
+            skill_type: 1,
+            mana_use_type: 0,
+            mana_use: 10,
+            cool_down: 300,
+            dx: 48,
+            dy: 40,
+        },
+        SkillInfo {
+            skill_id: 20,
+            template_id: 1,
+            name: "Kame".into(),
+            point: 7,
+            skill_type: 1,
+            mana_use_type: 0,
+            mana_use: 10,
+            cool_down: 900,
+            dx: 200,
+            dy: 100,
+        },
+    ];
+    r2.tick(1000, &w2.ctx(), &settings2);
+    r2.on_event(
+        1050,
+        &w2.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![alive_entry(0, 1, "Cooler")])),
+        &settings2,
+    );
+    w2.map_id = 33;
+    w2.zone_id = 2;
+    w2.x = 100;
+    w2.y = 200;
+    w2.map_chars.push(MapCharEntry {
+        char_id: -700,
+        clan_id: -1,
+        name: "Cooler".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 220, // > 48px away
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // Classic mode ignores MapCharAdded event
+    let ev_add = r2.on_event(
+        1100,
+        &w2.ctx(),
+        AutoEvent::MapCharAdded { char_id: -700 },
+        &settings2,
+    );
+    assert!(ev_add.packets.is_empty());
+
+    // Classic WaitArriveBoss transitions to FightBoss WITHOUT attacking on arrival tick!
+    let arrive = r2.tick(1150, &w2.ctx(), &settings2);
+    assert!(arrive.packets.is_empty());
+
+    // Classic FightBoss checks 48px distance, sends ONLY move (-7) and returns false (no attack in same tick)!
+    let mv_only = r2.tick(1200, &w2.ctx(), &settings2);
+    assert_eq!(mv_only.packets.len(), 1);
+    assert_eq!(mv_only.packets[0].cmd, -7);
+
+    // Once within 48px, classic pick_best_skill_classic chooses longest cooldown (skill 1, 900ms)!
+    w2.x = 210;
+    let atk = r2.tick(1350, &w2.ctx(), &settings2);
+    assert_eq!(atk.packets.len(), 2);
+    assert_eq!(atk.packets[0].cmd, 34);
+    assert_eq!(atk.packets[0].reader().read_i16().unwrap(), 1);
+    assert_eq!(atk.packets[1].cmd, -60);
+
+    // Classic ignores MapCharGone event
+    w2.map_chars.clear();
+    w2.item_maps.push(MapItemEntry {
+        item_map_id: 55,
+        template_id: 1802,
+        x: 210,
+        y: 200,
+        player_id: -1,
+    });
+    assert!(r2
+        .on_event(
+            1400,
+            &w2.ctx(),
+            AutoEvent::MapCharGone { char_id: -700 },
+            &settings2
+        )
+        .packets
+        .is_empty());
+
+    // Boss kill via tick enters LootItems at 1450; even with item present, classic waits full 500ms drop grace!
+    r2.tick(1450, &w2.ctx(), &settings2);
+    assert!(r2.tick(1600, &w2.ctx(), &settings2).packets.is_empty());
+    assert!(r2
+        .on_event(
+            1650,
+            &w2.ctx(),
+            AutoEvent::MapItemAdded { item_map_id: 55 },
+            &settings2
+        )
+        .packets
+        .is_empty());
+    let classic_pick = r2.tick(1960, &w2.ctx(), &settings2);
+    assert_eq!(classic_pick.packets.len(), 1);
+    assert_eq!(classic_pick.packets[0].cmd, -20);
+}
+
+#[test]
+fn event_driven_map_char_added_and_gone_transition_immediately() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        auto_pick: false,
+        delay_switch_boss_ms: 50,
+        selected_bosses_normal: vec!["Cell".into()],
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+
+    runner.tick(1000, &w.ctx(), &settings);
+    runner.on_event(
+        1050,
+        &w.ctx(),
+        AutoEvent::TopList(&boss_top("Boss", vec![alive_entry(0, 1, "Cell")])),
+        &settings,
+    );
+
+    w.map_id = 35;
+    w.zone_id = 1;
+    runner.prepare_map_change(&w.ctx());
+    w.map_chars.push(MapCharEntry {
+        char_id: -990,
+        clan_id: -1,
+        name: "Cell".into(),
+        hp: 100_000,
+        hp_full: 100_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // MapCharAdded immediately enters FightBoss and attacks!
+    let add_out = runner.on_event(
+        1100,
+        &w.ctx(),
+        AutoEvent::MapCharAdded { char_id: -990 },
+        &settings,
+    );
+    assert!(add_out.packets.iter().any(|p| p.cmd == -60));
+
+    // Boss removed -> MapCharGone immediately counts kill and moves to DelayNextBoss
+    w.map_chars.clear();
+    let gone_out = runner.on_event(
+        1200,
+        &w.ctx(),
+        AutoEvent::MapCharGone { char_id: -990 },
+        &settings,
+    );
+    let stats = gone_out.san_boss_stats.unwrap();
+    assert_eq!(stats.killed_count, 1);
+    assert!(stats.state_label.to_lowercase().contains("chuyển boss"));
 }

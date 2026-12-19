@@ -10,7 +10,7 @@ use nro_autos::{
 use nro_protocol::{
     ActiveItemTime, BagItem, CapsuleDestination, ClientInputPacket, MapCharEntry, MapItemEntry,
     MapMobEntry, MapWaypointEntry, NpcEntry, NpcMenuPacket, ShopPacket, SkillInfo, TopBossEntry,
-    TradeEvent, ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC,
+    TradeEvent, ZoneInfo, ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC,
 };
 use serde::{Deserialize, Serialize};
 
@@ -169,6 +169,13 @@ impl BagState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct TradeDeath {
+    pub(crate) seq: u64,
+    pub(crate) map_name: String,
+    pub(crate) zone_id: i8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountSnapshot {
     pub account_id: String,
@@ -204,6 +211,10 @@ pub struct AccountSnapshot {
 
     pub bag: BagState,
     pub auto_status: AutoRunStatus,
+    #[serde(skip)]
+    pub auto_restart_generation: u64,
+    #[serde(skip)]
+    pub auto_restart_record: Option<nro_autos::AutoKind>,
     #[serde(default)]
     pub gender: i8,
     #[serde(default)]
@@ -252,6 +263,16 @@ pub struct AccountSnapshot {
     #[serde(skip)]
     pub(crate) death_recovery: crate::death_recovery::DeathRecovery,
     #[serde(skip)]
+    pub(crate) death_seq: u64,
+    #[serde(skip)]
+    pub(crate) recent_deaths: VecDeque<TradeDeath>,
+    #[serde(skip)]
+    pub(crate) trade_map_seq: u64,
+    #[serde(skip)]
+    pub(crate) zone_list_seq: u64,
+    #[serde(skip)]
+    pub(crate) last_zone_list: Option<Vec<ZoneInfo>>,
+    #[serde(skip)]
     pub trade_event_seq: u64,
     #[serde(skip)]
     pub last_trade_event: Option<TradeEvent>,
@@ -269,6 +290,25 @@ pub struct AccountSnapshot {
     pub(crate) pending_dragon_cooldown_secs: Option<u64>,
     #[serde(skip)]
     pub(crate) pending_dragon_wish: Option<DragonWishCompleted>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoRestartPolicy {
+    Resume,
+    Review,
+}
+
+pub fn restart_policy(settings: &ToolSettings, kind: nro_autos::AutoKind) -> AutoRestartPolicy {
+    // Only automatic combat with no configured timer items or discard can safely
+    // start a fresh runner; other runners can repeat spending or reset quotas.
+    if kind == nro_autos::AutoKind::AutoFarmQuai
+        && !settings.auto_farm_quai.item_auto_enabled
+        && !settings.auto_discard.enabled
+    {
+        AutoRestartPolicy::Resume
+    } else {
+        AutoRestartPolicy::Review
+    }
 }
 
 impl AccountSnapshot {
@@ -309,6 +349,8 @@ impl AccountSnapshot {
             luong_khoa: 0,
             bag: BagState::default(),
             auto_status: AutoRunStatus::Idle,
+            auto_restart_generation: 0,
+            auto_restart_record: None,
             gender: 0,
             owned_skill_ids: Vec::new(),
             skills: Vec::new(),
@@ -334,6 +376,11 @@ impl AccountSnapshot {
             death_recovery: Default::default(),
             auto_recovery: Default::default(),
             coupon_refill_retry_at: 0,
+            death_seq: 0,
+            recent_deaths: VecDeque::new(),
+            trade_map_seq: 0,
+            zone_list_seq: 0,
+            last_zone_list: None,
             trade_event_seq: 0,
             last_trade_event: None,
             info_seq: 0,
@@ -344,6 +391,25 @@ impl AccountSnapshot {
             pending_dragon_cooldown_secs: None,
             pending_dragon_wish: None,
         }
+    }
+
+    pub(crate) fn set_dead(&mut self, is_dead: bool) {
+        if is_dead && !self.is_dead {
+            self.death_seq = self.death_seq.saturating_add(1);
+            if self.recent_deaths.len() >= 16 {
+                self.recent_deaths.pop_front();
+            }
+            self.recent_deaths.push_back(TradeDeath {
+                seq: self.death_seq,
+                map_name: self.map_name.clone(),
+                zone_id: self.zone_id,
+            });
+        }
+        self.is_dead = is_dead;
+    }
+
+    pub fn restart_policy(&self, kind: nro_autos::AutoKind) -> AutoRestartPolicy {
+        restart_policy(&self.settings, kind)
     }
 
     pub fn active_auto_kind(&self) -> nro_autos::AutoKind {

@@ -19,6 +19,17 @@ const PROBE_RETRY_INTERVAL_MS: u64 = 2_000;
 const MAX_PROBE_RETRIES: u8 = 3;
 const WISH_COMPLETE_TIMEOUT_MS: u64 = 4_000;
 const MAX_WISH_PAGE_FLIPS: u8 = 3;
+const CALIBRATE_WINDOW_START_MS: u64 = 5_500;
+const PREOPEN_WINDOW_MS: u64 = 1_800;
+const PREOPEN_STOP_MS: u64 = 400;
+const CALIBRATE_INTERVAL_MS: u64 = 200;
+const SNIPER_LEAD_MS: u64 = 25;
+const BURST_CAP_MS: u64 = 35;
+const BURST_MIN_SPACING_MS: u64 = 25;
+const MAX_IN_FLIGHT_PIPELINE: u8 = 2;
+const PIPELINE_DECAY_MS: u64 = 350;
+const PREOPEN_TIMEOUT_MS: u64 = 1_000;
+const DEFAULT_RTT_MS: u64 = 40;
 
 #[derive(Debug, Clone)]
 enum Phase {
@@ -69,6 +80,17 @@ pub struct RongThanRunner {
     success_count: u64,
     state_label: String,
     seen_other_summon_during_spam: bool,
+    cached_summon_menu: Option<(i16, i8)>,
+    ewma_rtt_ms: Option<u64>,
+    last_probe_sent_at: Option<u64>,
+    last_reported_secs: Option<u64>,
+    calibrated_ready_at_ms: Option<u64>,
+    edge_locked: bool,
+    awaiting_preopen_menu: bool,
+    preopen_sent_at: Option<u64>,
+    preopened_summon_menu: Option<(i16, i8, u64)>,
+    pipelined_confirms_pending: u8,
+    last_pipeline_sent_at: Option<u64>,
 }
 
 impl RongThanRunner {
@@ -87,6 +109,17 @@ impl RongThanRunner {
             success_count: 0,
             state_label: "Khởi tạo".to_string(),
             seen_other_summon_during_spam: false,
+            cached_summon_menu: None,
+            ewma_rtt_ms: None,
+            last_probe_sent_at: None,
+            last_reported_secs: None,
+            calibrated_ready_at_ms: None,
+            edge_locked: false,
+            awaiting_preopen_menu: false,
+            preopen_sent_at: None,
+            preopened_summon_menu: None,
+            pipelined_confirms_pending: 0,
+            last_pipeline_sent_at: None,
         }
     }
 
@@ -96,6 +129,8 @@ impl RongThanRunner {
         if map_changed {
             self.xmap = XmapNavigator::new(cfg.target_map_id);
             self.zone_checked = false;
+            self.cached_summon_menu = None;
+            self.reset_cycle_timing();
             if matches!(self.phase, Phase::Travel) {
                 self.phase = Phase::Idle;
             }
@@ -111,6 +146,18 @@ impl RongThanRunner {
         self.spam_count = 0;
     }
 
+    fn reset_cycle_timing(&mut self) {
+        self.last_probe_sent_at = None;
+        self.last_reported_secs = None;
+        self.calibrated_ready_at_ms = None;
+        self.edge_locked = false;
+        self.awaiting_preopen_menu = false;
+        self.preopen_sent_at = None;
+        self.preopened_summon_menu = None;
+        self.pipelined_confirms_pending = 0;
+        self.last_pipeline_sent_at = None;
+    }
+
     /// Chuẩn bị trước khi worker ngắt kết nối đi ngủ chờ hồi chiêu Rồng Thần.
     pub fn prepare_dragon_sleep(&mut self) {
         self.xmap = XmapNavigator::new(self.cfg.target_map_id);
@@ -122,6 +169,7 @@ impl RongThanRunner {
         self.spam_count = 0;
         self.resume_into_spam = true;
         self.seen_other_summon_during_spam = false;
+        self.reset_cycle_timing();
         self.state_label = "Đang ngủ chờ hết thời gian gọi Rồng".to_string();
     }
 
@@ -135,6 +183,7 @@ impl RongThanRunner {
         self.spam_last_use_at = None;
         self.spam_count = 0;
         self.seen_other_summon_during_spam = false;
+        self.reset_cycle_timing();
         self.state_label = "Đang kết nối lại...".to_string();
     }
 
@@ -282,6 +331,129 @@ impl RongThanRunner {
         self.tick_probe(now, ctx)
     }
 
+    fn estimated_one_way_ms(&self) -> u64 {
+        (self.ewma_rtt_ms.unwrap_or(DEFAULT_RTT_MS) / 2).max(2)
+    }
+
+    fn record_rtt_sample(&mut self, now: u64) {
+        let Some(sent) = self.last_probe_sent_at else {
+            return;
+        };
+        let sample = now.saturating_sub(sent);
+        if (4..=2_000).contains(&sample) {
+            let clamped = sample.clamp(4, 600);
+            self.ewma_rtt_ms = Some(match self.ewma_rtt_ms {
+                Some(prev) => ((prev * 3) + clamped) / 4,
+                None => clamped,
+            });
+        }
+    }
+
+    fn golden_fire_at_ms(&self) -> Option<u64> {
+        self.calibrated_ready_at_ms
+            .map(|t0| t0.saturating_sub(self.estimated_one_way_ms() + SNIPER_LEAD_MS))
+    }
+
+    fn in_golden_window(&self, now: u64) -> bool {
+        self.golden_fire_at_ms().is_some_and(|fire_at| now >= fire_at)
+    }
+
+    fn decay_stale_in_flight(&mut self, now: u64) {
+        if self.pipelined_confirms_pending > 0
+            && self
+                .last_pipeline_sent_at
+                .is_some_and(|t| now.saturating_sub(t) >= PIPELINE_DECAY_MS)
+        {
+            self.pipelined_confirms_pending = 0;
+        }
+        if self.awaiting_preopen_menu
+            && self
+                .preopen_sent_at
+                .is_some_and(|t| now.saturating_sub(t) >= PREOPEN_TIMEOUT_MS)
+        {
+            self.awaiting_preopen_menu = false;
+            self.preopen_sent_at = None;
+        }
+    }
+
+    fn build_summon_packets(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        allow_pipeline: bool,
+    ) -> Result<Vec<Message>, AutoTickOutput> {
+        let Some(use_pkt) = ctx.use_item(i32::from(ITEM_ID_NGOC_RONG_1_SAO)) else {
+            return Err(self.stopped_output("Hết Ngọc Rồng 1 sao (ID 14) khi đang spam"));
+        };
+        if allow_pipeline {
+            if let Some((npc_id, idx)) = self.cached_summon_menu {
+                self.pipelined_confirms_pending = self.pipelined_confirms_pending.saturating_add(1);
+                self.last_pipeline_sent_at = Some(now);
+                return Ok(vec![use_pkt, build_confirm_menu(npc_id, idx)]);
+            }
+        }
+        Ok(vec![use_pkt])
+    }
+
+    fn fire_burst_shot(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        min_spacing_ms: u64,
+    ) -> Option<AutoTickOutput> {
+        self.decay_stale_in_flight(now);
+        if self
+            .spam_last_use_at
+            .is_some_and(|last| now.saturating_sub(last) < min_spacing_ms)
+        {
+            return None;
+        }
+        let started_at = self.spam_started_at.unwrap_or(now);
+
+        if let Some((npc_id, idx, _)) = self.preopened_summon_menu.take() {
+            self.last_probe_sent_at = Some(now);
+            self.spam_last_use_at = Some(now);
+            self.spam_count += 1;
+            self.phase = Phase::Spamming {
+                started_at,
+                last_use_at: Some(now),
+            };
+            self.state_label = format!(
+                "Bắn tỉa Rồng (0.5 RTT, RTT ~{}ms · #{})...",
+                self.ewma_rtt_ms.unwrap_or(DEFAULT_RTT_MS),
+                self.spam_count
+            );
+            return Some(self.running_output(
+                &self.state_label,
+                vec![build_confirm_menu(npc_id, idx)],
+                None,
+            ));
+        }
+
+        if self.pipelined_confirms_pending >= MAX_IN_FLIGHT_PIPELINE {
+            return None;
+        }
+
+        let pkts = match self.build_summon_packets(now, ctx, true) {
+            Ok(p) => p,
+            Err(stop_out) => return Some(stop_out),
+        };
+        let is_pipelined = pkts.len() > 1;
+        self.last_probe_sent_at = Some(now);
+        self.spam_last_use_at = Some(now);
+        self.spam_count += 1;
+        self.phase = Phase::Spamming {
+            started_at,
+            last_use_at: Some(now),
+        };
+        self.state_label = if is_pipelined {
+            format!("Burst pipeline NR 1s (lần #{})...", self.spam_count)
+        } else {
+            format!("Đang spam NR 1s (lần #{})...", self.spam_count)
+        };
+        Some(self.running_output(&self.state_label, pkts, None))
+    }
+
     fn tick_probe(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
         if let Err(wait_or_stop) = self.check_dragon_balls(now, ctx) {
             return wait_or_stop;
@@ -289,6 +461,7 @@ impl RongThanRunner {
         let Some(pkt) = ctx.use_item(i32::from(ITEM_ID_NGOC_RONG_1_SAO)) else {
             return self.stopped_output("Không tìm thấy Ngọc Rồng 1 sao (ID 14) trong hành trang");
         };
+        self.last_probe_sent_at = Some(now);
         self.phase = Phase::ProbeWait {
             sent_at: now,
             retries: 0,
@@ -320,6 +493,7 @@ impl RongThanRunner {
         if now.saturating_sub(started_at) >= self.spam_timeout_ms() {
             self.spam_started_at = None;
             self.spam_last_use_at = None;
+            self.reset_cycle_timing();
             self.phase = Phase::Probe;
             self.state_label = "Hết thời gian spam, đang kiểm tra lại hồi chiêu...".to_string();
             return self.running_output(
@@ -332,25 +506,119 @@ impl RongThanRunner {
             );
         }
 
-        let delay = self.spam_delay_ms();
-        if last_use_at.is_some_and(|last| now.saturating_sub(last) < delay) {
+        self.decay_stale_in_flight(now);
+
+        let Some(t_zero) = self.calibrated_ready_at_ms else {
+            let delay = self.spam_delay_ms();
+            if last_use_at.is_some_and(|last| now.saturating_sub(last) < delay) {
+                return self.running_output(&self.state_label, vec![], None);
+            }
+            if last_use_at.is_some() && self.pipelined_confirms_pending >= MAX_IN_FLIGHT_PIPELINE {
+                return self.running_output(&self.state_label, vec![], None);
+            }
+            let allow_pipeline = last_use_at.is_some();
+            let pkts = match self.build_summon_packets(now, ctx, allow_pipeline) {
+                Ok(p) => p,
+                Err(stop_out) => return stop_out,
+            };
+            self.last_probe_sent_at = Some(now);
+            self.spam_last_use_at = Some(now);
+            self.spam_count += 1;
+            self.phase = Phase::Spamming {
+                started_at,
+                last_use_at: Some(now),
+            };
+            self.state_label = format!(
+                "Đang spam NR 1s ({delay}ms · lần #{})...",
+                self.spam_count
+            );
+            return self.running_output(&self.state_label, pkts, None);
+        };
+
+        let fire_at = self.golden_fire_at_ms().unwrap_or(t_zero);
+        if now >= fire_at {
+            let burst_delay = self
+                .spam_delay_ms()
+                .min(BURST_CAP_MS)
+                .max(BURST_MIN_SPACING_MS);
+            if let Some(out) = self.fire_burst_shot(now, ctx, burst_delay) {
+                return out;
+            }
             return self.running_output(&self.state_label, vec![], None);
         }
 
-        let Some(pkt) = ctx.use_item(i32::from(ITEM_ID_NGOC_RONG_1_SAO)) else {
-            return self.stopped_output("Hết Ngọc Rồng 1 sao (ID 14) khi đang spam");
+        let rem_to_zero = t_zero.saturating_sub(now);
+        if rem_to_zero > PREOPEN_STOP_MS && rem_to_zero <= PREOPEN_WINDOW_MS {
+            if self.cached_summon_menu.is_some()
+                && self.preopened_summon_menu.is_none()
+                && !self.awaiting_preopen_menu
+            {
+                let Some(use_pkt) = ctx.use_item(i32::from(ITEM_ID_NGOC_RONG_1_SAO)) else {
+                    return self.stopped_output("Hết Ngọc Rồng 1 sao (ID 14) khi chuẩn bị mở menu");
+                };
+                self.awaiting_preopen_menu = true;
+                self.preopen_sent_at = Some(now);
+                self.last_probe_sent_at = Some(now);
+                self.spam_last_use_at = Some(now);
+                self.spam_count += 1;
+                self.phase = Phase::Spamming {
+                    started_at,
+                    last_use_at: Some(now),
+                };
+                self.state_label = "Mở sẵn menu Rồng chuẩn bị bắn tỉa...".to_string();
+                return self.running_output(&self.state_label, vec![use_pkt], None);
+            }
+            if self.preopened_summon_menu.is_some() {
+                self.state_label = format!(
+                    "Đã mở sẵn menu Rồng -> chờ bắn tỉa (RTT ~{}ms)...",
+                    self.ewma_rtt_ms.unwrap_or(DEFAULT_RTT_MS)
+                );
+            }
+            return self.running_output(&self.state_label, vec![], None);
+        }
+
+        if !self.edge_locked
+            && rem_to_zero <= CALIBRATE_WINDOW_START_MS
+            && rem_to_zero > PREOPEN_WINDOW_MS
+        {
+            if self.pipelined_confirms_pending < 1
+                && self
+                    .spam_last_use_at
+                    .is_none_or(|last| now.saturating_sub(last) >= CALIBRATE_INTERVAL_MS)
+            {
+                let pkts = match self.build_summon_packets(now, ctx, true) {
+                    Ok(p) => p,
+                    Err(stop_out) => return stop_out,
+                };
+                self.last_probe_sent_at = Some(now);
+                self.spam_last_use_at = Some(now);
+                self.spam_count += 1;
+                self.phase = Phase::Spamming {
+                    started_at,
+                    last_use_at: Some(now),
+                };
+                self.state_label = format!(
+                    "Hiệu chỉnh đồng hồ Rồng (còn ~{}s, RTT ~{}ms)...",
+                    rem_to_zero.div_ceil(1000),
+                    self.ewma_rtt_ms.unwrap_or(DEFAULT_RTT_MS)
+                );
+                return self.running_output(&self.state_label, pkts, None);
+            }
+            return self.running_output(&self.state_label, vec![], None);
+        }
+
+        self.state_label = if self.edge_locked {
+            format!(
+                "Đã khóa mốc giờ Rồng (còn ~{}s) -> chờ mở sẵn menu...",
+                rem_to_zero.div_ceil(1000)
+            )
+        } else {
+            format!(
+                "Chờ hiệu chỉnh đồng hồ Rồng (còn ~{}s)...",
+                rem_to_zero.div_ceil(1000)
+            )
         };
-        self.spam_last_use_at = Some(now);
-        self.spam_count += 1;
-        self.phase = Phase::Spamming {
-            started_at,
-            last_use_at: Some(now),
-        };
-        self.state_label = format!(
-            "Đang spam NR 1s ({delay}ms · lần #{})...",
-            self.spam_count
-        );
-        self.running_output(&self.state_label, vec![pkt], None)
+        self.running_output(&self.state_label, vec![], None)
     }
 
     fn complete_wish(
@@ -380,6 +648,7 @@ impl RongThanRunner {
             return out;
         }
 
+        self.reset_cycle_timing();
         let delay = self.post_wish_delay_ms();
         self.phase = Phase::PostWishDelay {
             until: now.saturating_add(delay),
@@ -454,6 +723,7 @@ impl RongThanRunner {
                     let Some(pkt) = ctx.use_item(i32::from(ITEM_ID_NGOC_RONG_1_SAO)) else {
                         return self.stopped_output("Thiếu Ngọc Rồng 1 sao (ID 14)");
                     };
+                    self.last_probe_sent_at = Some(now);
                     self.phase = Phase::ProbeWait {
                         sent_at: now,
                         retries: retries + 1,
@@ -501,6 +771,7 @@ impl RongThanRunner {
                     );
                 }
                 if now.saturating_sub(sent_at) >= WISH_COMPLETE_TIMEOUT_MS {
+                    self.reset_cycle_timing();
                     let delay = self.post_wish_delay_ms();
                     self.phase = Phase::PostWishDelay {
                         until: now.saturating_add(delay),
@@ -614,21 +885,43 @@ impl RongThanRunner {
         if is_summon_menu {
             let chosen = opt_keys
                 .iter()
-                .position(|k| !is_cancel_option(k) && k.contains("goi rong than 1 sao"))
+                .position(|k| !is_dragon_cancel_option(k) && k.contains("goi rong than 1 sao"))
                 .or_else(|| {
-                    opt_keys
-                        .iter()
-                        .position(|k| !is_cancel_option(k) && k.contains("goi") && k.contains("1 sao"))
+                    opt_keys.iter().position(|k| {
+                        !is_dragon_cancel_option(k) && k.contains("goi") && k.contains("1 sao")
+                    })
                 })
                 .or_else(|| {
                     (opt_keys.len() >= 2
-                        && !is_cancel_option(&opt_keys[1])
+                        && !is_dragon_cancel_option(&opt_keys[1])
                         && !opt_keys[1].contains("huong dan"))
                     .then_some(1)
                 });
             if let Some(idx) = chosen {
+                self.cached_summon_menu = Some((menu.npc_id, idx as i8));
+                self.record_rtt_sample(now);
+
+                if self.pipelined_confirms_pending > 0 {
+                    self.pipelined_confirms_pending -= 1;
+                    return self.running_output(&self.state_label, vec![], None);
+                }
+
+                if self.awaiting_preopen_menu {
+                    self.awaiting_preopen_menu = false;
+                    self.preopen_sent_at = None;
+                    if !self.in_golden_window(now) {
+                        self.preopened_summon_menu = Some((menu.npc_id, idx as i8, now));
+                        self.state_label = format!(
+                            "Đã mở sẵn menu Rồng -> chờ bắn tỉa (RTT ~{}ms)...",
+                            self.ewma_rtt_ms.unwrap_or(DEFAULT_RTT_MS)
+                        );
+                        return self.running_output(&self.state_label, vec![], None);
+                    }
+                }
+
                 let is_spamming = matches!(self.phase, Phase::Spamming { .. })
                     || self.spam_started_at.is_some();
+                self.last_probe_sent_at = Some(now);
                 if is_spamming {
                     let started_at = self.spam_started_at.unwrap_or(now);
                     self.phase = Phase::Spamming {
@@ -667,13 +960,19 @@ impl RongThanRunner {
             || say_key.contains("chac chan")
             || (matches!(self.phase, Phase::WaitConfirmMenu { .. }) && !has_other_wish_opt);
 
-        // 3. Panel xác nhận cuối: "Ngươi có chắc muốn ước?" -> chọn index 0 ("+20 Khí Vận" / điều ước đã chọn)
+        // 3. Panel xác nhận cuối: kiểm tra khớp đúng điều ước đã cấu hình; nếu sai thì bấm Từ chối
         if is_confirm_menu {
             let chosen = opt_keys
                 .iter()
-                .position(|k| !is_cancel_option(k) && self.cfg.wish.matches_option(k))
-                .or_else(|| (!is_cancel_option(&opt_keys[0])).then_some(0));
+                .position(|k| !is_dragon_cancel_option(k) && self.cfg.wish.matches_option(k))
+                .or_else(|| {
+                    (matches!(self.phase, Phase::WaitConfirmMenu { .. })
+                        && !is_dragon_cancel_option(&opt_keys[0])
+                        && (opt_keys[0].contains("dong y") || opt_keys[0].contains("xac nhan")))
+                    .then_some(0)
+                });
             if let Some(idx) = chosen {
+                self.reset_cycle_timing();
                 let nr1_before = ctx.count(i32::from(ITEM_ID_NGOC_RONG_1_SAO));
                 self.phase = Phase::WaitWishComplete {
                     sent_at: now,
@@ -689,6 +988,23 @@ impl RongThanRunner {
                     )),
                 );
             }
+            self.phase = Phase::WaitWishMenu {
+                sent_at: now,
+                page_flips: 0,
+            };
+            self.state_label = "Phát hiện bảng xác nhận sai điều ước -> hủy...".to_string();
+            if let Some(cancel_idx) = opt_keys.iter().position(|k| is_dragon_cancel_option(k)) {
+                return self.running_output(
+                    "Từ chối điều ước sai",
+                    vec![build_confirm_menu(menu.npc_id, cancel_idx as i8)],
+                    Some("Phát hiện bảng xác nhận sai điều ước -> tự bấm Từ chối để tránh ước nhầm.".into()),
+                );
+            }
+            return self.running_output(
+                "Bỏ qua xác nhận sai điều ước",
+                vec![],
+                Some("Phát hiện bảng xác nhận sai điều ước và không thấy nút Từ chối -> bỏ qua.".into()),
+            );
         }
 
         // 2. Panel A / Panel B chọn điều ước hoặc bấm "Điều ước khác"
@@ -700,9 +1016,10 @@ impl RongThanRunner {
         if is_wish_panel {
             self.spam_started_at = None;
             self.spam_last_use_at = None;
+            self.reset_cycle_timing();
             if let Some(idx) = opt_keys
                 .iter()
-                .position(|k| !is_cancel_option(k) && self.cfg.wish.matches_option(k))
+                .position(|k| !is_dragon_cancel_option(k) && self.cfg.wish.matches_option(k))
             {
                 self.phase = Phase::WaitConfirmMenu { sent_at: now };
                 self.state_label = format!("Đã chọn '{}' -> chờ xác nhận...", menu.options[idx]);
@@ -759,6 +1076,7 @@ impl RongThanRunner {
                 if matches!(self.phase, Phase::Spamming { .. }) || self.spam_started_at.is_some() {
                     self.spam_started_at = None;
                     self.spam_last_use_at = None;
+                    self.reset_cycle_timing();
                     self.phase = Phase::WaitWishMenu {
                         sent_at: now,
                         page_flips: 0,
@@ -780,9 +1098,24 @@ impl RongThanRunner {
             } if *char_id != ctx.char_id => {
                 if matches!(self.phase, Phase::Spamming { .. }) {
                     self.seen_other_summon_during_spam = true;
+                    let can_probe = self.pipelined_confirms_pending == 0
+                        && (self.calibrated_ready_at_ms.is_some()
+                            || self
+                                .spam_last_use_at
+                                .is_none_or(|t| now.saturating_sub(t) >= BURST_MIN_SPACING_MS));
+                    self.reset_cycle_timing();
+                    let mut pkts = Vec::new();
+                    if can_probe {
+                        if let Ok(p) = self.build_summon_packets(now, ctx, true) {
+                            self.last_probe_sent_at = Some(now);
+                            self.spam_last_use_at = Some(now);
+                            self.spam_count += 1;
+                            pkts = p;
+                        }
+                    }
                     return self.running_output(
                         &self.state_label,
-                        vec![],
+                        pkts,
                         Some(format!(
                             "Người chơi khác (#{char_id}) vừa gọi Rồng tại M{map_id} K{zone_id}; chờ kiểm tra hồi chiêu mới."
                         )),
@@ -818,6 +1151,10 @@ impl RongThanRunner {
         }
 
         if let Some(secs) = parse_dragon_cooldown_secs(raw_text) {
+            self.record_rtt_sample(now);
+            if self.pipelined_confirms_pending > 0 {
+                self.pipelined_confirms_pending -= 1;
+            }
             let pre_login = self.pre_login_secs();
             let in_spam = matches!(self.phase, Phase::Spamming { .. })
                 || (matches!(self.phase, Phase::WaitWishMenu { page_flips: 0, .. })
@@ -832,6 +1169,7 @@ impl RongThanRunner {
                     self.spam_started_at = None;
                     self.spam_last_use_at = None;
                     self.resume_into_spam = true;
+                    self.reset_cycle_timing();
                     self.phase = Phase::Idle;
                     let sleep_secs = secs.saturating_sub(pre_login);
                     let reason = if self.seen_other_summon_during_spam {
@@ -845,16 +1183,48 @@ impl RongThanRunner {
                     out.dragon_sleep_secs = Some(secs);
                     return out;
                 }
+
+                let one_way = self.estimated_one_way_ms();
+                let est_zero = now
+                    .saturating_sub(one_way)
+                    .saturating_add(secs.saturating_mul(1_000));
+                if self.last_reported_secs == Some(secs + 1) {
+                    self.edge_locked = true;
+                    self.calibrated_ready_at_ms = Some(est_zero);
+                } else if !self.edge_locked {
+                    self.calibrated_ready_at_ms = Some(
+                        self.calibrated_ready_at_ms
+                            .map_or(est_zero, |prev| prev.min(est_zero)),
+                    );
+                }
+                self.last_reported_secs = Some(secs);
+                self.awaiting_preopen_menu = false;
+                self.preopen_sent_at = None;
+
                 let started_at = self.spam_started_at.unwrap_or(now);
                 let last_use_at = self.spam_last_use_at.or(Some(now));
                 self.phase = Phase::Spamming {
                     started_at,
                     last_use_at,
                 };
-                self.state_label = format!(
-                    "Còn {secs}s (<= {pre_login}s) -> tiếp tục spam ({}ms)...",
-                    self.spam_delay_ms()
-                );
+
+                if secs <= 1 && self.in_golden_window(now) {
+                    if let Some(mut burst_out) =
+                        self.fire_burst_shot(now, ctx, BURST_MIN_SPACING_MS)
+                    {
+                        burst_out.dragon_cooldown_secs = Some(secs);
+                        return burst_out;
+                    }
+                }
+
+                self.state_label = if self.edge_locked {
+                    format!(
+                        "Đã khóa đồng hồ (còn {secs}s, RTT ~{}ms)...",
+                        self.ewma_rtt_ms.unwrap_or(DEFAULT_RTT_MS)
+                    )
+                } else {
+                    format!("Còn {secs}s (<= {pre_login}s) -> canh hiệu chỉnh...")
+                };
                 let mut out = self.running_output(&self.state_label, vec![], None);
                 out.dragon_cooldown_secs = Some(secs);
                 return out;
@@ -865,6 +1235,7 @@ impl RongThanRunner {
                     self.spam_started_at = None;
                     self.spam_last_use_at = None;
                     self.resume_into_spam = true;
+                    self.reset_cycle_timing();
                     self.phase = Phase::Idle;
                     let sleep_secs = secs.saturating_sub(pre_login);
                     self.state_label = format!(
@@ -881,6 +1252,13 @@ impl RongThanRunner {
                     out.dragon_sleep_secs = Some(secs);
                     return out;
                 }
+                let one_way = self.estimated_one_way_ms();
+                let est_zero = now
+                    .saturating_sub(one_way)
+                    .saturating_add(secs.saturating_mul(1_000));
+                self.reset_cycle_timing();
+                self.last_reported_secs = Some(secs);
+                self.calibrated_ready_at_ms = Some(est_zero);
                 self.spam_started_at = Some(now);
                 self.spam_last_use_at = None;
                 self.spam_count = 0;
@@ -890,11 +1268,11 @@ impl RongThanRunner {
                 };
                 self.seen_other_summon_during_spam = false;
                 self.state_label =
-                    format!("Còn {secs}s (<= {pre_login}s) -> bắt đầu spam NR 1s");
+                    format!("Còn {secs}s (<= {pre_login}s) -> bắt đầu canh bắn Rồng");
                 let mut out = self.tick_spam(now, ctx);
                 out.dragon_cooldown_secs = Some(secs);
                 out.logs.push(format!(
-                    "Server báo còn {secs}s (<= ngưỡng {pre_login}s) -> giữ kết nối và spam NR 1s."
+                    "Server báo còn {secs}s (<= ngưỡng {pre_login}s) -> giữ kết nối và canh bắn tỉa NR 1s."
                 ));
                 return out;
             }
@@ -902,6 +1280,20 @@ impl RongThanRunner {
             let mut out = self.running_output(&self.state_label, vec![], None);
             out.dragon_cooldown_secs = Some(secs);
             return out;
+        }
+
+        if is_imminent_zero_sec_dragon_msg(&key)
+            && matches!(self.phase, Phase::Spamming { .. })
+            && (self.in_golden_window(now)
+                || self.last_reported_secs.is_some_and(|s| s <= 2))
+        {
+            self.record_rtt_sample(now);
+            if self.pipelined_confirms_pending > 0 {
+                self.pipelined_confirms_pending -= 1;
+            }
+            if let Some(burst_out) = self.fire_burst_shot(now, ctx, BURST_MIN_SPACING_MS) {
+                return burst_out;
+            }
         }
 
         // Lỗi điều kiện gọi Rồng Thần
@@ -926,7 +1318,8 @@ impl RongThanRunner {
                 || key.contains("da day")
                 || key.contains("toi da");
             if is_error {
-                let delay = self.post_wish_delay_ms();
+                self.reset_cycle_timing();
+        let delay = self.post_wish_delay_ms();
                 self.phase = Phase::PostWishDelay {
                     until: now.saturating_add(delay),
                 };
@@ -961,6 +1354,44 @@ impl RongThanRunner {
 
         self.running_output(&self.state_label, vec![], None)
     }
+}
+
+fn is_dragon_cancel_option(key: &str) -> bool {
+    is_cancel_option(key)
+        || key.contains("tu choi")
+        || key == "dong"
+        || key.contains("huy")
+        || key.contains("quay lai")
+        || key.contains("thoat")
+}
+
+fn is_imminent_zero_sec_dragon_msg(key: &str) -> bool {
+    let boss_markers = [
+        "boss",
+        "vua xuat hien",
+        "tieu diet",
+        "ma thu",
+        "co ma",
+        "dai hoi",
+    ];
+    if boss_markers.iter().any(|m| key.contains(m)) {
+        return false;
+    }
+    let context_markers = ["rong", "doi", "cho", "con", "sau", "thoi gian", "goi", "uoc"];
+    if !context_markers.iter().any(|m| key.contains(m)) {
+        return false;
+    }
+    let tokens: Vec<&str> = key
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | '(' | ')' | '[' | ']'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(i, &tok)| {
+        tok == "0s"
+            || (tok == "0"
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|next| matches!(*next, "giay" | "s" | "sec" | "secs" | "second" | "seconds")))
+    })
 }
 
 /// Phân tích thông báo cooldown Rồng Thần từ server (`X phút Y giây`, `X giây`, `Xp Ys`, `Xs`, ...).

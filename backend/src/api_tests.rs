@@ -640,6 +640,286 @@ async fn invalid_settings_are_rejected_before_persistence_or_worker_updates() {
         .contains_key("invalid"));
 }
 
+#[tokio::test]
+async fn preset_save_with_bind_ids_clears_overrides_and_persists_full_settings_across_reload() {
+    use nro_autos::{DragonWishKind, TrichXuatItemEntry};
+
+    let (state, dir) = setup().await;
+    let key = dir.join("key");
+    let (token, csrf) = identity(&state).await;
+    let ident = Some((token.as_str(), csrf.as_str()));
+    let origin = "https://frontend.example";
+
+    assert_eq!(
+        call(&state, Method::POST, "/api/accounts", ident, Some(account("a")), origin)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    // Simulate user saving per-account overrides first ("Lưu acc này"), which sets account.overrides.
+    let mut old_override = ToolSettings::default();
+    old_override.auto_san_boss.boss_damage_timeout_sec = 9;
+    assert_eq!(
+        call(
+            &state,
+            Method::PUT,
+            "/api/settings",
+            ident,
+            Some(json!({"ids":["a"],"settings":old_override})),
+            origin
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Save comprehensive preset across all auto tabs and bind to account "a".
+    let mut full = ToolSettings::default();
+    full.auto_disconnect_hours_enabled = true;
+    full.auto_disconnect_minutes = 180;
+    full.disconnect_on_hao_tai = true;
+    full.auto_san_boss.use_detector_vip = true;
+    full.auto_san_boss.fast_hunt_mode = false;
+    full.auto_san_boss.auto_linh_hoi_phap_tac = true;
+    full.auto_san_boss.linh_hoi_discard_types_count = 4;
+    full.auto_san_boss.linh_hoi_min_keep_per_item = 3;
+    full.auto_san_boss.linh_hoi_ruby_box_use_qty = 12_345;
+    full.auto_san_boss.boss_teleport_lead_ms = 2_500;
+    full.auto_san_boss.selected_bosses_normal = vec!["Fide Đại Đế".into(), "Xên Bọ Hung".into()];
+    full.auto_san_boss.selected_bosses_vip = vec!["Cooler".into()];
+    full.auto_san_boss.selected_skill_ids = vec![0, 4];
+
+    full.auto_trich_xuat.use_saved_location = true;
+    full.auto_trich_xuat.saved_map_id = 42;
+    full.auto_trich_xuat.saved_map_name = "Vách núi Aru".into();
+    full.auto_trich_xuat.saved_zone_id = 7;
+    full.auto_trich_xuat.saved_x = 320;
+    full.auto_trich_xuat.saved_y = 288;
+    full.auto_trich_xuat.items = vec![TrichXuatItemEntry {
+        item_id: 1800,
+        item_name: "Bình Ngưng Khí".into(),
+        delay_seconds: 1200,
+        enabled: true,
+    }];
+
+    full.auto_farm_quai.return_to_saved_map = true;
+    full.auto_farm_quai.saved_map_id = 81;
+    full.auto_farm_quai.saved_map_name = "Hang quỷ chim".into();
+    full.auto_farm_quai.saved_zone_id = 12;
+    full.auto_farm_quai.selected_skill_ids = vec![1, 2];
+    full.auto_farm_quai.mob_template_filter = vec![50, 53];
+    full.auto_farm_quai.attack_delay_ms = 140;
+    full.auto_farm_quai.items = vec![TrichXuatItemEntry {
+        item_id: 381,
+        item_name: "Cuồng nộ".into(),
+        delay_seconds: 600,
+        enabled: true,
+    }];
+
+    full.auto_rong_than.target_map_id = 14;
+    full.auto_rong_than.target_map_name = "Làng Kakarot".into();
+    full.auto_rong_than.switch_to_empty_zone = true;
+    full.auto_rong_than.wish = DragonWishKind::DepTraiNhatVuTru;
+    full.auto_rong_than.pre_login_secs = 15;
+    full.auto_rong_than.target_wishes = 5;
+
+    let (status, _, resp) = call(
+        &state,
+        Method::PUT,
+        "/api/presets/boss_pro",
+        ident,
+        Some(json!({
+            "label": "Boss Pro Full",
+            "settings": full,
+            "bind_ids": ["a"],
+            "sync_existing_overrides": false
+        })),
+        origin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["ok"], true);
+
+    // Immediate GET /api/world must reflect bound preset and cleared overrides without mpsc race.
+    let (status, _, world_body) = call(
+        &state,
+        Method::GET,
+        "/api/world?account=a",
+        ident,
+        None,
+        origin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let actual_settings: ToolSettings =
+        serde_json::from_value(world_body["detail"]["settings"].clone()).unwrap();
+    assert_eq!(actual_settings, full);
+    assert_eq!(world_body["detail"]["preset_name"], "boss_pro");
+
+    // Simulate full backend restart from vault.
+    let vault = Vault::open(&dir, &key).unwrap();
+    let reloaded = vault.load().unwrap();
+    assert_eq!(reloaded.accounts.accounts[0].preset, "boss_pro");
+    assert!(reloaded.accounts.accounts[0].overrides.is_none());
+    assert_eq!(reloaded.presets.presets["boss_pro"].settings, full);
+    let restarted = AppState::new(
+        vault,
+        reloaded,
+        WebConfig::new("http://127.0.0.1:8080", "https://frontend.example").unwrap(),
+    );
+    let (t2, c2) = identity(&restarted).await;
+    let (_, _, world_reloaded) = call(
+        &restarted,
+        Method::GET,
+        "/api/world?account=a",
+        Some((&t2, &c2)),
+        None,
+        origin,
+    )
+    .await;
+    let reloaded_settings: ToolSettings =
+        serde_json::from_value(world_reloaded["detail"]["settings"].clone()).unwrap();
+    assert_eq!(reloaded_settings, full);
+}
+
+#[tokio::test]
+async fn preset_overwrite_with_sync_existing_overrides_updates_detached_accounts() {
+    let (state, _) = setup().await;
+    let (token, csrf) = identity(&state).await;
+    let ident = Some((token.as_str(), csrf.as_str()));
+    let origin = "https://frontend.example";
+
+    call(&state, Method::POST, "/api/accounts", ident, Some(account("a")), origin).await;
+
+    let mut detached = ToolSettings::default();
+    detached.auto_san_boss.boss_damage_timeout_sec = 12;
+    call(
+        &state,
+        Method::PUT,
+        "/api/settings",
+        ident,
+        Some(json!({"ids":["a"],"settings":detached})),
+        origin,
+    )
+    .await;
+
+    let mut updated_preset = ToolSettings::default();
+    updated_preset.auto_san_boss.boss_damage_timeout_sec = 25;
+    updated_preset.auto_san_boss.selected_bosses_normal = vec!["Broly".into()];
+
+    let (status, _, _) = call(
+        &state,
+        Method::PUT,
+        "/api/presets/default_farm",
+        ident,
+        Some(json!({
+            "label": "Mặc định",
+            "settings": updated_preset,
+            "bind_ids": [],
+            "sync_existing_overrides": true
+        })),
+        origin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stored = state.vault.load().unwrap();
+    assert!(stored.accounts.accounts[0].overrides.is_none());
+    let (_, _, world_body) = call(&state, Method::GET, "/api/world?account=a", ident, None, origin).await;
+    let actual: ToolSettings =
+        serde_json::from_value(world_body["detail"]["settings"].clone()).unwrap();
+    assert_eq!(actual.auto_san_boss.boss_damage_timeout_sec, 25);
+    assert_eq!(
+        actual.auto_san_boss.selected_bosses_normal,
+        vec!["Broly".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn edit_account_changing_preset_clears_old_overrides_while_same_preset_preserves_them() {
+    let (state, _) = setup().await;
+    let (token, csrf) = identity(&state).await;
+    let ident = Some((token.as_str(), csrf.as_str()));
+    let origin = "https://frontend.example";
+
+    call(&state, Method::POST, "/api/accounts", ident, Some(account("a")), origin).await;
+
+    let mut preset2 = ToolSettings::default();
+    preset2.auto_san_boss.boss_damage_timeout_sec = 33;
+    call(
+        &state,
+        Method::PUT,
+        "/api/presets/p2",
+        ident,
+        Some(json!({"label":"Preset 2","settings":preset2})),
+        origin,
+    )
+    .await;
+
+    let mut ov = ToolSettings::default();
+    ov.auto_san_boss.boss_damage_timeout_sec = 19;
+    call(
+        &state,
+        Method::PUT,
+        "/api/settings",
+        ident,
+        Some(json!({"ids":["a"],"settings":ov})),
+        origin,
+    )
+    .await;
+
+    // Editing same preset preserves overrides.
+    let mut keep_same = account("a");
+    keep_same["password"] = json!("");
+    keep_same["auto_connect"] = json!(true);
+    assert_eq!(
+        call(&state, Method::PUT, "/api/accounts/a", ident, Some(keep_same), origin)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        state.vault.load().unwrap().accounts.accounts[0]
+            .overrides
+            .as_ref()
+            .unwrap()
+            .auto_san_boss
+            .boss_damage_timeout_sec,
+        19
+    );
+
+    // Switching to another preset clears stale overrides and applies the new preset immediately.
+    let mut switch_preset = account("a");
+    switch_preset["password"] = json!("");
+    switch_preset["preset"] = json!("p2");
+    assert_eq!(
+        call(&state, Method::PUT, "/api/accounts/a", ident, Some(switch_preset), origin)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let stored = state.vault.load().unwrap();
+    assert!(stored.accounts.accounts[0].overrides.is_none());
+    assert_eq!(stored.accounts.accounts[0].preset, "p2");
+    let (_, _, world_body) = call(&state, Method::GET, "/api/world?account=a", ident, None, origin).await;
+    assert_eq!(
+        world_body["detail"]["settings"]["auto_san_boss"]["boss_damage_timeout_sec"],
+        33
+    );
+}
+
+#[test]
+fn validate_settings_rejects_invalid_farm_quai_values() {
+    let mut cfg = ToolSettings::default();
+    cfg.auto_farm_quai.attack_delay_ms = 5;
+    assert!(validate_settings(&cfg).is_err());
+
+    let mut cfg2 = ToolSettings::default();
+    cfg2.auto_farm_quai.selected_skill_ids = vec![-1];
+    assert!(validate_settings(&cfg2).is_err());
+}
+
 #[path = "transfer_api_tests.rs"]
 mod transfer;
 
@@ -657,3 +937,6 @@ mod rong_than;
 
 #[path = "bootstrap_api_tests.rs"]
 mod bootstrap_api;
+
+#[path = "auto_restart_api_tests.rs"]
+mod auto_restart;

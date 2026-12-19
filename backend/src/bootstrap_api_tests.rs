@@ -121,3 +121,92 @@ async fn trade_two_way_and_bootstrap_configs_persist_in_vault_and_enforce_mutual
     assert_eq!(world_body["trade"]["mode"], "OneToMany");
     assert_eq!(world_body["bootstrap"]["config"]["post_auto"], "AutoFarmQuai");
 }
+
+#[tokio::test]
+async fn trade_restores_pending_checkpoint_and_requires_durable_stop() {
+    let (state, dir) = setup().await;
+    let (setup_token, setup_csrf) = identity(&state).await;
+    assert_eq!(call(&state, Method::POST, "/api/accounts", Some((&setup_token, &setup_csrf)), Some(account("anchor")), "https://frontend.example").await.0, StatusCode::OK);
+    let mut stored = state.vault.load().unwrap();
+    // Simulate a crash after recording intent but before confirming the second turn.
+    let checkpoint = json!({
+        "config": TradeQueueConfig { receiver_id: Some("anchor".into()), sender_ids: vec!["peer".into()], ..Default::default() },
+        "active_peer_id": "peer",
+        "plan": [[[1581, 100]], [[1581, 100]]],
+        "turns_done": 1,
+        "total_trades_done": 1,
+        "total_items_traded": 100,
+        "traded_by_item": {"1581": 100},
+        "pending_accept": true,
+        "recovery": {},
+        "relocated_zone": null,
+        "deadline_utc_ms": null
+    });
+    stored.trade_checkpoint = Some(serde_json::from_value(checkpoint).unwrap());
+    state.vault.save(&stored).unwrap();
+    drop(state);
+
+    let vault = Vault::open(&dir, &dir.join("key")).unwrap();
+    let stored = vault.load().unwrap();
+
+    let state = AppState::new(
+        vault,
+        stored,
+        WebConfig::new("http://127.0.0.1:8080", "https://frontend.example").unwrap(),
+    );
+    let (token, csrf) = identity(&state).await;
+    let ident = Some((token.as_str(), csrf.as_str()));
+    let origin = "https://frontend.example";
+    let (status, _, body) = call(&state, Method::GET, "/api/world", ident, None, origin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["trade"]["running"], true);
+    assert_eq!(body["trade"]["total_trades_done"], 1);
+    let expected_checkpoint = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let world = state.world.lock().await;
+            if world.trade.config().sender_ids.is_empty() && world.stored.trade_checkpoint == world.trade.checkpoint() {
+                break world.stored.trade_checkpoint.clone().unwrap();
+            }
+            drop(world);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+
+    // Replace the synthetic vault's path with a directory so an atomic write cannot succeed.
+    let vault_path = dir.join("dashboard.vault");
+    let backup = dir.join("test-vault-backup");
+    std::fs::rename(&vault_path, &backup).unwrap();
+    std::fs::create_dir(&vault_path).unwrap();
+    let (status, _, _) = call(&state, Method::POST, "/api/trade/stop", ident, None, origin).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    {
+        let world = state.world.lock().await;
+        assert!(world.trade.is_running());
+        assert_eq!(
+            world.stored.trade_checkpoint.as_ref(),
+            Some(&expected_checkpoint)
+        );
+    }
+    std::fs::rename(&vault_path, dir.join("test-vault-write-blocker")).unwrap();
+    std::fs::rename(&backup, &vault_path).unwrap();
+
+    let (status, _, body) =
+        call(&state, Method::POST, "/api/trade/stop", ident, None, origin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["trade"]["running"], false);
+    assert!(state.vault.load().unwrap().trade_checkpoint.is_none());
+}
+
+#[tokio::test]
+async fn stored_dashboard_without_trade_checkpoint_is_backward_compatible() {
+    let (state, _) = setup().await;
+    let stored = state.vault.load().unwrap();
+    let mut json = serde_json::to_value(stored).unwrap();
+    assert!(json
+        .as_object_mut()
+        .unwrap()
+        .remove("trade_checkpoint")
+        .is_some());
+    let legacy: Stored = serde_json::from_value(json).unwrap();
+    assert!(legacy.trade_checkpoint.is_none());
+}

@@ -58,8 +58,16 @@ const MAX_SCAN_RETRIES: u8 = 3;
 const MAX_STUCK_SCAN_CYCLES: u8 = 3;
 const EAT_PEAN_COOLDOWN_MS: u64 = 500;
 const HARVEST_PEA_COOLDOWN_MS: u64 = 3000;
-const ATTACK_PACING_MS: u64 = 120;
-const MOVE_PACING_MS: u64 = 150;
+const FAST_ATTACK_PACING_MS: u64 = 50;
+const FAST_MOVE_PACING_MS: u64 = 60;
+const FAST_DETECTOR_SWITCH_PACING_MS: u64 = 50;
+const FAST_SKILL_COOLDOWN_BUFFER_MS: u64 = 5;
+const CLASSIC_ATTACK_PACING_MS: u64 = 120;
+const CLASSIC_MOVE_PACING_MS: u64 = 150;
+const CLASSIC_DETECTOR_SWITCH_PACING_MS: u64 = 350;
+const CLASSIC_SKILL_COOLDOWN_BUFFER_MS: u64 = 25;
+const STAY_IN_MAP_FOR_UPCOMING_BOSS_MS: u64 = 15_000;
+const RANGED_NO_DAMAGE_FALLBACK_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SanBossState {
@@ -132,6 +140,8 @@ pub struct SanBossRunner {
     active_boss_initial_hp: i64,
     boss_seen_in_map: bool,
     damage_started_at: Option<u64>,
+    ranged_attack_started_at: Option<u64>,
+    force_close_range: bool,
     map_before_teleport: u8,
     zone_before_teleport: i8,
     has_map_changed_since_tp: bool,
@@ -217,6 +227,8 @@ impl SanBossRunner {
             active_boss_initial_hp: -1,
             boss_seen_in_map: false,
             damage_started_at: None,
+            ranged_attack_started_at: None,
+            force_close_range: false,
             map_before_teleport: 0,
             zone_before_teleport: -1,
             has_map_changed_since_tp: false,
@@ -351,6 +363,8 @@ impl SanBossRunner {
         self.active_boss_initial_hp = -1;
         self.boss_seen_in_map = false;
         self.damage_started_at = None;
+        self.ranged_attack_started_at = None;
+        self.force_close_range = false;
         self.has_map_changed_since_tp = false;
     }
 
@@ -456,15 +470,76 @@ impl SanBossRunner {
         out
     }
 
+    fn attack_pacing_ms(&self) -> u64 {
+        if self.cfg.fast_hunt_mode {
+            FAST_ATTACK_PACING_MS
+        } else {
+            CLASSIC_ATTACK_PACING_MS
+        }
+    }
+
+    fn move_pacing_ms(&self) -> u64 {
+        if self.cfg.fast_hunt_mode {
+            FAST_MOVE_PACING_MS
+        } else {
+            CLASSIC_MOVE_PACING_MS
+        }
+    }
+
+    fn detector_switch_pacing_ms(&self) -> u64 {
+        if self.cfg.fast_hunt_mode {
+            FAST_DETECTOR_SWITCH_PACING_MS
+        } else {
+            CLASSIC_DETECTOR_SWITCH_PACING_MS
+        }
+    }
+
+    fn skill_cooldown_buffer_ms(&self) -> u64 {
+        if self.cfg.fast_hunt_mode {
+            FAST_SKILL_COOLDOWN_BUFFER_MS
+        } else {
+            CLASSIC_SKILL_COOLDOWN_BUFFER_MS
+        }
+    }
+
     fn build_scan_queue(&mut self, bag: &[Option<BagItem>]) -> bool {
         self.scan_queue.clear();
         self.scan_queue_index = 0;
-        if self.cfg.use_detector_normal && find_bag_slot(bag, ITEM_ID_BOSS_DETECTOR_NORMAL).is_some()
-        {
+        let has_normal = self.cfg.use_detector_normal
+            && find_bag_slot(bag, ITEM_ID_BOSS_DETECTOR_NORMAL).is_some();
+        let has_vip =
+            self.cfg.use_detector_vip && find_bag_slot(bag, ITEM_ID_BOSS_DETECTOR_VIP).is_some();
+
+        if self.cfg.fast_hunt_mode && has_normal && has_vip {
+            let mut earliest_normal: Option<u64> = None;
+            let mut earliest_vip: Option<u64> = None;
+            for t in self.tracked_bosses.values() {
+                if !t.alive || (self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name)) {
+                    continue;
+                }
+                let slot = if t.is_vip {
+                    &mut earliest_vip
+                } else {
+                    &mut earliest_normal
+                };
+                *slot = Some(slot.map_or(t.ready_at_ms, |prev| prev.min(t.ready_at_ms)));
+            }
+            if let Some(v) = earliest_vip {
+                if earliest_normal.is_none_or(|n| v < n) {
+                    self.scan_queue.push(ITEM_ID_BOSS_DETECTOR_VIP);
+                    self.scan_queue.push(ITEM_ID_BOSS_DETECTOR_NORMAL);
+                    return true;
+                }
+            }
             self.scan_queue.push(ITEM_ID_BOSS_DETECTOR_NORMAL);
-        }
-        if self.cfg.use_detector_vip && find_bag_slot(bag, ITEM_ID_BOSS_DETECTOR_VIP).is_some() {
             self.scan_queue.push(ITEM_ID_BOSS_DETECTOR_VIP);
+        } else {
+            if has_normal {
+                self.scan_queue.push(ITEM_ID_BOSS_DETECTOR_NORMAL);
+            }
+            if has_vip {
+                self.scan_queue.push(ITEM_ID_BOSS_DETECTOR_VIP);
+            }
         }
         !self.scan_queue.is_empty()
     }
@@ -515,13 +590,13 @@ impl SanBossRunner {
         let mut out = match self.state {
             SanBossState::ScanBoss => self.tick_scan_boss(now, ctx, &mut packets),
             SanBossState::WaitBossList => self.tick_wait_boss_list(now, ctx, &mut packets),
-            SanBossState::WaitArriveBoss => self.tick_wait_arrive_boss(now, ctx),
+            SanBossState::WaitArriveBoss => self.tick_wait_arrive_boss(now, ctx, &mut packets),
             SanBossState::FightBoss => self.tick_fight_boss(now, ctx, &mut packets),
             SanBossState::LootItems => self.tick_loot_items(now, ctx, &mut packets),
             SanBossState::DelayNextBoss => self.tick_delay_next_boss(now, ctx),
             SanBossState::GoHomeCapsule => self.tick_go_home_capsule(now, ctx, &mut packets),
             SanBossState::WaitCapsuleHome => self.tick_wait_capsule_home(now, ctx),
-            SanBossState::WaitAtHome => self.tick_wait_at_home(now, ctx),
+            SanBossState::WaitAtHome => self.tick_wait_at_home(now, ctx, &mut packets),
             SanBossState::PhapTacDiscardExcess => {
                 self.tick_phap_tac_discard_excess(now, ctx, &mut packets)
             }
@@ -628,7 +703,12 @@ impl SanBossRunner {
         self.output(now, std::mem::take(packets))
     }
 
-    fn tick_wait_arrive_boss(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
+    fn tick_wait_arrive_boss(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
         let changed = self.has_map_changed_since_tp
             || ctx.map_id != self.map_before_teleport
             || ctx.zone_id != self.zone_before_teleport;
@@ -647,6 +727,8 @@ impl SanBossRunner {
                 self.active_boss_initial_hp = boss.hp;
                 self.boss_seen_in_map = true;
                 self.damage_started_at = None;
+                self.ranged_attack_started_at = None;
+                self.force_close_range = false;
                 self.reset_loot_trackers();
                 self.state = SanBossState::FightBoss;
                 self.state_entered_at = now;
@@ -655,15 +737,27 @@ impl SanBossRunner {
                 } else {
                     boss.name.clone()
                 };
-                let mut packets = Vec::new();
-                if self.cfg.auto_attack_ak && boss.type_pk != 5 {
-                    self.attack_char(now, ctx, &boss, true, &mut packets);
+                if !self.cfg.fast_hunt_mode {
+                    if self.cfg.auto_attack_ak && boss.type_pk != 5 {
+                        self.attack_char_classic(now, ctx, &boss, true, packets);
+                        self.status_text = format!("AK chờ nhận dame: {name}...");
+                    } else {
+                        self.status_text = format!("Đang đánh: {name}");
+                    }
+                } else if boss.type_pk == 5 {
+                    let attacked = self.attack_char(now, ctx, &boss, true, packets);
+                    if attacked && self.damage_started_at.is_none() {
+                        self.damage_started_at = Some(now);
+                    }
+                    self.status_text = format!("Đang đánh: {name}");
+                } else if self.cfg.auto_attack_ak {
+                    self.pre_pk_engage(now, ctx, &boss, packets);
                     self.status_text = format!("AK chờ nhận dame: {name}...");
                 } else {
                     self.status_text = format!("Đang đánh: {name}");
                 }
                 self.push_log(format!("Đã tới map {} khu {} — đánh {name}.", ctx.map_id, ctx.zone_id));
-                return self.output(now, packets);
+                return self.output(now, std::mem::take(packets));
             }
         }
         if now.saturating_sub(self.state_entered_at) >= WAIT_ARRIVE_TIMEOUT_MS {
@@ -679,7 +773,7 @@ impl SanBossRunner {
             self.state_entered_at = now;
             self.status_text = "Không thấy boss tại map -> Đổi boss...".to_string();
         }
-        self.output(now, vec![])
+        self.output(now, std::mem::take(packets))
     }
 
     fn tick_fight_boss(
@@ -702,12 +796,20 @@ impl SanBossRunner {
                 self.active_boss_char_id = boss.char_id;
                 self.active_boss_initial_hp = boss.hp;
                 self.damage_started_at = None;
+                self.ranged_attack_started_at = None;
+                self.force_close_range = false;
             }
-            if self.damage_started_at.is_none()
-                && self.active_boss_initial_hp > 0
-                && boss.hp < self.active_boss_initial_hp
+            if self.active_boss_initial_hp > 0 && boss.hp < self.active_boss_initial_hp {
+                self.ranged_attack_started_at = None;
+                if self.damage_started_at.is_none() {
+                    self.damage_started_at = Some(now);
+                }
+            } else if !self.force_close_range
+                && self
+                    .ranged_attack_started_at
+                    .is_some_and(|s| now.saturating_sub(s) >= RANGED_NO_DAMAGE_FALLBACK_MS)
             {
-                self.damage_started_at = Some(now);
+                self.force_close_range = true;
             }
 
             let timeout_ms = (self.cfg.boss_damage_timeout_sec.clamp(1, 120) as u64) * 1000;
@@ -753,13 +855,26 @@ impl SanBossRunner {
                 return self.output(now, std::mem::take(packets));
             }
 
-            let attacked = self.attack_char(now, ctx, &boss, true, packets);
+            let attacked = if !self.cfg.fast_hunt_mode {
+                self.attack_char_classic(now, ctx, &boss, true, packets)
+            } else if boss.type_pk != 5 && self.cfg.auto_attack_ak {
+                self.pre_pk_engage(now, ctx, &boss, packets)
+            } else {
+                self.attack_char(now, ctx, &boss, true, packets)
+            };
             if attacked && boss.type_pk == 5 && self.damage_started_at.is_none() {
                 self.damage_started_at = Some(now);
             }
-            if !attacked && self.cfg.tan_sat_nguoi {
+            if !attacked
+                && self.cfg.tan_sat_nguoi
+                && (!self.cfg.fast_hunt_mode || boss.type_pk == 5)
+            {
                 if let Some(enemy) = find_enemy_player_in_map(ctx, 120).cloned() {
-                    self.attack_char(now, ctx, &enemy, false, packets);
+                    if self.cfg.fast_hunt_mode {
+                        self.attack_char(now, ctx, &enemy, false, packets);
+                    } else {
+                        self.attack_char_classic(now, ctx, &enemy, false, packets);
+                    }
                 }
             }
             let bname = if boss.name.is_empty() {
@@ -810,7 +925,69 @@ impl SanBossRunner {
         self.output(now, std::mem::take(packets))
     }
 
-    fn attack_char(
+    fn pre_pk_engage(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        boss: &MapCharEntry,
+        packets: &mut Vec<Message>,
+    ) -> bool {
+        let mut candidates: Vec<&SkillInfo> = ctx
+            .skills
+            .iter()
+            .filter(|s| {
+                s.is_attack_skill()
+                    && (s.point > 0
+                        || s.template_id == 0
+                        || s.template_id == 2
+                        || s.template_id == 4)
+                    && ctx.mp >= s.mana_needed(ctx.mp_full)
+            })
+            .collect();
+        if !self.cfg.selected_skill_ids.is_empty() {
+            let preferred: Vec<&SkillInfo> = candidates
+                .iter()
+                .copied()
+                .filter(|s| self.cfg.selected_skill_ids.contains(&s.template_id))
+                .collect();
+            if !preferred.is_empty() {
+                candidates = preferred;
+            }
+        }
+        let Some(probe) = candidates
+            .into_iter()
+            .min_by_key(|s| (s.cool_down.max(0), s.skill_id))
+            .cloned()
+        else {
+            return false;
+        };
+
+        let (rx, ry) = effective_skill_range(&probe, self.force_close_range);
+        let move_pacing = self.move_pacing_ms();
+        let attack_pacing = self.attack_pacing_ms();
+        if !is_within_range(ctx, boss, rx, ry)
+            && now.saturating_sub(self.last_move_at) >= move_pacing
+        {
+            packets.push(build_char_move(boss.x, boss.y, false));
+            self.last_move_at = now;
+        }
+        if self.selected_skill_template != Some(probe.template_id) {
+            packets.push(build_select_skill(probe.template_id as i16));
+            self.selected_skill_template = Some(probe.template_id);
+        }
+        if now.saturating_sub(self.last_attack_at) < attack_pacing
+            || !self.is_skill_ready(&probe, now, ctx.mp, ctx.mp_full)
+        {
+            return false;
+        }
+        let cdir: i8 = if boss.x >= ctx.x { 1 } else { -1 };
+        packets.push(build_attack_players(&[boss.char_id], cdir));
+        self.skill_last_used_at.insert(probe.skill_id, now);
+        self.last_attack_at = now;
+        true
+    }
+
+    fn attack_char_classic(
         &mut self,
         now: u64,
         ctx: &AutoContext<'_>,
@@ -820,16 +997,16 @@ impl SanBossRunner {
     ) -> bool {
         if (ctx.x as i32 - target.x as i32).abs() > 48 || (ctx.y as i32 - target.y as i32).abs() > 48
         {
-            if now.saturating_sub(self.last_move_at) >= MOVE_PACING_MS {
+            if now.saturating_sub(self.last_move_at) >= CLASSIC_MOVE_PACING_MS {
                 packets.push(build_char_move(target.x, target.y, false));
                 self.last_move_at = now;
             }
             return false;
         }
-        if now.saturating_sub(self.last_attack_at) < ATTACK_PACING_MS {
+        if now.saturating_sub(self.last_attack_at) < CLASSIC_ATTACK_PACING_MS {
             return false;
         }
-        let Some(skill) = self.select_attack_skill(now, ctx) else {
+        let Some(skill) = self.select_attack_skill_classic(now, ctx) else {
             return false;
         };
         if self.selected_skill_template != Some(skill.template_id) {
@@ -844,7 +1021,7 @@ impl SanBossRunner {
         true
     }
 
-    fn select_attack_skill(&self, now: u64, ctx: &AutoContext<'_>) -> Option<SkillInfo> {
+    fn select_attack_skill_classic(&self, now: u64, ctx: &AutoContext<'_>) -> Option<SkillInfo> {
         let ready_skills: Vec<&SkillInfo> = ctx
             .skills
             .iter()
@@ -861,19 +1038,113 @@ impl SanBossRunner {
                 .copied()
                 .filter(|s| self.cfg.selected_skill_ids.contains(&s.template_id))
                 .collect();
-            if let Some(best) = pick_best_skill(&preferred) {
+            if let Some(best) = pick_best_skill_classic(&preferred) {
                 return Some(best);
             }
         }
-        pick_best_skill(&ready_skills)
+        pick_best_skill_classic(&ready_skills)
+    }
+
+    fn attack_char(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        target: &MapCharEntry,
+        is_boss_target: bool,
+        packets: &mut Vec<Message>,
+    ) -> bool {
+        let attack_pacing = self.attack_pacing_ms();
+        let move_pacing = self.move_pacing_ms();
+        if now.saturating_sub(self.last_attack_at) < attack_pacing {
+            if !is_within_range(ctx, target, 48, 48)
+                && now.saturating_sub(self.last_move_at) >= move_pacing
+            {
+                packets.push(build_char_move(target.x, target.y, false));
+                self.last_move_at = now;
+            }
+            return false;
+        }
+        let Some(skill) = self.select_attack_skill(now, ctx, target) else {
+            if !is_within_range(ctx, target, 48, 48)
+                && now.saturating_sub(self.last_move_at) >= move_pacing
+            {
+                packets.push(build_char_move(target.x, target.y, false));
+                self.last_move_at = now;
+            }
+            return false;
+        };
+
+        let (rx, ry) = effective_skill_range(&skill, self.force_close_range);
+        let in_range = is_within_range(ctx, target, rx, ry);
+        if !in_range {
+            if now.saturating_sub(self.last_move_at) < move_pacing {
+                return false;
+            }
+            packets.push(build_char_move(target.x, target.y, false));
+            self.last_move_at = now;
+        } else if is_boss_target && target.type_pk == 5 && !is_within_range(ctx, target, 48, 48) {
+            self.ranged_attack_started_at.get_or_insert(now);
+        }
+
+        if self.selected_skill_template != Some(skill.template_id) {
+            packets.push(build_select_skill(skill.template_id as i16));
+            self.selected_skill_template = Some(skill.template_id);
+        }
+        let cdir: i8 = if target.x >= ctx.x { 1 } else { -1 };
+        packets.push(build_attack_players(&[target.char_id], cdir));
+        self.skill_last_used_at.insert(skill.skill_id, now);
+        self.last_attack_at = now;
+        true
+    }
+
+    fn select_attack_skill(
+        &self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        target: &MapCharEntry,
+    ) -> Option<SkillInfo> {
+        let ready_skills: Vec<&SkillInfo> = ctx
+            .skills
+            .iter()
+            .filter(|s| {
+                s.is_attack_skill()
+                    && (s.point > 0 || s.template_id == 0 || s.template_id == 2 || s.template_id == 4)
+                    && self.is_skill_ready(s, now, ctx.mp, ctx.mp_full)
+            })
+            .collect();
+
+        if !self.cfg.selected_skill_ids.is_empty() {
+            let preferred: Vec<&SkillInfo> = ready_skills
+                .iter()
+                .copied()
+                .filter(|s| self.cfg.selected_skill_ids.contains(&s.template_id))
+                .collect();
+            if let Some(best) = pick_best_skill(
+                &preferred,
+                ctx,
+                target,
+                self.selected_skill_template,
+                self.force_close_range,
+            ) {
+                return Some(best);
+            }
+        }
+        pick_best_skill(
+            &ready_skills,
+            ctx,
+            target,
+            self.selected_skill_template,
+            self.force_close_range,
+        )
     }
 
     fn is_skill_ready(&self, skill: &SkillInfo, now: u64, mp: i32, mp_full: i32) -> bool {
         if mp < skill.mana_needed(mp_full) {
             return false;
         }
+        let buffer = self.skill_cooldown_buffer_ms();
         match self.skill_last_used_at.get(&skill.skill_id) {
-            Some(&last) => now.saturating_sub(last) > (skill.cool_down.max(0) as u64) + 25,
+            Some(&last) => now.saturating_sub(last) > (skill.cool_down.max(0) as u64) + buffer,
             None => true,
         }
     }
@@ -884,7 +1155,8 @@ impl SanBossRunner {
         ctx: &AutoContext<'_>,
         packets: &mut Vec<Message>,
     ) -> AutoTickOutput {
-        if now.saturating_sub(self.state_entered_at) < LOOT_DROP_GRACE_MS {
+        if !self.cfg.fast_hunt_mode && now.saturating_sub(self.state_entered_at) < LOOT_DROP_GRACE_MS
+        {
             return self.output(now, std::mem::take(packets));
         }
         if now.saturating_sub(self.state_entered_at) >= LOOT_TOTAL_TIMEOUT_MS {
@@ -909,12 +1181,13 @@ impl SanBossRunner {
             }
         }
 
+        let move_pacing = self.move_pacing_ms();
         let next_item = self.find_next_loot_item(ctx).cloned();
         if let Some(item) = next_item {
             self.loot_clear_verified_since = None;
             if (ctx.x as i32 - item.x as i32).abs() > 24 || (ctx.y as i32 - item.y as i32).abs() > 24
             {
-                if now.saturating_sub(self.last_move_at) >= MOVE_PACING_MS {
+                if now.saturating_sub(self.last_move_at) >= move_pacing {
                     packets.push(build_char_move(item.x, item.y, false));
                     self.last_move_at = now;
                     self.loot_move_settle_until = now + LOOT_MOVE_SETTLE_MS;
@@ -934,6 +1207,10 @@ impl SanBossRunner {
                 self.pending_ack_item = Some((item.item_map_id, now));
             }
             self.status_text = "Đang nhặt đồ boss...".to_string();
+            return self.output(now, std::mem::take(packets));
+        }
+
+        if now.saturating_sub(self.state_entered_at) < LOOT_DROP_GRACE_MS {
             return self.output(now, std::mem::take(packets));
         }
 
@@ -1058,23 +1335,26 @@ impl SanBossRunner {
         self.output(now, vec![])
     }
 
-    fn tick_wait_at_home(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
+    fn tick_wait_at_home(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> AutoTickOutput {
         if self.maybe_trigger_phap_tac(now, ctx) {
-            return self.output(now, vec![]);
+            return self.output(now, std::mem::take(packets));
         }
         let delay = self.cfg.home_rescan_delay_ms.clamp(200, 60_000) as u64;
         let lead_ms = self.teleport_lead_ms();
-        let ready_boss_waiting = now.saturating_sub(self.state_entered_at) >= 500
-            && self
-                .tracked_bosses
-                .values()
-                .any(|t| {
-                    t.alive
-                        && is_ready_to_teleport(t.ready_at_ms, now, lead_ms)
-                        && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name))
-                });
+        let guard_ok = self.cfg.fast_hunt_mode || now.saturating_sub(self.state_entered_at) >= 500;
+        let ready_boss_waiting = guard_ok
+            && self.tracked_bosses.values().any(|t| {
+                t.alive
+                    && is_ready_to_teleport(t.ready_at_ms, now, lead_ms)
+                    && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name))
+            });
         if !ready_boss_waiting && now.saturating_sub(self.state_entered_at) < delay {
-            return self.output(now, vec![]);
+            return self.output(now, std::mem::take(packets));
         }
         if !self.build_scan_queue(ctx.bag) {
             return self.stop_with_stats(now, "Không tìm thấy máy dò Boss trong hành trang");
@@ -1082,7 +1362,12 @@ impl SanBossRunner {
         self.state = SanBossState::ScanBoss;
         self.state_entered_at = now;
         self.status_text = "Đang quét lại Boss...".to_string();
-        self.output(now, vec![])
+        if self.cfg.fast_hunt_mode {
+            self.next_scan_ready_at = 0;
+            self.tick_scan_boss(now, ctx, packets)
+        } else {
+            self.output(now, std::mem::take(packets))
+        }
     }
 
     pub fn on_event(
@@ -1100,6 +1385,43 @@ impl SanBossRunner {
             AutoEvent::NpcSay(say) => self.on_npc_say(now, ctx, say),
             AutoEvent::ItemRemoved { item_map_id, by_me } => {
                 self.on_item_removed(now, item_map_id, by_me)
+            }
+            AutoEvent::MapCharAdded { char_id }
+                if self.cfg.fast_hunt_mode
+                    && char_id < 0
+                    && self.state == SanBossState::WaitArriveBoss =>
+            {
+                let mut packets = Vec::new();
+                self.tick_wait_arrive_boss(now, ctx, &mut packets)
+            }
+            AutoEvent::CharTypePkChanged { char_id, type_pk }
+                if self.cfg.fast_hunt_mode && char_id < 0 && type_pk == 5 =>
+            {
+                let mut packets = Vec::new();
+                match self.state {
+                    SanBossState::WaitArriveBoss => {
+                        self.tick_wait_arrive_boss(now, ctx, &mut packets)
+                    }
+                    SanBossState::FightBoss => {
+                        self.last_attack_at = 0;
+                        self.tick_fight_boss(now, ctx, &mut packets)
+                    }
+                    _ => self.output(now, packets),
+                }
+            }
+            AutoEvent::MapCharGone { char_id }
+                if self.cfg.fast_hunt_mode
+                    && self.state == SanBossState::FightBoss
+                    && char_id == self.active_boss_char_id =>
+            {
+                let mut packets = Vec::new();
+                self.tick_fight_boss(now, ctx, &mut packets)
+            }
+            AutoEvent::MapItemAdded { .. }
+                if self.cfg.fast_hunt_mode && self.state == SanBossState::LootItems =>
+            {
+                let mut packets = Vec::new();
+                self.tick_loot_items(now, ctx, &mut packets)
             }
             AutoEvent::Info(text) => self.on_server_info(now, ctx, text),
             _ => self.output(now, vec![]),
@@ -1267,10 +1589,23 @@ impl SanBossRunner {
         if self.scan_queue_index < self.scan_queue.len() {
             self.state = SanBossState::ScanBoss;
             self.state_entered_at = now;
-            self.next_scan_ready_at = now + 350;
+            self.next_scan_ready_at = now + self.detector_switch_pacing_ms();
             self.status_text = "Máy 1 chưa có boss sẵn sàng -> Quét máy tiếp theo...".to_string();
         } else {
-            self.enter_go_home(now, ctx);
+            let boss_soon = self.cfg.fast_hunt_mode
+                && self.tracked_bosses.values().any(|t| {
+                    t.alive
+                        && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&t.name))
+                        && t.ready_at_ms.saturating_sub(now) <= STAY_IN_MAP_FOR_UPCOMING_BOSS_MS
+                });
+            if boss_soon {
+                self.clear_active_target();
+                self.state = SanBossState::WaitAtHome;
+                self.state_entered_at = now;
+                self.status_text = "Boss sắp ra -> Đợi tại chỗ...".to_string();
+            } else {
+                self.enter_go_home(now, ctx);
+            }
             if let Some((bname, sec)) = earliest_wait {
                 self.status_text = format!("Chờ {bname} còn {sec}s (bay khi <={lead_ms}ms)...");
             }
@@ -2547,7 +2882,23 @@ fn find_enemy_player_in_map<'a>(
     best
 }
 
-fn pick_best_skill(skills: &[&SkillInfo]) -> Option<SkillInfo> {
+fn effective_skill_range(skill: &SkillInfo, force_close_range: bool) -> (i32, i32) {
+    if force_close_range {
+        (48, 48)
+    } else {
+        (
+            ((i32::from(skill.dx) * 85) / 100).max(48),
+            ((i32::from(skill.dy) * 85) / 100).max(48),
+        )
+    }
+}
+
+fn is_within_range(ctx: &AutoContext<'_>, target: &MapCharEntry, rx: i32, ry: i32) -> bool {
+    (i32::from(ctx.x) - i32::from(target.x)).abs() <= rx
+        && (i32::from(ctx.y) - i32::from(target.y)).abs() <= ry
+}
+
+fn pick_best_skill_classic(skills: &[&SkillInfo]) -> Option<SkillInfo> {
     let mut best: Option<&SkillInfo> = None;
     for &cand in skills {
         match best {
@@ -2562,6 +2913,39 @@ fn pick_best_skill(skills: &[&SkillInfo]) -> Option<SkillInfo> {
         }
     }
     best.cloned()
+}
+
+fn pick_best_skill(
+    skills: &[&SkillInfo],
+    ctx: &AutoContext<'_>,
+    target: &MapCharEntry,
+    selected_tpl: Option<i8>,
+    force_close_range: bool,
+) -> Option<SkillInfo> {
+    skills
+        .iter()
+        .copied()
+        .min_by_key(|s| {
+            let (rx, ry) = effective_skill_range(s, force_close_range);
+            let in_range_rank = if is_within_range(ctx, target, rx, ry) {
+                0u8
+            } else {
+                1u8
+            };
+            let already_selected_rank = if selected_tpl == Some(s.template_id) {
+                0u8
+            } else {
+                1u8
+            };
+            (
+                in_range_rank,
+                s.cool_down.max(0),
+                already_selected_rank,
+                -(rx + ry),
+                s.skill_id,
+            )
+        })
+        .cloned()
 }
 
 fn is_pick_rejected_info(lower: &str) -> bool {

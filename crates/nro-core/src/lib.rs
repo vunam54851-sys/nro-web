@@ -6,6 +6,7 @@ mod death_recovery;
 pub mod manager;
 pub mod state;
 pub mod trade_coordinator;
+mod trade_recovery;
 pub mod worker;
 
 pub use acc_bootstrap::{
@@ -17,11 +18,11 @@ pub use config_store::{
 };
 pub use manager::{AccountCommand, AccountManager};
 pub use nro_protocol::{ITEM_ID_PHIEU_GIAM_GIA, ITEM_ID_RUONG_HONG_NGOC};
-pub use state::{AccountSnapshot, BagState, ConnectionStatus, LogEntry, LogLevel};
+pub use state::{restart_policy, AccountSnapshot, AutoRestartPolicy, BagState, ConnectionStatus, LogEntry, LogLevel};
 pub use trade_coordinator::{
     build_bundled_trade_turns, compute_trade_turns, DistributeTradeConfig, TradeCoordinator,
     TradeCoordinatorSnapshot, TradeDirection, TradeItemQty, TradeItemRule, TradeQueueConfig,
-    TradeQueueRow, TradeReceiverRow,
+    TradeCheckpoint, TradeQueueRow, TradeReceiverRow,
 };
 
 pub mod account_transfer;

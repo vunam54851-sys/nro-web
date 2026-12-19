@@ -1,6 +1,6 @@
 use crate::{
     auth::{self, Auth},
-    store::{Stored, Vault},
+    store::{AutoRestartIntent, Stored, Vault},
 };
 use axum::{
     extract::{
@@ -16,11 +16,11 @@ use axum::{
 use nro_autos::{AutoKind, ToolSettings};
 use nro_core::{
     AccBootstrapConfig, AccBootstrapCoordinator, AccountCommand, AccountConfig, AccountManager,
-    PresetConfig, ServerEndpoint, TradeCoordinator, TradeQueueConfig,
+    AutoRestartPolicy, PresetConfig, ServerEndpoint, TradeCoordinator, TradeQueueConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
 
 #[derive(Clone)]
@@ -71,6 +71,66 @@ pub struct World {
     pub manager: AccountManager,
     pub trade: TradeCoordinator,
     pub bootstrap: AccBootstrapCoordinator,
+    auto_restart_dispatched: BTreeMap<String, u64>,
+    auto_restart_generation: u64,
+}
+
+impl World {
+    fn coordinator_reserves(&self, id: &str) -> bool {
+        self.trade.reserves_account(id) || self.bootstrap.reserves_account(id)
+    }
+
+    fn dispatch_tracked_auto(&mut self, id: &str, kind: AutoKind, review: Option<bool>) {
+        self.auto_restart_generation += 1;
+        let generation = self.auto_restart_generation;
+        self.auto_restart_dispatched
+            .insert(id.to_owned(), generation);
+        let command = match review {
+            Some(review) => AccountCommand::RestoreAutoTracked {
+                kind,
+                review,
+                generation,
+            },
+            None => AccountCommand::StartAutoTracked { kind, generation },
+        };
+        self.manager.send(id, command);
+    }
+
+    /// Dispatch each saved intent once per process, then retire it only after
+    /// the worker acknowledges that exact request and verifies a terminal state.
+    fn reconcile_auto_intents(&mut self) -> Vec<String> {
+        let mut restore = Vec::new();
+        let mut finished = Vec::new();
+        for (id, intent) in &self.stored.auto_restart_intents {
+            if self.coordinator_reserves(id) {
+                continue;
+            }
+            let Some(snapshot) = self.manager.snapshot(id) else {
+                // Do not orphan a valid intent if a worker is temporarily absent.
+                if self.stored.auto_restart_policy(id, intent.kind).is_none() {
+                    finished.push(id.clone());
+                }
+                continue;
+            };
+            if let Some(generation) = self.auto_restart_dispatched.get(id) {
+                if snapshot.auto_restart_generation == *generation
+                    && snapshot.auto_restart_record.is_none()
+                {
+                    finished.push(id.clone());
+                }
+            } else {
+                let review = intent.policy == AutoRestartPolicy::Review
+                    || snapshot.restart_policy(intent.kind) == AutoRestartPolicy::Review
+                    || self.stored.auto_restart_policy(id, intent.kind)
+                        != Some(AutoRestartPolicy::Resume);
+                restore.push((id.clone(), intent.kind, review));
+            }
+        }
+        for (id, kind, review) in restore {
+            self.dispatch_tracked_auto(&id, kind, Some(review));
+        }
+        finished
+    }
 }
 
 #[derive(Clone)]
@@ -84,17 +144,23 @@ pub struct AppState {
 
 fn trade_now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 impl AppState {
     pub fn new(vault: Vault, stored: Stored, config: WebConfig) -> Self {
         let manager = AccountManager::from_store_with_data_dir(&stored.core(), vault.data_dir());
-        let trade = stored
+        let mut trade = stored
             .trade_config
             .clone()
             .map(TradeCoordinator::new)
             .unwrap_or_default();
+        if let Some(checkpoint) = stored.trade_checkpoint.clone() {
+            trade.restore_checkpoint(checkpoint);
+        }
         let bootstrap = stored
             .bootstrap_config
             .clone()
@@ -105,28 +171,72 @@ impl AppState {
             manager,
             trade,
             bootstrap,
+            auto_restart_dispatched: BTreeMap::new(),
+            auto_restart_generation: 0,
         }));
-        let tick_world = Arc::clone(&world);
+        let vault = Arc::new(vault);
+        let tick_world = Arc::downgrade(&world);
+        let tick_vault = Arc::downgrade(&vault);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(50));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut trade_retry_at = 0;
+                let mut auto_restart_retry_at = 0;
                 loop {
                     ticker.tick().await;
-                    let mut w = tick_world.lock().await;
-                    if w.trade.is_running() || w.bootstrap.is_running() {
-                        let now = trade_now_ms();
-                        let World {
-                            ref mut trade,
-                            ref mut bootstrap,
-                            ref manager,
-                            ..
-                        } = *w;
-                        if trade.is_running() {
-                            trade.step(now, manager);
+                    let (Some(world), Some(vault)) = (tick_world.upgrade(), tick_vault.upgrade())
+                    else {
+                        break;
+                    };
+                    let mut w = world.lock().await;
+                    let now = trade_now_ms();
+                    let World {
+                        ref mut trade,
+                        ref mut bootstrap,
+                        ref manager,
+                        ref stored,
+                        ..
+                    } = *w;
+                    if trade.is_running() {
+                        trade.step_persisted(now, manager, stored.trade_checkpoint.as_ref());
+                    }
+                    if bootstrap.is_running() {
+                        bootstrap.step(now, manager, trade.config());
+                    }
+                    let finished = w.reconcile_auto_intents();
+                    if now >= auto_restart_retry_at && !finished.is_empty() {
+                        let mut next = w.stored.clone();
+                        for id in &finished {
+                            next.auto_restart_intents.remove(id);
                         }
-                        if bootstrap.is_running() {
-                            bootstrap.step(now, manager, trade.config());
+                        match vault.save_async(&next).await {
+                            Ok(()) => {
+                                w.stored = next;
+                                for id in finished {
+                                    w.auto_restart_dispatched.remove(&id);
+                                }
+                            }
+                            Err(err) => {
+                                auto_restart_retry_at = trade_now_ms().saturating_add(2_000);
+                                eprintln!("Khong the xoa y dinh khoi phuc Auto: {err}");
+                            }
+                        }
+                    }
+                    if now >= trade_retry_at {
+                        let checkpoint = w.trade.checkpoint();
+                        if checkpoint != w.stored.trade_checkpoint {
+                            let mut next = w.stored.clone();
+                            next.trade_checkpoint = checkpoint;
+                            // Keep the last acknowledged checkpoint until the vault write succeeds.
+                            // The coordinator must not send final confirmations in the meantime.
+                            match vault.save_async(&next).await {
+                                Ok(()) => w.stored = next,
+                                Err(err) => {
+                                    trade_retry_at = trade_now_ms().saturating_add(2_000);
+                                    eprintln!("Khong the luu tien do Auto Giao Dich: {err}");
+                                }
+                            }
                         }
                     }
                 }
@@ -135,7 +245,7 @@ impl AppState {
         Self {
             world,
             auth: Arc::new(Mutex::new(Auth::new())),
-            vault: Arc::new(vault),
+            vault,
             config,
             login_gate: Arc::new(Semaphore::new(1)),
         }
@@ -471,6 +581,7 @@ fn clean(value: &mut Value, passwords: &[&str]) {
     }
 }
 fn public_world(world: &World, selected: Option<&str>) -> Value {
+    let store = world.stored.core();
     let passwords: Vec<&str> = world
         .stored
         .accounts
@@ -485,7 +596,19 @@ fn public_world(world: &World, selected: Option<&str>) -> Value {
     }).collect();
     let detail = selected
         .and_then(|id| world.manager.snapshot(id))
-        .map(|snap| {
+        .map(|mut snap| {
+            // Overlay persisted settings & preset name so immediate refreshes after saving
+            // never read stale worker snapshots still queued behind an mpsc channel.
+            if let Some(acc) = world
+                .stored
+                .accounts
+                .accounts
+                .iter()
+                .find(|a| a.id == snap.account_id)
+            {
+                snap.settings = store.effective_settings(acc);
+                snap.preset_name = acc.preset.clone();
+            }
             let mut value = serde_json::to_value(&snap).unwrap_or(Value::Null);
             clean(&mut value, &passwords);
             value
@@ -506,7 +629,13 @@ async fn trade_config(
 ) -> Result<Json<Value>> {
     let mut world = state.world.lock().await;
     if world.bootstrap.is_running() {
-        return Err(bad("Hãy Dừng Tạo Acc Treo trước khi sửa cấu hình Auto Giao Dịch"));
+        return Err(bad(
+            "Hãy Dừng Tạo Acc Treo trước khi sửa cấu hình Auto Giao Dịch",
+        ));
+    }
+    // A completed run may still be waiting for its final checkpoint to clear.
+    if world.stored.trade_checkpoint.is_some() {
+        return Err(bad("Hãy Dừng Auto Giao Dịch trước khi sửa cấu hình"));
     }
     let prev_cfg = world.trade.config().clone();
     world.trade.update_config(cfg).map_err(|e| bad(&e))?;
@@ -522,30 +651,76 @@ async fn trade_config(
 }
 
 async fn trade_start(State(state): State<AppState>) -> Result<Json<Value>> {
-    let mut world = state.world.lock().await;
-    if world.bootstrap.is_running() {
-        return Err(bad("Tạo Acc Treo đang chạy; hãy dừng trước khi chạy Auto Giao Dịch"));
-    }
-    let World {
-        ref mut trade,
-        ref manager,
-        ..
-    } = *world;
-    trade.start(trade_now_ms(), manager).map_err(|e| bad(&e))?;
-    let snap = trade.snapshot(manager);
-    Ok(Json(json!({"trade": snap})))
+    // The save and its in-memory commit must finish even if the HTTP client disconnects.
+    tokio::spawn(async move {
+        let mut world = state.world.lock().await;
+        if world.bootstrap.is_running() {
+            return Err(bad(
+                "Tạo Acc Treo đang chạy; hãy dừng trước khi chạy Auto Giao Dịch",
+            ));
+        }
+        if !world.trade.is_running() {
+            let World {
+                ref mut trade,
+                ref manager,
+                ..
+            } = *world;
+            trade.start(trade_now_ms(), manager).map_err(|e| bad(&e))?;
+            let mut next = world.stored.clone();
+            next.trade_checkpoint = world.trade.checkpoint();
+            let saved = if next.trade_checkpoint.is_some() {
+                save(&state, &next).await
+            } else {
+                Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Không thể tạo tiến độ Auto Giao Dịch".into(),
+                ))
+            };
+            if let Err(err) = saved {
+                let World {
+                    ref mut trade,
+                    ref manager,
+                    ..
+                } = *world;
+                trade.stop(manager, "Không thể lưu tiến độ Auto Giao Dịch");
+                return Err(err);
+            }
+            world.stored = next;
+        }
+        let snap = world.trade.snapshot(&world.manager);
+        Ok(Json(json!({"trade": snap})))
+    })
+    .await
+    .map_err(|_| trade_task_failed())?
 }
 
 async fn trade_stop(State(state): State<AppState>) -> Result<Json<Value>> {
-    let mut world = state.world.lock().await;
-    let World {
-        ref mut trade,
-        ref manager,
-        ..
-    } = *world;
-    trade.stop(manager, "Người dùng bấm Dừng");
-    let snap = trade.snapshot(manager);
-    Ok(Json(json!({"trade": snap})))
+    tokio::spawn(async move {
+        let mut world = state.world.lock().await;
+        if world.stored.trade_checkpoint.is_some() {
+            let mut next = world.stored.clone();
+            next.trade_checkpoint = None;
+            save(&state, &next).await?;
+            world.stored = next;
+        }
+        let World {
+            ref mut trade,
+            ref manager,
+            ..
+        } = *world;
+        trade.stop(manager, "Người dùng bấm Dừng");
+        let snap = trade.snapshot(manager);
+        Ok(Json(json!({"trade": snap})))
+    })
+    .await
+    .map_err(|_| trade_task_failed())?
+}
+
+fn trade_task_failed() -> ApiError {
+    ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Không thể hoàn tất thao tác Auto Giao Dịch".into(),
+    )
 }
 
 async fn bootstrap_config(
@@ -571,7 +746,9 @@ async fn bootstrap_config(
 async fn bootstrap_start(State(state): State<AppState>) -> Result<Json<Value>> {
     let mut world = state.world.lock().await;
     if world.trade.is_running() {
-        return Err(bad("Auto Giao Dịch đang chạy; hãy dừng trước khi chạy Tạo Acc Treo"));
+        return Err(bad(
+            "Auto Giao Dịch đang chạy; hãy dừng trước khi chạy Tạo Acc Treo",
+        ));
     }
     let World {
         ref mut bootstrap,
@@ -743,7 +920,9 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
         return Err(bad("Invalid setting: auto_san_boss.delay_switch_boss_ms"));
     }
     if !(1..=120).contains(&sb.boss_damage_timeout_sec) {
-        return Err(bad("Invalid setting: auto_san_boss.boss_damage_timeout_sec"));
+        return Err(bad(
+            "Invalid setting: auto_san_boss.boss_damage_timeout_sec",
+        ));
     }
     if !(0..=15_000).contains(&sb.boss_teleport_lead_ms) {
         return Err(bad("Invalid setting: auto_san_boss.boss_teleport_lead_ms"));
@@ -759,9 +938,7 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     {
         return Err(bad("Invalid setting: auto_san_boss.selected_bosses_normal"));
     }
-    if sb.selected_bosses_vip.len() > 256
-        || sb.selected_bosses_vip.iter().any(|s| s.len() > 128)
-    {
+    if sb.selected_bosses_vip.len() > 256 || sb.selected_bosses_vip.iter().any(|s| s.len() > 128) {
         return Err(bad("Invalid setting: auto_san_boss.selected_bosses_vip"));
     }
     if sb.selected_skill_ids.len() > 256 || sb.selected_skill_ids.iter().any(|&id| id < 0) {
@@ -784,7 +961,9 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     }
     let tx = &settings.auto_trich_xuat;
     if !(1..=86_400).contains(&tx.extract_delay_seconds) {
-        return Err(bad("Invalid setting: auto_trich_xuat.extract_delay_seconds"));
+        return Err(bad(
+            "Invalid setting: auto_trich_xuat.extract_delay_seconds",
+        ));
     }
     if !(100..=5_000).contains(&tx.menu_retry_delay_ms) {
         return Err(bad("Invalid setting: auto_trich_xuat.menu_retry_delay_ms"));
@@ -809,6 +988,40 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
         })
     {
         return Err(bad("Invalid setting: auto_trich_xuat.items"));
+    }
+    let fq = &settings.auto_farm_quai;
+    if !(20..=5_000).contains(&fq.attack_delay_ms) {
+        return Err(bad("Invalid setting: auto_farm_quai.attack_delay_ms"));
+    }
+    if !(5..=95).contains(&fq.eat_pean_percent) {
+        return Err(bad("Invalid setting: auto_farm_quai.eat_pean_percent"));
+    }
+    if fq.saved_map_name.len() > 128 {
+        return Err(bad("Invalid setting: auto_farm_quai.saved_map_name"));
+    }
+    if !(-1..=127).contains(&fq.saved_zone_id) {
+        return Err(bad("Invalid setting: auto_farm_quai.saved_zone_id"));
+    }
+    if !(-1..=30_000).contains(&fq.saved_x) {
+        return Err(bad("Invalid setting: auto_farm_quai.saved_x"));
+    }
+    if !(-1..=30_000).contains(&fq.saved_y) {
+        return Err(bad("Invalid setting: auto_farm_quai.saved_y"));
+    }
+    if fq.selected_skill_ids.len() > 256 || fq.selected_skill_ids.iter().any(|&id| id < 0) {
+        return Err(bad("Invalid setting: auto_farm_quai.selected_skill_ids"));
+    }
+    if fq.mob_template_filter.len() > 256 {
+        return Err(bad("Invalid setting: auto_farm_quai.mob_template_filter"));
+    }
+    if fq.items.len() > 128
+        || fq.items.iter().any(|item| {
+            item.item_id < 0
+                || item.item_name.len() > 128
+                || !(5..=86_400).contains(&item.delay_seconds)
+        })
+    {
+        return Err(bad("Invalid setting: auto_farm_quai.items"));
     }
     Ok(())
 }
@@ -887,10 +1100,20 @@ async fn edit_account(
         return Err(bad("Không đổi ID của acc hiện có"));
     }
     if account.password.is_empty() {
-        account.password = old.password;
+        account.password = old.password.clone();
     }
-    account.overrides = old.overrides;
+    account.overrides = if account.preset != old.preset {
+        None
+    } else {
+        old.overrides
+    };
     validate_account(&account, &world.stored)?;
+    let identity_changed = account.server != old.server
+        || account.username != old.username
+        || account.password != old.password;
+    if identity_changed {
+        ensure_not_reserved(&world, std::slice::from_ref(&id))?;
+    }
     let mut next = world.stored.clone();
     *next
         .accounts
@@ -898,7 +1121,13 @@ async fn edit_account(
         .iter_mut()
         .find(|a| a.id == id)
         .unwrap() = account.clone();
+    let stopped = identity_changed && next.auto_restart_intents.remove(&id).is_some();
+    next.promote_auto_restart_policies();
     save(&state, &next).await?;
+    if stopped {
+        world.auto_restart_dispatched.remove(&id);
+        world.manager.send(&id, AccountCommand::Disconnect);
+    }
     let store = next.core();
     world.manager.send(
         &id,
@@ -925,18 +1154,27 @@ async fn delete_accounts(
     State(state): State<AppState>,
     Json(input): Json<Ids>,
 ) -> Result<Json<Value>> {
-    let mut world = state.world.lock().await;
-    ids_exist(&world.stored, &input.ids)?;
-    let mut next = world.stored.clone();
-    next.accounts
-        .accounts
-        .retain(|a| !input.ids.contains(&a.id));
-    save(&state, &next).await?;
-    for id in &input.ids {
-        world.manager.remove_account(id);
-    }
-    world.stored = next;
-    Ok(Json(json!({"ok":true})))
+    tokio::spawn(async move {
+        let mut world = state.world.lock().await;
+        ids_exist(&world.stored, &input.ids)?;
+        ensure_not_reserved(&world, &input.ids)?;
+        let mut next = world.stored.clone();
+        next.accounts
+            .accounts
+            .retain(|a| !input.ids.contains(&a.id));
+        for id in &input.ids {
+            next.auto_restart_intents.remove(id);
+        }
+        save(&state, &next).await?;
+        world.stored = next;
+        for id in &input.ids {
+            world.auto_restart_dispatched.remove(id);
+            world.manager.remove_account(id);
+        }
+        Ok(Json(json!({"ok":true})))
+    })
+    .await
+    .map_err(|_| account_task_failed())?
 }
 #[derive(Deserialize)]
 struct SettingsInput {
@@ -956,33 +1194,67 @@ async fn settings(
             account.overrides = Some(input.settings.clone());
         }
     }
+    next.promote_auto_restart_policies();
     save(&state, &next).await?;
     world.manager.broadcast(
         &input.ids,
         AccountCommand::UpdateSettings {
-            settings: input.settings,
+            settings: input.settings.clone(),
             preset_name: None,
         },
     );
     world.stored = next;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"settings":input.settings})))
+}
+#[derive(Deserialize)]
+struct PresetInput {
+    label: String,
+    #[serde(default)]
+    settings: ToolSettings,
+    #[serde(default)]
+    bind_ids: Vec<String>,
+    #[serde(default)]
+    sync_existing_overrides: bool,
 }
 async fn preset(
     State(state): State<AppState>,
     Path(name): Path<String>,
-    Json(preset): Json<PresetConfig>,
+    Json(input): Json<PresetInput>,
 ) -> Result<Json<Value>> {
-    validate_settings(&preset.settings)?;
-    if !valid_id(&name) || preset.label.trim().is_empty() || preset.label.len() > 200 {
+    validate_settings(&input.settings)?;
+    if !valid_id(&name) || input.label.trim().is_empty() || input.label.len() > 200 {
         return Err(bad("Tên preset không hợp lệ"));
     }
     let mut world = state.world.lock().await;
+    if !input.bind_ids.is_empty() {
+        ids_exist(&world.stored, &input.bind_ids)?;
+    }
     let mut next = world.stored.clone();
-    next.presets.presets.insert(name.clone(), preset);
+    next.presets.presets.insert(
+        name.clone(),
+        PresetConfig {
+            label: input.label,
+            settings: input.settings.clone(),
+        },
+    );
+    let mut updated_ids = Vec::new();
+    for account in &mut next.accounts.accounts {
+        if input.bind_ids.contains(&account.id) {
+            account.preset = name.clone();
+            account.overrides = None;
+            updated_ids.push(account.id.clone());
+        } else if account.preset == name && input.sync_existing_overrides {
+            account.overrides = None;
+            updated_ids.push(account.id.clone());
+        } else if account.preset == name && account.overrides.is_none() {
+            updated_ids.push(account.id.clone());
+        }
+    }
+    next.promote_auto_restart_policies();
     save(&state, &next).await?;
     let store = next.core();
     for account in &next.accounts.accounts {
-        if account.preset == name && account.overrides.is_none() {
+        if updated_ids.contains(&account.id) {
             world.manager.send(
                 &account.id,
                 AccountCommand::UpdateSettings {
@@ -993,7 +1265,7 @@ async fn preset(
         }
     }
     world.stored = next;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"settings":input.settings})))
 }
 async fn delete_preset(
     State(state): State<AppState>,
@@ -1045,16 +1317,17 @@ async fn apply_preset(
             account.overrides = None;
         }
     }
+    next.promote_auto_restart_policies();
     save(&state, &next).await?;
     world.manager.broadcast(
         &input.ids,
         AccountCommand::UpdateSettings {
-            settings: preset.settings,
+            settings: preset.settings.clone(),
             preset_name: Some(input.name),
         },
     );
     world.stored = next;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"settings":preset.settings})))
 }
 async fn server(
     State(state): State<AppState>,
@@ -1218,6 +1491,15 @@ async fn command(
         Action::RefreshSkills => AccountCommand::RefreshSkills,
         _ => return Err(bad("Thông số lệnh không hợp lệ")),
     };
+    if matches!(
+        cmd,
+        AccountCommand::StartAuto(_) | AccountCommand::StopAuto(_) | AccountCommand::Disconnect
+    ) {
+        // Persist and dispatch under one lock, even if the HTTP request is dropped.
+        return tokio::spawn(async move { durable_auto_command(&state, input.ids, cmd).await })
+            .await
+            .map_err(|_| account_task_failed())?;
+    }
     let world = state.world.lock().await;
     ids_exist(&world.stored, &input.ids)?;
     if matches!(cmd, AccountCommand::RetryTravel)
@@ -1244,6 +1526,58 @@ async fn command(
         return Err(bad("Thao tác này cần chọn đúng một tài khoản"));
     }
     world.manager.broadcast(&input.ids, cmd);
+    Ok(Json(json!({"ok":true})))
+}
+
+fn account_task_failed() -> ApiError {
+    ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Không thể hoàn tất thao tác tài khoản".into(),
+    )
+}
+
+fn ensure_not_reserved(world: &World, ids: &[String]) -> Result<()> {
+    if ids.iter().any(|id| world.coordinator_reserves(id)) {
+        return Err(ApiError(StatusCode::CONFLICT, "Hãy dừng Auto Giao Dịch hoặc Tạo Acc Treo trước khi thay đổi các tài khoản đang tham gia".into()));
+    }
+    Ok(())
+}
+
+async fn durable_auto_command(
+    state: &AppState,
+    mut ids: Vec<String>,
+    cmd: AccountCommand,
+) -> Result<Json<Value>> {
+    let mut world = state.world.lock().await;
+    ids_exist(&world.stored, &ids)?;
+    ensure_not_reserved(&world, &ids)?;
+    ids.sort();
+    ids.dedup();
+    let mut next = world.stored.clone();
+    if let AccountCommand::StartAuto(kind) = cmd {
+        for id in &ids {
+            let policy = next.auto_restart_policy(id, kind).ok_or_else(missing)?;
+            next.auto_restart_intents
+                .insert(id.clone(), AutoRestartIntent { kind, policy });
+        }
+        save(state, &next).await?;
+        world.stored = next;
+        for id in &ids {
+            world.dispatch_tracked_auto(id, kind, None);
+        }
+    } else {
+        for id in &ids {
+            next.auto_restart_intents.remove(id);
+        }
+        if next.auto_restart_intents != world.stored.auto_restart_intents {
+            save(state, &next).await?;
+            world.stored = next;
+        }
+        for id in &ids {
+            world.auto_restart_dispatched.remove(id);
+        }
+        world.manager.broadcast(&ids, cmd);
+    }
     Ok(Json(json!({"ok":true})))
 }
 

@@ -4,9 +4,11 @@ use aes_gcm::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
     Aes256Gcm, Nonce,
 };
-use nro_core::{AccountsFile, AppConfigStore, PresetsFile};
+use nro_autos::AutoKind;
+use nro_core::{AccountsFile, AppConfigStore, AutoRestartPolicy, PresetsFile};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -18,6 +20,12 @@ pub struct Owner {
     pub password_hash: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AutoRestartIntent {
+    pub kind: AutoKind,
+    pub policy: AutoRestartPolicy,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Stored {
     pub owner: Owner,
@@ -26,10 +34,47 @@ pub struct Stored {
     #[serde(default)]
     pub trade_config: Option<nro_core::TradeQueueConfig>,
     #[serde(default)]
+    pub trade_checkpoint: Option<nro_core::TradeCheckpoint>,
+    #[serde(default)]
     pub bootstrap_config: Option<nro_core::AccBootstrapConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) auto_restart_intents: BTreeMap<String, AutoRestartIntent>,
 }
 
 impl Stored {
+    pub(crate) fn auto_restart_policy(
+        &self,
+        id: &str,
+        kind: AutoKind,
+    ) -> Option<AutoRestartPolicy> {
+        let account = self
+            .accounts
+            .accounts
+            .iter()
+            .find(|account| account.id == id)?;
+        Some(nro_core::restart_policy(
+            &self.core().effective_settings(account),
+            kind,
+        ))
+    }
+
+    /// Never downgrade a previously accepted Review intent after settings edits.
+    pub(crate) fn promote_auto_restart_policies(&mut self) {
+        if self.auto_restart_intents.is_empty() {
+            return;
+        }
+        let core = self.core();
+        for account in &self.accounts.accounts {
+            if let Some(intent) = self.auto_restart_intents.get_mut(&account.id) {
+                if nro_core::restart_policy(&core.effective_settings(account), intent.kind)
+                    == AutoRestartPolicy::Review
+                {
+                    intent.policy = AutoRestartPolicy::Review;
+                }
+            }
+        }
+    }
+
     pub fn core(&self) -> AppConfigStore {
         // Core only resolves settings/endpoints. All web persistence goes
         // through Vault; never call the desktop plaintext save() here.
@@ -42,7 +87,9 @@ impl Stored {
 }
 
 enum VaultBackend {
-    Local { path: PathBuf },
+    Local {
+        path: PathBuf,
+    },
     #[cfg(feature = "supabase")]
     Supabase(SupabaseStore),
 }
@@ -147,7 +194,9 @@ impl Vault {
             accounts: AccountsFile::default(),
             presets: PresetsFile::default(),
             trade_config: None,
+            trade_checkpoint: None,
             bootstrap_config: None,
+            auto_restart_intents: BTreeMap::new(),
         };
         // Exclusive creation also prevents a concurrent setup from replacing
         // an owner initialized between the existence check and this write.
@@ -187,7 +236,9 @@ impl Vault {
             accounts: AccountsFile::default(),
             presets: PresetsFile::default(),
             trade_config: None,
+            trade_checkpoint: None,
             bootstrap_config: None,
+            auto_restart_intents: BTreeMap::new(),
         };
         let bytes = vault.seal(&stored)?;
         store.insert_vault(&bytes).await?;
@@ -254,15 +305,17 @@ impl Vault {
     }
 
     pub fn load(&self) -> Result<Stored, String> {
-        let VaultBackend::Local { path } = &self.backend else {
-            return Err("Vault Supabase cần đọc bất đồng bộ".into());
+        let path = match &self.backend {
+            VaultBackend::Local { path } => path,
+            #[cfg(feature = "supabase")]
+            VaultBackend::Supabase(_) => return Err("Vault Supabase cần đọc bất đồng bộ".into()),
         };
-        let bytes = fs::read(path)
-            .map_err(|_| "Chưa thiết lập dashboard hoặc không đọc được dữ liệu")?;
+        let bytes =
+            fs::read(path).map_err(|_| "Chưa thiết lập dashboard hoặc không đọc được dữ liệu")?;
         self.unseal(&bytes)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "supabase"))]
     pub async fn load_async(&self) -> Result<Stored, String> {
         match &self.backend {
             VaultBackend::Local { path } => {
@@ -313,8 +366,10 @@ impl Vault {
 
     #[cfg(test)]
     pub fn save(&self, state: &Stored) -> Result<(), String> {
-        let VaultBackend::Local { path } = &self.backend else {
-            return Err("Vault Supabase cần lưu bất đồng bộ".into());
+        let path = match &self.backend {
+            VaultBackend::Local { path } => path,
+            #[cfg(feature = "supabase")]
+            VaultBackend::Supabase(_) => return Err("Vault Supabase cần lưu bất đồng bộ".into()),
         };
         let bytes = self.seal(state)?;
         Self::save_local_bytes(path, &bytes)

@@ -55,7 +55,16 @@ pub(super) async fn import_accounts(
         validate_account(account, &next)?;
     }
     if !input.preview {
+        let replaced: Vec<_> = ids.iter().cloned().collect();
+        ensure_not_reserved(&world, &replaced)?;
+        for id in &replaced {
+            next.auto_restart_intents.remove(id);
+        }
+        next.promote_auto_restart_policies();
         save(&state, &next).await?;
+        for id in &replaced {
+            world.auto_restart_dispatched.remove(id);
+        }
         let store = next.core();
         for account in &store.accounts_file.accounts {
             if ids.contains(&account.id) {

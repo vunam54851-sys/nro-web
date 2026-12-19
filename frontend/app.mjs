@@ -1,8 +1,8 @@
-import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone} from './model.mjs';
+import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
-const S={meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,bootstrap:null,bootstrapDraft:null,bootstrapDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,pending:false,csrf:'',token:sessionStorage.getItem('nro_session_token')||'',schema:[],logFollow:true,renderKey:null};
+const S={meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,draftAccountId:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,bootstrap:null,bootstrapDraft:null,bootstrapDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,pending:false,csrf:'',token:sessionStorage.getItem('nro_session_token')||'',schema:[],logFollow:true,renderKey:null};
 
 const SVG_NS='http://www.w3.org/2000/svg';
 const ICON_PATHS={
@@ -45,10 +45,17 @@ function applyTheme(theme){
 }
 try{applyTheme(localStorage.getItem('nro_theme')||'dark');}catch{applyTheme('dark');}
 
+const uiEvents=new WeakMap();
+function setUiEvent(el,type,handler){
+  let events=uiEvents.get(el);
+  if(!events){events=new Map();uiEvents.set(el,events);}
+  if(!events.has(type))el.addEventListener(type,event=>events.get(type)?.(event));
+  events.set(type,handler);
+}
 function E(tag,attrs={},...children){
   const el=document.createElement(tag);
   for(const [key,value] of Object.entries(attrs)){
-    if(key.startsWith('on') && typeof value==='function') el.addEventListener(key.slice(2).toLowerCase(),value);
+    if(key.startsWith('on') && typeof value==='function') setUiEvent(el,key.slice(2).toLowerCase(),value);
     else if(['value','checked','disabled','hidden','selected','readOnly','required'].includes(key)) el[key]=value;
     else if(value!==null && value!==undefined) el.setAttribute(key,value);
   }
@@ -73,16 +80,45 @@ async function api(path,{method='GET',body,silent=false}={}){
 async function perform(task){if(S.pending)return;S.pending=true;try{await task();}catch(error){toast(error.message,true);}finally{S.pending=false;}}
 function connection(online,text){$('connection-dot').classList.toggle('online',online);$('connection-text').textContent=text;}
 function setText(el,text){if(el&&el.textContent!==text)el.textContent=text;}
-function showLogin(){S.loggedIn=false;S.csrf='';S.token='';sessionStorage.removeItem('nro_session_token');clearTimeout(S.retry);if(S.socket){S.socket.onclose=null;S.socket.close();S.socket=null;}$('login-view').hidden=false;$('app-view').hidden=true;$('login-password').value='';$('login-password').type='password';const toggle=$('toggle-password');if(toggle){toggle.setAttribute('aria-pressed','false');toggle.setAttribute('aria-label','Hiện mật khẩu');const old=toggle.querySelector('svg');if(old)old.replaceWith(svgIcon('eye',''));}S.detail=null;S.draft=null;S.dirty=false;S.rowIdsSig='';S.detailStatusSig='';S.overviewDomAcc=null;S.bagSig='';S.detailLogSig='';$('account-rows').replaceChildren();$('detail-content').replaceChildren();if($('dialog').open)$('dialog').close();}
+function ensureDraft(detail){
+  if(!detail)return null;
+  if(!S.draft || S.draftAccountId!==detail.account_id){
+    S.draft=normalizeSettings(detail.settings,S.defaults);
+    S.draftAccountId=detail.account_id;
+  }
+  return S.draft;
+}
+function flushActiveInput(){
+  const active=document.activeElement;
+  if(active && active.matches('input,textarea,select')){
+    active.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+}
+function rerenderCurrentView(){
+  S.renderKey=null;S.sanBossDomAcc=null;S.txDomAcc=null;S.fqDomAcc=null;S.rtDomAcc=null;
+  if(S.nav==='dashboard')renderDetail(true);
+  if(S.nav==='sanboss')renderSanBoss(true);
+  if(S.nav==='trichxuat')renderTrichXuat(true);
+  if(S.nav==='farmquai')renderFarmQuai(true);
+  if(S.nav==='rongthan')renderRongThan(true);
+}
+function syncDraftFromWorld({clearDirty=true}={}){
+  S.draft=S.detail?normalizeSettings(S.detail.settings,S.defaults):null;
+  S.draftAccountId=S.detail?.account_id||null;
+  if(clearDirty)S.dirty=false;
+  rerenderCurrentView();
+}
+function showLogin(){S.loggedIn=false;S.csrf='';S.token='';sessionStorage.removeItem('nro_session_token');clearTimeout(S.retry);if(S.socket){S.socket.onclose=null;S.socket.close();S.socket=null;}$('login-view').hidden=false;$('app-view').hidden=true;$('login-password').value='';$('login-password').type='password';const toggle=$('toggle-password');if(toggle){toggle.setAttribute('aria-pressed','false');toggle.setAttribute('aria-label','Hiện mật khẩu');const old=toggle.querySelector('svg');if(old)old.replaceWith(svgIcon('eye',''));}S.detail=null;S.draft=null;S.draftAccountId=null;S.dirty=false;S.rowIdsSig='';S.detailStatusSig='';S.overviewDomAcc=null;S.bagSig='';S.detailLogSig='';$('account-rows').replaceChildren();$('detail-content').replaceChildren();if($('dialog').open)$('dialog').close();}
 async function refreshMeta(){
   const data=await api('bootstrap');S.meta=data.accounts;S.presets=data.presets.presets;S.servers=data.servers;S.defaults=data.defaults;S.fast=data.fast;
-  S.checked=cleanSelection(S.checked,S.meta);if(S.selected && !S.meta.some(a=>a.id===S.selected)){S.selected=null;S.detail=null;S.draft=null;S.dirty=false;}
+  if(S.savePreset && !S.presets[S.savePreset])S.savePreset='';
+  S.checked=cleanSelection(S.checked,S.meta);if(S.selected && !S.meta.some(a=>a.id===S.selected)){S.selected=null;S.detail=null;S.draft=null;S.draftAccountId=null;S.dirty=false;}
 }
 function acceptWorld(data){
   S.accounts=data.accounts;S.detail=data.detail;S.checked=cleanSelection(S.checked,S.accounts);
   if(data.trade){S.trade=data.trade;if(!S.tradeDraft||(S.trade.running&&!$('dialog').open)||(!S.tradeDirty&&!$('dialog').open))S.tradeDraft=clone(data.trade.config);}
   if(data.bootstrap){S.bootstrap=data.bootstrap;if(!S.bootstrapDraft||(S.bootstrap.running&&!$('dialog').open)||(!S.bootstrapDirty&&!$('dialog').open))S.bootstrapDraft=clone(data.bootstrap.config);}
-  if(S.detail && !S.draft)S.draft=clone(S.detail.settings);
+  if(S.detail)ensureDraft(S.detail);
   if(S.nav==='dashboard'){renderRows();renderMetrics();renderDetail();}
   if(S.nav==='trade')renderTrade();if(S.nav==='bootstrap')renderBootstrap();if(S.nav==='sanboss')renderSanBoss(false);if(S.nav==='trichxuat')renderTrichXuat(false);if(S.nav==='farmquai')renderFarmQuai(false);if(S.nav==='rongthan')renderRongThan(false);setText($('last-update'),`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`);
 }
@@ -103,7 +139,7 @@ async function connectSocket(){
 async function selectAccount(id){
   if(id===S.selected)return;
   if(S.dirty && !await confirmDialog('Đổi tài khoản?','Bạn có thay đổi cài đặt chưa áp dụng. Bỏ bản nháp để xem tài khoản khác?','Bỏ bản nháp'))return;
-  S.selected=id;S.detail=null;S.draft=null;S.dirty=false;S.renderKey=null;S.detailStatusSig='';S.overviewDomAcc=null;S.bagSig='';S.detailLogSig='';
+  S.selected=id;S.detail=null;S.draft=null;S.draftAccountId=null;S.dirty=false;S.renderKey=null;S.detailStatusSig='';S.overviewDomAcc=null;S.bagSig='';S.detailLogSig='';
   if(S.socket?.readyState===WebSocket.OPEN)S.socket.send(JSON.stringify({account:id}));
   await loadWorld();
   if(S.nav==='sanboss')renderSanBoss(true);
@@ -113,6 +149,8 @@ async function selectAccount(id){
 }
 function renderMetrics(){const v=totals(S.accounts),fc=filterCounts(S.accounts);$('metric-online').replaceChildren(String(v.online),E('span',{},`/ ${S.accounts.length}`));for(const key of ['running','paused','ruby','coupon'])$(`metric-${key}`).textContent=fmt(v[key]);$('nav-count').textContent=S.accounts.length;$('account-count').textContent=S.accounts.length;for(const el of document.querySelectorAll('[data-filter-count]'))el.textContent=fmt(fc[el.dataset.filterCount]??0);}
 function badgeSpec(account){
+  const reason=autoLabel(account.auto_status);
+  if(reason.startsWith('Chờ đối soát sau khi NroWeb'))return {className:'badge wait',title:reason,text:'Chờ đối soát'};
   const auto=autoTag(account.auto_status),tone=statusTone(account),running=account.online&&auto==='Running';
   const text=account.is_dead?'Đang chết':account.online?({Running:'Đang chạy',Paused:'Tạm dừng',Stopped:'Đã dừng'}[auto]||'Online'):account.connection_label;
   return {className:`badge ${tone}${running?' running':''}`,title:autoLabel(account.auto_status),text};
@@ -255,11 +293,50 @@ function renderLog(detail){
   return E('div',{},E('div',{class:'log-toolbar'},E('span',{},`${detail.logs.length} dòng gần nhất`),E('label',{class:'field checkbox'},check,E('span',{},'Theo dõi mới'))),E('div',{class:'log-entries'},...(detail.logs.length?detail.logs.map(log=>E('div',{class:`log-entry ${log.level}`},E('time',{},log.time),log.message)):[E('p',{class:'subtle-note'},'Log sẽ xuất hiện sau khi gửi lệnh hoặc kết nối.')])));
 }
 function markDirty(){S.dirty=true;const note=$('dirty-note');if(note){note.textContent='Có thay đổi chưa áp dụng';note.className='dirty-note is-dirty';}}
+function buildPresetBar(validateFn){
+  const accId=S.detail?.account_id||S.selected;
+  const meta=accId?S.meta.find(a=>a.id===accId):null;
+  const presetEntries=Object.entries(S.presets||{});
+  const selectedKey=(S.savePreset && S.presets[S.savePreset])
+    ?S.savePreset
+    :((meta?.preset && S.presets[meta.preset])?meta.preset:(presetEntries[0]?.[0]||''));
+  const presetChoice=selectOptions(presetEntries.map(([key,v])=>[key,`${v.label} (${key})`]),selectedKey);
+  presetChoice.setAttribute('aria-label','Chọn preset cấu hình');
+  presetChoice.addEventListener('change',()=>{S.savePreset=presetChoice.value;});
+  const accPresetLabel=meta?(S.presets[meta.preset]?.label||meta.preset):'';
+  const statusEl=meta
+    ?E('span',{class:`dirty-note ${meta.has_overrides?'is-dirty':'is-synced'}`},meta.has_overrides?`Preset acc: ${accPresetLabel} (đang chỉnh riêng)`:`Preset acc: ${accPresetLabel} (đồng bộ)`)
+    :null;
+  return E('div',{class:'preset-bar'},
+    E('div',{class:'preset-bar-head'},E('strong',{},'Preset cấu hình dùng chung'),statusEl),
+    E('div',{class:'action-row m-0'},
+      presetChoice,
+      E('button',{type:'button',disabled:!accId||!selectedKey,onClick:()=>perform(async()=>{
+        const name=presetChoice.value;
+        if(!name||!S.presets[name])throw new Error('Hãy chọn preset');
+        if((S.dirty||meta?.has_overrides) && !await confirmDialog('Tải preset vào acc?',`Áp preset "${S.presets[name].label}" (${name}) cho acc ${accId}? Thay đổi riêng chưa lưu vào preset sẽ bị thay thế.`,'Tải preset'))return;
+        await api('apply-preset',{method:'POST',body:{ids:[accId],name}});
+        S.savePreset=name;
+        await refreshMeta();await loadWorld();syncDraftFromWorld({clearDirty:true});
+        toast(`Đã tải preset "${S.presets[name].label}" cho ${accId}`);
+      })},'Tải preset'),
+      E('button',{type:'button',disabled:!selectedKey,onClick:()=>perform(async()=>{
+        flushActiveInput();
+        if(validateFn && !validateFn())return;
+        await overwritePreset(presetChoice.value);
+      })},'Lưu đè preset'),
+      E('button',{type:'button',onClick:()=>{
+        flushActiveInput();
+        if(validateFn && !validateFn())return;
+        presetSaveDialog();
+      }},'Lưu preset mới')));
+}
 function renderSettings(){
-  if(!S.draft)S.draft=clone(S.detail?.settings||S.defaults);
+  if(S.detail)ensureDraft(S.detail);
+  else if(!S.draft)S.draft=normalizeSettings(null,S.defaults);
   const wrap=E('div',{id:'settings-form'}),select=E('select',{'aria-label':'Nhóm cài đặt',value:S.section,onChange:event=>{S.section=event.target.value;renderDetail(true);}});
   for(const section of S.schema)select.append(E('option',{value:section.key,selected:section.key===S.section},section.title));
-  wrap.append(select,E('p',{class:'subtle-note'},'Cấu hình đang xem là bản nháp. Áp dụng cho acc, các acc đã tick, hoặc toàn bộ tài khoản để lưu.'),E('p',{id:'dirty-note',class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa áp dụng':'Đã đồng bộ cấu hình'));
+  wrap.append(select,E('p',{class:'subtle-note'},'Cấu hình đang xem là bản nháp. Áp dụng cho acc, các acc đã tick, hoặc lưu vào Preset dùng chung.'),E('p',{id:'dirty-note',class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa áp dụng':'Đã đồng bộ cấu hình'));
   const section=S.schema.find(v=>v.key===S.section)||S.schema[0];
   if(['auto_mua_nhieu','npc_menu_helper'].includes(section.key))wrap.append(E('div',{class:'action-row'},E('button',{id:'capture-map',disabled:!canCaptureMap(S.detail),onClick:()=>{captureDestination(S.draft,section.key,S.detail);markDirty();renderDetail(true);}},'Lấy map hiện tại')));
   if(['auto_dung_nhanh','auto_gop'].includes(section.key))wrap.append(E('div',{class:'action-row'},E('button',{onClick:()=>{applyUseSpeedLevel(S.draft,section.key,1);markDirty();renderDetail(true);}},'Mức 1 (5ms × 1 · ~200 gói/s)'),E('button',{onClick:()=>{applyUseSpeedLevel(S.draft,section.key,2);markDirty();renderDetail(true);}},'Mức 2 (5ms × 2 · ~400 gói/s)'),...(section.key==='auto_gop'?[E('button',{onClick:()=>{applyFastGopBuy(S.draft);markDirty();renderDetail(true);}},'Mua Bánh/HN trần (520ms + gửi thẳng)')]:[])));
@@ -272,17 +349,16 @@ function renderSettings(){
       if(field.options){input=E('select',{'aria-label':field.label});for(const [v,label]of field.options)input.append(E('option',{value:String(v),selected:String(value)===String(v)},label));}
       else if(field.type==='boolean')input=E('input',{type:'checkbox',checked:value,'aria-label':field.label});
       else input=E('input',{type:isNumericField(field)?'number':'text',value:Array.isArray(value)?value.join(', '):value??'',...(isNumericField(field)?{min:field.min,max:field.max,step:1,required:field.type==='number'}:{}),'aria-label':field.label});
-      const change=()=>{input.setCustomValidity('');try{if(isNumericField(field)&&!input.checkValidity())return;setPath(S.draft,path,parseField(field.type==='boolean'?input.checked:input.value,field.type));markDirty();}catch(error){input.setCustomValidity(error.message);}};
-      input.addEventListener('change',change);if(isNumericField(field)||field.type==='string')input.addEventListener('input',change);
+      const commit=(strict)=>{input.setCustomValidity('');try{if(isNumericField(field)&&!input.checkValidity())return;setPath(S.draft,path,parseField(field.type==='boolean'?input.checked:input.value,field.type));markDirty();}catch(error){if(strict)input.setCustomValidity(error.message);}};
+      input.addEventListener('change',()=>commit(true));if(isNumericField(field)||field.type==='string'||field.type==='array')input.addEventListener('input',()=>commit(false));
       fields.append(E('label',{class:`field${field.type==='boolean'?' checkbox':''}`},...(field.type==='boolean'?[input,E('span',{},field.label)]:[E('span',{},field.label),input]),field.help?E('small',{},field.help):null));
     }wrap.append(fields);
   }
-  wrap.append(E('p',{class:'subtle-note'},'Mua/Gộp/NPC giữ cấu hình của lần chạy; Dừng rồi Bắt đầu lượt mới để nhận các thay đổi. Dùng Nhanh và cài đặt khôi phục nhận ngay.'),E('div',{class:'action-row'},E('button',{onClick:()=>{applyFastDelays(S.draft,S.fast);markDirty();renderDetail(true);}},'Đặt delay nhanh cho 3 Auto'),E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=clone(S.detail.settings);S.dirty=false;renderDetail(true);})},'Tải lại')));
-  const presetChoice=selectOptions(Object.entries(S.presets).map(([key,v])=>[key,`${v.label} (${key})`]),S.savePreset||S.meta.find(a=>a.id===S.selected)?.preset||Object.keys(S.presets)[0]);
-  presetChoice.addEventListener('change',()=>{S.savePreset=presetChoice.value;});
-  wrap.append(E('div',{class:'action-row'},labeled('Preset đang chọn',presetChoice),E('button',{onClick:()=>perform(async()=>{for(const input of wrap.querySelectorAll('input'))if(!input.reportValidity())return;await overwritePreset(presetChoice.value);})},'Lưu đè preset đang chọn')));
-  const apply=async ids=>{for(const control of wrap.querySelectorAll('input'))if(!control.reportValidity())return;if(!ids.length)throw new Error('Chưa chọn tài khoản');await api('settings',{method:'PUT',body:{ids,settings:S.draft}});S.dirty=false;await refreshMeta();await loadWorld();renderDetail(true);toast(`Đã áp dụng và lưu cho ${ids.length} tài khoản`);};
-  wrap.append(E('div',{class:'settings-actions'},E('button',{class:'primary',onClick:()=>perform(()=>apply([S.selected]))},'Áp dụng acc này'),E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>apply([...S.checked]))},'Áp acc đã tick'),E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng bản nháp đang xem?','Áp cho tất cả'))await apply(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ'),E('button',{onClick:()=>presetSaveDialog()},'Lưu preset')));
+  const validateSettingsInputs=()=>{for(const control of wrap.querySelectorAll('input'))if(!control.reportValidity())return false;return true;};
+  wrap.append(E('p',{class:'subtle-note'},'Mua/Gộp/NPC giữ cấu hình của lần chạy; Dừng rồi Bắt đầu lượt mới để nhận các thay đổi. Dùng Nhanh và cài đặt khôi phục nhận ngay.'),E('div',{class:'action-row'},E('button',{onClick:()=>{applyFastDelays(S.draft,S.fast);markDirty();renderDetail(true);}},'Đặt delay nhanh cho 3 Auto'),E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=normalizeSettings(S.detail.settings,S.defaults);S.draftAccountId=S.detail.account_id;S.dirty=false;renderDetail(true);})},'Tải lại')));
+  wrap.append(buildPresetBar(validateSettingsInputs));
+  const apply=async ids=>{flushActiveInput();if(!validateSettingsInputs())return;if(!ids.length)throw new Error('Chưa chọn tài khoản');await api('settings',{method:'PUT',body:{ids,settings:normalizeSettings(S.draft,S.defaults)}});await refreshMeta();await loadWorld();syncDraftFromWorld({clearDirty:true});toast(`Đã áp dụng và lưu cho ${ids.length} tài khoản`);};
+  wrap.append(E('div',{class:'settings-actions'},E('button',{class:'primary',onClick:()=>perform(()=>apply([S.selected]))},'Áp dụng acc này'),E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>apply([...S.checked]))},'Áp acc đã tick'),E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng bản nháp đang xem?','Áp cho tất cả'))await apply(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ')));
   return wrap;
 }
 
@@ -321,8 +397,8 @@ function accountDialog(edit=false){
   const current=edit?S.meta.find(v=>v.id===S.selected):null;if(edit&&!current)return;
   const id=E('input',{required:true,value:current?.id||nextId(S.meta),readOnly:edit,pattern:'[A-Za-z0-9_.-]{1,64}',maxlength:'64'}),user=E('input',{required:true,value:current?.username||'',autocomplete:'off',maxlength:'200'}),password=E('input',{type:'password',required:!edit,autocomplete:'new-password',maxlength:'256',placeholder:edit?'Để trống để giữ mật khẩu hiện tại':''});
   const server=selectOptions(Object.keys(S.servers).map(v=>[v,v]),current?.server||Object.keys(S.servers)[0]),preset=selectOptions(Object.entries(S.presets).map(([key,v])=>[key,v.label]),current?.preset||Object.keys(S.presets)[0]),auto=E('input',{type:'checkbox',checked:current?.auto_connect||false});
-  const form=E('form',{class:'dialog-form'},labeled('ID trong dashboard',id),labeled('Tài khoản game',user),labeled('Mật khẩu game',password),E('div',{class:'small-grid'},labeled('Server',server),labeled('Preset',preset)),E('label',{class:'check'},auto,'Tự kết nối khi backend khởi động'),E('p',{class:'subtle-note'},edit?'Đổi server có hiệu lực ở lần kết nối tiếp theo.':'Tài khoản được lưu trên backend. Mật khẩu đã lưu không hiển thị lại trong dashboard.'),E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'submit',class:'primary'},edit?'Lưu thay đổi':'Thêm tài khoản')));
-  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await api(edit?`accounts/${encodeURIComponent(current.id)}`:'accounts',{method:edit?'PUT':'POST',body:{id:id.value,server:server.value,username:user.value,password:password.value,preset:preset.value,auto_connect:auto.checked,overrides:null}});password.value='';const created=id.value;$('dialog').close();await refreshMeta();await loadWorld();if(!edit)await selectAccount(created);toast(edit?'Đã lưu thay đổi tài khoản':'Đã thêm tài khoản');});});
+  const form=E('form',{class:'dialog-form'},labeled('ID trong dashboard',id),labeled('Tài khoản game',user),labeled('Mật khẩu game',password),E('div',{class:'small-grid'},labeled('Server',server),labeled('Preset',preset)),E('label',{class:'check'},auto,'Tự kết nối khi backend khởi động'),E('p',{class:'subtle-note'},edit?'Đổi server có hiệu lực ở lần kết nối tiếp theo.':'Tài khoản được lưu trên backend. Mật khẩu đã lưu không hiển thị lại trong dashboard.'),edit&&current?.has_overrides?E('p',{class:'subtle-note'},'Acc đang có cấu hình riêng; nếu đổi sang preset khác sẽ xóa cấu hình riêng cũ và áp cấu hình của preset mới.'):null,E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'submit',class:'primary'},edit?'Lưu thay đổi':'Thêm tài khoản')));
+  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await api(edit?`accounts/${encodeURIComponent(current.id)}`:'accounts',{method:edit?'PUT':'POST',body:{id:id.value,server:server.value,username:user.value,password:password.value,preset:preset.value,auto_connect:auto.checked,overrides:null}});password.value='';const created=id.value;$('dialog').close();await refreshMeta();await loadWorld();if(!edit)await selectAccount(created);else if(current.id===S.selected && (preset.value!==current.preset || !S.dirty))syncDraftFromWorld({clearDirty:true});toast(edit?'Đã lưu thay đổi tài khoản':'Đã thêm tài khoản');});});
   openDialog(edit?'Sửa tài khoản':'Thêm tài khoản',form);
 }
 async function removeAccounts(ids){
@@ -331,17 +407,39 @@ async function removeAccounts(ids){
   await api('accounts/delete',{method:'POST',body:{ids}});await refreshMeta();await loadWorld();toast('Đã xóa và lưu danh sách tài khoản');
 }
 function presetSaveDialog(){
+  flushActiveInput();
   const key=E('input',{required:true,pattern:'[A-Za-z0-9_.-]{1,64}',maxlength:'64',placeholder:'vi-du: farm_chung'}),label=E('input',{required:true,maxlength:'200',placeholder:'Tên dễ nhớ'});
-  const config=clone(S.draft||S.detail?.settings||S.defaults);
-  const form=E('form',{class:'dialog-form'},labeled('Mã preset',key),labeled('Tên hiển thị',label),E('p',{class:'subtle-note'},'Lưu toàn bộ cấu hình bản nháp thành preset. Áp preset để dùng chung cho các acc.'),E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu preset')));
-  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{if(S.presets[key.value]&&!await confirmDialog('Ghi đè preset?',`Preset ${key.value} đã tồn tại. Cập nhật cấu hình dùng chung?`,'Cập nhật preset'))return;await api(`presets/${encodeURIComponent(key.value)}`,{method:'PUT',body:{label:label.value,settings:config}});$('dialog').close();await refreshMeta();toast('Đã lưu preset');});});openDialog('Lưu preset mới',form);
+  const config=normalizeSettings(S.draft||S.detail?.settings,S.defaults);
+  const bindCurrent=E('input',{type:'checkbox',checked:Boolean(S.selected)});
+  const form=E('form',{class:'dialog-form'},
+    labeled('Mã preset',key),
+    labeled('Tên hiển thị',label),
+    E('div',{class:'preset-summary'},E('strong',{},'Nội dung toàn bộ cấu hình sẽ lưu:'),E('p',{class:'subtle-note m-0'},presetSummary(config))),
+    S.selected?E('label',{class:'check'},bindCurrent,`Gán và đồng bộ preset này cho acc hiện tại (${S.selected})`):null,
+    E('p',{class:'subtle-note'},'Lưu đầy đủ mọi tab (Săn Boss, Trích Xuất, Farm Quái, Rồng Thần, Chung/Mua/Gộp) vào preset dùng chung.'),
+    E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu preset')));
+  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{
+    if(S.presets[key.value]&&!await confirmDialog('Ghi đè preset?',`Preset ${key.value} đã tồn tại. Cập nhật cấu hình dùng chung?`,'Cập nhật preset'))return;
+    const bindIds=bindCurrent.checked&&S.selected?[S.selected]:[];
+    await api(`presets/${encodeURIComponent(key.value)}`,{method:'PUT',body:{label:label.value,settings:config,bind_ids:bindIds,sync_existing_overrides:false}});
+    S.savePreset=key.value;
+    $('dialog').close();await refreshMeta();await loadWorld();
+    if(bindIds.length)syncDraftFromWorld({clearDirty:true});
+    toast(bindIds.length?`Đã lưu preset và đồng bộ cho ${S.selected}`:'Đã lưu preset');
+  });});
+  openDialog('Lưu preset mới',form);
 }
 async function overwritePreset(name){
   if(!S.presets[name])throw new Error('Hãy chọn preset cần lưu đè');
-  const config=clone(S.draft||S.detail?.settings||S.defaults);
-  if(!await confirmDialog('Lưu đè preset đang chọn?',`Lưu bản nháp vào preset ${name}? Các acc dùng preset này và không có cấu hình riêng sẽ nhận thay đổi.`,'Lưu đè preset'))return;
-  await api(`presets/${encodeURIComponent(name)}`,{method:'PUT',body:{label:S.presets[name].label,settings:config}});
-  await refreshMeta();await loadWorld();toast('Đã lưu preset trên backend; giữ lại qua update khi dùng volume dữ liệu');
+  flushActiveInput();
+  const config=normalizeSettings(S.draft||S.detail?.settings,S.defaults);
+  const otherUsers=S.meta.filter(a=>a.preset===name&&a.id!==S.selected).length;
+  const note=otherUsers?` cùng ${otherUsers} acc khác đang dùng preset này`:'';
+  if(!await confirmDialog('Lưu đè preset đang chọn?',`Lưu toàn bộ bản nháp (tất cả tab Auto) vào preset "${S.presets[name].label}" (${name}) và đồng bộ cho acc hiện tại${note}?`,'Lưu đè preset'))return;
+  await api(`presets/${encodeURIComponent(name)}`,{method:'PUT',body:{label:S.presets[name].label,settings:config,bind_ids:S.selected?[S.selected]:[],sync_existing_overrides:true}});
+  S.savePreset=name;
+  await refreshMeta();await loadWorld();syncDraftFromWorld({clearDirty:true});
+  toast(`Đã lưu đè preset "${S.presets[name].label}" và đồng bộ cấu hình`);
 }
 function transferDialog(){
   let source=null,previewRevision=0;
@@ -375,22 +473,43 @@ function transferDialog(){
     labeled('Chọn JSON để kiểm tra trước khi nhập',file),report,E('div',{class:'dialog-actions'},commit)),()=>{source=null;previewRevision++;file.value='';});
 }
 function presetEditor(name){
-  const existing=S.presets[name],draft=clone(existing?.settings||S.defaults),key=E('input',{required:true,value:name||'',readOnly:Boolean(name),pattern:'[A-Za-z0-9_.-]{1,64}',maxlength:'64'}),label=E('input',{required:true,value:existing?.label||'',maxlength:'200'}),form=E('form',{class:'dialog-form'},labeled('Mã preset',key),labeled('Tên hiển thị',label));
+  const existing=S.presets[name],draft=normalizeSettings(existing?.settings,S.defaults),key=E('input',{required:true,value:name||'',readOnly:Boolean(name),pattern:'[A-Za-z0-9_.-]{1,64}',maxlength:'64'}),label=E('input',{required:true,value:existing?.label||'',maxlength:'200'}),form=E('form',{class:'dialog-form'},labeled('Mã preset',key),labeled('Tên hiển thị',label));
+  form.append(E('div',{class:'preset-summary'},E('strong',{},'Cấu hình các tab Auto chuyên biệt trong preset:'),E('p',{class:'subtle-note m-0'},presetSummary(draft)),E('small',{class:'muted'},'Lưu tại đây vẫn giữ nguyên danh sách Boss, Skill, Trích Xuất và Farm Quái. Muốn sửa các mục đó hãy chỉnh ở từng tab rồi bấm "Lưu đè preset".')));
   for(const section of S.schema){const block=E('details',{class:'settings-group'},E('summary',{},section.title));
     if(['auto_mua_nhieu','npc_menu_helper'].includes(section.key))block.append(E('button',{type:'button',disabled:!canCaptureMap(S.detail),onClick:()=>{captureDestination(draft,section.key,S.detail);for(const input of block.querySelectorAll('[data-setting]')){const value=getPath(draft,input.dataset.setting);input.value=value??'';input.setCustomValidity('');}}},'Lấy map acc đang xem'));
     if(section.key==='auto_gop')block.append(E('p',{class:'subtle-note'},'Gộp dùng Capsule VIP 194 về Đảo Kamê (5).'));
     for(const group of section.groups){block.append(E('h3',{},group.title));for(const field of group.fields){const path=section.key==='general'?field.key:`${section.key}.${field.key}`,value=getPath(draft,path);let input;
       if(field.options)input=selectOptions(field.options.map(([v,label])=>[String(v),label]),String(value));else if(field.type==='boolean')input=E('input',{type:'checkbox',checked:value});else input=E('input',{type:isNumericField(field)?'number':'text',value:Array.isArray(value)?value.join(', '):value??'',...(isNumericField(field)?{min:field.min,max:field.max,required:field.type==='number'}: {})});
       if(field.key.startsWith('destination.'))input.dataset.setting=path;
-      input.addEventListener('change',()=>{input.setCustomValidity('');try{setPath(draft,path,parseField(field.type==='boolean'?input.checked:input.value,field.type));}catch(error){input.setCustomValidity(error.message);}});block.append(E('label',{class:field.type==='boolean'?'check':''},...(field.type==='boolean'?[input,field.label]:[field.label,input])));
+      const syncField=(strict)=>{input.setCustomValidity('');try{if(isNumericField(field)&&!input.checkValidity())return;setPath(draft,path,parseField(field.type==='boolean'?input.checked:input.value,field.type));}catch(error){if(strict)input.setCustomValidity(error.message);}};
+      input.addEventListener('change',()=>syncField(true));
+      if(isNumericField(field)||field.type==='string'||field.type==='array')input.addEventListener('input',()=>syncField(false));
+      block.append(E('label',{class:field.type==='boolean'?'check':''},...(field.type==='boolean'?[input,field.label]:[field.label,input])));
     }}form.append(block);
   }
-  form.append(E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu preset')));form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await api(`presets/${encodeURIComponent(key.value)}`,{method:'PUT',body:{label:label.value,settings:draft}});$('dialog').close();await refreshMeta();toast('Đã lưu preset; cấu hình riêng của acc được giữ lại');});});openDialog(name?'Sửa preset':'Tạo preset',form);
+  const syncAll=E('input',{type:'checkbox',checked:Boolean(name)});
+  if(name)form.append(E('label',{class:'check'},syncAll,'Đồng bộ cho tất cả acc đang dùng preset này (gồm cả acc có chỉnh riêng)'));
+  form.append(E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu preset')));
+  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{
+    flushActiveInput();
+    for(const inp of form.querySelectorAll('input'))if(!inp.reportValidity())return;
+    await api(`presets/${encodeURIComponent(key.value)}`,{method:'PUT',body:{label:label.value,settings:normalizeSettings(draft,S.defaults),bind_ids:[],sync_existing_overrides:Boolean(name&&syncAll.checked)}});
+    $('dialog').close();await refreshMeta();await loadWorld();
+    if(!S.dirty)syncDraftFromWorld({clearDirty:true});
+    toast(name&&syncAll.checked?'Đã lưu và đồng bộ preset cho các acc đang dùng':'Đã lưu preset');
+  });});
+  openDialog(name?'Sửa preset':'Tạo preset',form);
 }
 function presetsDialog(){
   const content=E('div');for(const [name,preset]of Object.entries(S.presets)){
-    content.append(E('div',{class:'list-item'},E('div',{},E('p',{},preset.label),E('small',{},name)),E('div',{class:'action-row'},E('button',{onClick:()=>presetEditor(name)},'Sửa'),E('button',{disabled:!S.selected&&!S.checked.size,onClick:()=>perform(async()=>{const ids=S.checked.size?[...S.checked]:[S.selected];await api('apply-preset',{method:'POST',body:{ids,name}});S.draft=null;S.dirty=false;await refreshMeta();await loadWorld();$('dialog').close();renderDetail(true);toast(`Đã áp preset cho ${ids.length} acc`);})},'Áp acc tick / chọn'),E('button',{class:'danger-text',onClick:()=>perform(async()=>{if(await confirmDialog('Xóa preset?',`Xóa ${preset.label}? Preset đang được acc sử dụng sẽ được giữ lại.`,'Xóa preset')){await api(`presets/${encodeURIComponent(name)}`,{method:'DELETE'});await refreshMeta();presetsDialog();}})},'Xóa'))));
-  }content.append(E('div',{class:'dialog-actions'},E('button',{class:'primary',onClick:()=>presetEditor(null)},'Tạo preset')),E('p',{class:'subtle-note'},'Nút Áp dùng các acc đã tick; nếu chưa tick thì dùng acc đang xem. Acc có cấu hình riêng chỉ đổi khi bạn áp preset lại.'));openDialog('Preset cấu hình',content);
+    const usedCount=S.meta.filter(a=>a.preset===name).length;
+    content.append(E('div',{class:'list-item'},
+      E('div',{},E('p',{},preset.label),E('small',{},`${name} · ${usedCount} acc`),E('p',{class:'subtle-note m-0'},presetSummary(preset.settings))),
+      E('div',{class:'action-row'},
+        E('button',{onClick:()=>presetEditor(name)},'Sửa'),
+        E('button',{disabled:!S.selected&&!S.checked.size,onClick:()=>perform(async()=>{const ids=S.checked.size?[...S.checked]:[S.selected];await api('apply-preset',{method:'POST',body:{ids,name}});S.savePreset=name;await refreshMeta();await loadWorld();$('dialog').close();syncDraftFromWorld({clearDirty:true});toast(`Đã áp preset "${preset.label}" cho ${ids.length} acc`);})},'Áp acc tick / chọn'),
+        E('button',{class:'danger-text',onClick:()=>perform(async()=>{if(await confirmDialog('Xóa preset?',`Xóa ${preset.label}? Preset đang được acc sử dụng sẽ được giữ lại.`,'Xóa preset')){await api(`presets/${encodeURIComponent(name)}`,{method:'DELETE'});await refreshMeta();presetsDialog();}})},'Xóa'))));
+  }content.append(E('div',{class:'dialog-actions'},E('button',{class:'primary',onClick:()=>presetEditor(null)},'Tạo preset')),E('p',{class:'subtle-note'},'Nút Áp dùng các acc đã tick; nếu chưa tick thì dùng acc đang xem và đồng bộ ngay trên màn hình cấu hình.'));openDialog('Preset cấu hình',content);
 }
 function serversDialog(){
   const content=E('div');for(const [name,endpoint]of Object.entries(S.servers))content.append(E('div',{class:'list-item'},E('div',{},E('p',{},name),E('small',{},`${endpoint.host}:${endpoint.port}`)),E('div',{class:'action-row'},E('button',{onClick:()=>serverEditor(name)},'Sửa'),E('button',{class:'danger-text',onClick:()=>perform(async()=>{if(await confirmDialog('Xóa server?',`Xóa ${name} khỏi danh sách? Server đang được acc sử dụng không thể xóa.`,'Xóa server')){await api(`servers/${encodeURIComponent(name)}`,{method:'DELETE'});await refreshMeta();serversDialog();}})},'Xóa'))));content.append(E('div',{class:'dialog-actions'},E('button',{class:'primary',onClick:()=>serverEditor(null)},'Thêm server')));openDialog('Máy chủ game',content);
@@ -398,7 +517,7 @@ function serversDialog(){
 function serverEditor(name){const current=S.servers[name],key=E('input',{required:true,value:name||'',readOnly:Boolean(name),pattern:'[A-Za-z0-9_.-]{1,64}'}),host=E('input',{required:true,value:current?.host||'',placeholder:'Địa chỉ IP hoặc tên miền'}),port=E('input',{required:true,type:'number',min:1,max:65535,value:current?.port||14445});
   const form=E('form',{class:'dialog-form'},labeled('Tên server',key),labeled('Địa chỉ',host),labeled('Cổng',port),E('p',{class:'subtle-note'},'Thay đổi địa chỉ có hiệu lực ở lần kết nối tiếp theo của các acc dùng server này.'),E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu server')));form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await api(`servers/${encodeURIComponent(key.value)}`,{method:'PUT',body:{host:host.value.trim(),port:Number(port.value)}});$('dialog').close();await refreshMeta();toast('Đã lưu server');});});openDialog(name?'Sửa server':'Thêm server',form);
 }
-function guideDialog(){openDialog('Bắt đầu với NRO Control',E('div',{class:'guide-content'},E('p',{},'1. Thêm tài khoản game, chọn server và kết nối. Xem Log nếu server từ chối đăng nhập.'),E('p',{},'2. Chọn acc, vào Cài đặt để chỉnh Auto. Áp dụng cho acc, các acc đã tick hoặc TẤT CẢ; lưu preset để dùng lại.'),E('p',{},'3. Mua Nhiều: mở NPC / Shop, chọn vật phẩm để lấy cả NPC và map đích; kiểm tra số lượng rồi áp dụng và Bắt đầu. Có thể nhập ID/tên map hoặc dùng Lấy map hiện tại.'),E('p',{},'4. Gộp tự về Đảo Kamê (5); Mua Nhiều/NPC tự về map cấu hình bằng Capsule VIP 194. Cần có VIP trong túi; không tự mua hoặc dùng Capsule thường 193. Chưa có tìm đường đi bộ qua map.'),E('p',{},'5. Capsule thử tối đa 3 lần, 10 giây/lần. Thiếu VIP hoặc lỗi đích sẽ tạm dừng, giữ tiến độ. Xử lý xong bấm Thử lại Capsule trong Tổng quan; nút Bắt đầu tạo lượt mới. Đến đúng map chờ ổn định 1,5 giây và NPC trước khi tiếp tục.'),E('p',{},'6. Khi chết: hồi sinh, sau 2 giây thử về nhà, đến 5 giây chưa thành công thì reconnect. Sau khi sống/map mới xác nhận, Auto sẽ dùng Capsule quay lại map đích nếu cần.'),E('p',{},'Đóng trình duyệt hoặc đăng xuất không dừng các worker. Ngắt kết nối hủy tự tiếp tục. Nếu backend khởi động lại, cấu hình còn lưu nhưng bạn cần Bắt đầu Auto lại; hạn mức trong RAM của lần chạy không được khôi phục.'),E('p',{},'Các Auto Pha Lê, Độ Kiếp, Phân Rã và Doanh Trại chưa triển khai trên bản web; bản web hỗ trợ Dùng Nhanh, Mua Nhiều, Gộp, NPC Menu, Auto Giao Dịch, Auto Săn Boss và Auto Trích Xuất TT.')));}
+function guideDialog(){openDialog('Bắt đầu với NRO Control',E('div',{class:'guide-content'},E('p',{},'1. Thêm tài khoản game, chọn server và kết nối. Xem Log nếu server từ chối đăng nhập.'),E('p',{},'2. Chọn acc, vào Cài đặt để chỉnh Auto. Áp dụng cho acc, các acc đã tick hoặc TẤT CẢ; lưu preset để dùng lại.'),E('p',{},'3. Mua Nhiều: mở NPC / Shop, chọn vật phẩm để lấy cả NPC và map đích; kiểm tra số lượng rồi áp dụng và Bắt đầu. Có thể nhập ID/tên map hoặc dùng Lấy map hiện tại.'),E('p',{},'4. Gộp tự về Đảo Kamê (5); Mua Nhiều/NPC tự về map cấu hình bằng Capsule VIP 194. Cần có VIP trong túi; không tự mua hoặc dùng Capsule thường 193. Chưa có tìm đường đi bộ qua map.'),E('p',{},'5. Capsule thử tối đa 3 lần, 10 giây/lần. Thiếu VIP hoặc lỗi đích sẽ tạm dừng, giữ tiến độ. Xử lý xong bấm Thử lại Capsule trong Tổng quan; nút Bắt đầu tạo lượt mới. Đến đúng map chờ ổn định 1,5 giây và NPC trước khi tiếp tục.'),E('p',{},'6. Khi chết: hồi sinh, sau 2 giây thử về nhà, đến 5 giây chưa thành công thì reconnect. Sau khi sống/map mới xác nhận, Auto sẽ dùng Capsule quay lại map đích nếu cần.'),E('p',{},'Đóng trình duyệt hoặc đăng xuất không dừng các worker. Ngắt kết nối hủy tự tiếp tục. Nếu backend khởi động lại, Auto Giao Dịch giữ tiến độ đã xác nhận. Farm Quái không dùng item theo lịch hoặc vứt đồ có thể tự chạy lại; các Auto khác chờ đối soát để tránh lặp thao tác tiêu tài nguyên.'),E('p',{},'Các Auto Pha Lê, Độ Kiếp, Phân Rã và Doanh Trại chưa triển khai trên bản web; bản web hỗ trợ Dùng Nhanh, Mua Nhiều, Gộp, NPC Menu, Auto Giao Dịch, Auto Săn Boss và Auto Trích Xuất TT.')));}
 
 $('login-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.submitter||$('login-form').querySelector('button[type=submit]');button.disabled=true;$('login-error').textContent='';try{const value=await api('login',{method:'POST',body:{username:$('login-user').value,password:$('login-password').value,bearer:split}});S.csrf=value.csrf;S.token=value.token||'';if(S.token)sessionStorage.setItem('nro_session_token',S.token);$('owner-name').textContent=value.username;$('login-password').value='';await enter();}catch(error){$('login-error').textContent=error.message;}finally{button.disabled=false;}});
 $('logout').addEventListener('click',()=>perform(async()=>{await api('logout',{method:'POST'});showLogin();toast('Đã đăng xuất dashboard. Auto trên backend vẫn tiếp tục.');}));
@@ -518,6 +637,34 @@ function pickTradeAnchorDialog(isOneToMany){
   }
   openDialog(isOneToMany?'Chọn 1 Acc gửi đồ (Kho phát)':'Chọn 1 Acc nhận giao dịch',list);
 }
+// Patch in place: replacing buttons on each WebSocket frame can swallow clicks.
+function updateTradeView(current,next){
+  const scrollable='.trade-log-box,.trade-queue-list';
+  const scroll=current.matches(scrollable)?[current.scrollTop,current.scrollLeft]:null;
+  function patch(old,fresh){
+    if(old.nodeName!==fresh.nodeName){old.replaceWith(fresh);return;}
+    if(old.nodeType===3){if(old.data!==fresh.data)old.data=fresh.data;return;}
+    if(old.matches('.trade-log-box')&&old.isEqualNode(fresh))return;
+    for(const name of old.getAttributeNames())if(!fresh.hasAttribute(name))old.removeAttribute(name);
+    for(const {name,value} of fresh.attributes)if(old.getAttribute(name)!==value)old.setAttribute(name,value);
+    const freshEvents=uiEvents.get(fresh);
+    for(const name of uiEvents.get(old)?.keys()||[])if(!freshEvents?.has(name))setUiEvent(old,name,null);
+    for(const [name,handler] of freshEvents||[])setUiEvent(old,name,handler);
+    const value=fresh.matches('input,select')?fresh.value:null;
+    updateTradeView(old,fresh);
+    for(const prop of ['disabled','checked','selected','readOnly','required','hidden']){
+      if(prop in fresh && old[prop]!==fresh[prop])old[prop]=fresh[prop];
+    }
+    if(value!==null&&old.value!==value)old.value=value;
+  }
+  const before=[...current.childNodes], after=[...next.childNodes];
+  for(let i=0;i<after.length;i++){
+    if(before[i])patch(before[i],after[i]);
+    else current.append(after[i]);
+  }
+  for(const old of before.slice(after.length))old.remove();
+  if(scroll){current.scrollTop=scroll[0];current.scrollLeft=scroll[1];}
+}
 function renderTrade(force=false){
   const root=$('trade-view');if(!root||root.hidden)return;
   if(!force && root.contains(document.activeElement) && ['INPUT','SELECT'].includes(document.activeElement.tagName))return;
@@ -620,9 +767,9 @@ function renderTrade(force=false){
         ...TRADE_ITEMS.map(([id,label])=>E('option',{value:String(id),selected:Number(rule.item_id)===id},label)),
         E('option',{value:'-1',selected:!TRADE_ITEMS.some(([id])=>id===Number(rule.item_id))},'ID tùy chỉnh…'));
       const idInp=E('input',{type:'number',min:0,max:32767,step:1,disabled:locked,value:rule.item_id,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.item_id=Math.trunc(v);S.tradeDirty=true;}}});
-      const qtyInp=E('input',{type:'number',min:1,max:2000000000,step:1,disabled:locked,value:rule.qty_per_trade,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.qty_per_trade=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);}});
-      const countInp=E('input',{type:'number',min:isOneToMany?1:0,max:100000,step:1,disabled:locked,value:rule.trade_count??(isOneToMany?1:0),onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.trade_count=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);}});
-      const keepInp=E('input',{type:'number',min:0,max:2000000000,step:1,disabled:locked,value:rule.keep_qty??0,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.keep_qty=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);}});
+      const qtyInp=E('input',{type:'number',min:1,max:2000000000,step:1,disabled:locked,value:rule.qty_per_trade,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.qty_per_trade=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(e.currentTarget.closest('.trade-item-row').querySelector('.trade-item-summary'),rule,idx,isOneToMany,queueIds.length);}});
+      const countInp=E('input',{type:'number',min:isOneToMany?1:0,max:100000,step:1,disabled:locked,value:rule.trade_count??(isOneToMany?1:0),onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.trade_count=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(e.currentTarget.closest('.trade-item-row').querySelector('.trade-item-summary'),rule,idx,isOneToMany,queueIds.length);}});
+      const keepInp=E('input',{type:'number',min:0,max:2000000000,step:1,disabled:locked,value:rule.keep_qty??0,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.keep_qty=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(e.currentTarget.closest('.trade-item-row').querySelector('.trade-item-summary'),rule,idx,isOneToMany,queueIds.length);}});
       const summaryEl=E('div',{class:'trade-item-summary'});
       renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);
       if(isOneToMany&&neededList[idx]&&queueIds.length>1){
@@ -645,18 +792,26 @@ function renderTrade(force=false){
   const resumeCheck=E('input',{type:'checkbox',disabled:locked,checked:activeCfg.resume_auto,onChange:e=>{activeCfg.resume_auto=e.target.checked;S.tradeDirty=true;}});
   const tradeDiscCheck=E('input',{type:'checkbox',disabled:locked,checked:Boolean(activeCfg.auto_disconnect_hours_enabled),onChange:e=>{activeCfg.auto_disconnect_hours_enabled=e.target.checked;S.tradeDirty=true;}});
   const tradeDiscHoursInput=E('input',{type:'text',disabled:locked,value:minutesToHoursText(activeCfg.auto_disconnect_minutes??300),placeholder:'5 hoặc 1.5','aria-label':'Giờ online tự ngắt Acc neo'});
-  const syncTradeHours=()=>{
-    tradeDiscHoursInput.setCustomValidity('');
-    try{activeCfg.auto_disconnect_minutes=hoursToMinutes(tradeDiscHoursInput.value);S.tradeDirty=true;}
-    catch(err){tradeDiscHoursInput.setCustomValidity(err.message);}
+  const syncTradeHours=event=>{
+    const field=event.currentTarget;
+    field.setCustomValidity('');
+    try{activeCfg.auto_disconnect_minutes=hoursToMinutes(field.value);S.tradeDirty=true;}
+    catch(err){field.setCustomValidity(err.message);}
   };
-  tradeDiscHoursInput.addEventListener('input',syncTradeHours);tradeDiscHoursInput.addEventListener('change',syncTradeHours);
+  setUiEvent(tradeDiscHoursInput,'input',syncTradeHours);setUiEvent(tradeDiscHoursInput,'change',syncTradeHours);
 
+  const canUseAnchorMap=liveAnchor?.account_id===anchorId && liveAnchor?.online && liveAnchor.map_name && Number.isInteger(liveAnchor.zone_id) && liveAnchor.zone_id>=0 && liveAnchor.zone_id<=99;
+  const useAnchorMap=E('button',{type:'button',disabled:locked||!canUseAnchorMap,onClick:()=>{
+    activeCfg.map_name=liveAnchor.map_name;
+    activeCfg.zone_id=liveAnchor.zone_id;
+    S.tradeDirty=true;
+    renderTrade(true);
+  }},isOneToMany?'Lấy Map/Khu acc gửi':'Lấy Map/Khu acc nhận');
   const formGrid=E('div',{class:'trade-form-grid'},
     E('label',{class:'field'},E('span',{},'Delay mỗi lượt (ms)'),numInput('delay_between_trades_ms',200,60000)),
     E('label',{class:'field'},E('span',{},'Delay Khóa & XN (ms)'),numInput('delay_lock_accept_ms',50,10000)),
     E('label',{class:'field'},E('span',{},'Map giao dịch (Capsule VIP 194)'),mapInput,mapList),
-    E('label',{class:'field'},E('span',{},'Khu'),numInput('zone_id',0,99)),
+    E('label',{class:'field'},E('span',{},'Khu'),numInput('zone_id',0,99),useAnchorMap),
     E('label',{class:'field checkbox'},resumeCheck,E('span',{},'Quay lại Auto cũ sau khi GD xong')),
     E('label',{class:'field checkbox'},tradeDiscCheck,E('span',{},isOneToMany?'Tự ngắt kết nối Acc gửi theo giờ':'Tự ngắt kết nối Acc nhận theo giờ')),
     E('label',{class:'field'},E('span',{},isOneToMany?'Số giờ online Acc gửi':'Số giờ online Acc nhận'),tradeDiscHoursInput,E('small',{},'Tính từ lúc bấm Chạy Auto GD (hỗ trợ số lẻ vd: 1.5)')));
@@ -672,7 +827,7 @@ function renderTrade(force=false){
       if(locked){const res=await api('trade/stop',{method:'POST'});S.trade=res.trade;toast('Đã dừng Auto Giao Dịch');renderTrade(true);}
       else{
         if(!validateTradeInputs())return;
-        try{await saveTradeConfig(S.tradeDraft);const res=await api('trade/start',{method:'POST'});S.trade=res.trade;toast('Đã bắt đầu Auto Giao Dịch');renderTrade(true);}
+        try{await saveTradeConfig(S.tradeDraft);const res=await api('trade/start',{method:'POST'});S.trade=res.trade;toast(res.trade.running?'Đã bắt đầu Auto Giao Dịch':res.trade.status,!res.trade.running);renderTrade(true);}
         catch(err){await loadWorld();renderTrade(true);throw err;}
       }
     })},locked?'Dừng Auto GD':'Chạy Auto GD'),
@@ -694,12 +849,12 @@ function renderTrade(force=false){
     ...statDetails,
     peerId?E('p',{class:'subtle-note'},`Đang xử lý: ${peerId} (${t.active_sender_turn}/${t.active_sender_target})`):null);
 
-  root.replaceChildren(
+  updateTradeView(root,E('div',{},
     modeBar,
     topBlock,
     itemsBox,
     formGrid,
-    E('div',{class:'trade-bottom'},runBox,logBox,statBox));
+    E('div',{class:'trade-bottom'},runBox,logBox,statBox)));
 }
 function renderTradeSummaryOnly(el,rule,idx,isOneToMany,queueLen){
   const totalPer=computeItemTotalPerReceiver(rule);
@@ -837,10 +992,10 @@ function renderBootstrap(force=false){
     E('p',{class:'subtle-note'},`Lỗi: ${b.failed_count} acc`),
     E('p',{class:'subtle-note'},`Luồng: Nhà→Làng mua 194 → GD ${senderId||'--'} → Đảo Kamê đổi hết ${cfg.zeno_ticket_id}`));
 
-  root.replaceChildren(
+  updateTradeView(root,E('div',{},
     E('div',{class:'trade-top'},leftCol,rightCol),
     formGrid,
-    E('div',{class:'trade-bottom'},runBox,logBox,statBox));
+    E('div',{class:'trade-bottom'},runBox,logBox,statBox)));
 }
 
 function markSanBossDirty(){
@@ -1021,7 +1176,7 @@ function renderSanBoss(force=false){
     root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
     return;
   }
-  if(!S.draft)S.draft=clone(detail.settings||S.defaults);
+  ensureDraft(detail);
   const cfg=S.draft.auto_san_boss;
   if(!force && S.sanBossDomAcc===detail.account_id && S.sanBossDomTab===S.sanBossTab && $('sb-log-scroll')){
     updateSanBossLiveSections(detail,cfg);
@@ -1054,6 +1209,7 @@ function renderSanBoss(force=false){
     return E('label',{class:'field'},E('span',{},label),input);
   };
   if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=true;
+  if(cfg.fast_hunt_mode===undefined)cfg.fast_hunt_mode=true;
   if(cfg.boss_teleport_lead_ms===undefined)cfg.boss_teleport_lead_ms=1000;
   if(cfg.auto_linh_hoi_phap_tac===undefined)cfg.auto_linh_hoi_phap_tac=false;
   if(cfg.linh_hoi_discard_types_count===undefined)cfg.linh_hoi_discard_types_count=3;
@@ -1069,6 +1225,7 @@ function renderSanBoss(force=false){
       sbNum('eat_pean_percent','Ăn đậu HP/KI (%)',5,95)),
     E('div',{class:'sanboss-check-grid'},
       sbBool('auto_attack_ak','Tự đánh liên tục (ak)'),
+      sbBool('fast_hunt_mode','Cơ chế săn boss mới (tối ưu tốc độ)'),
       sbBool('auto_pick','Nhặt đồ boss rơi'),
       sbBool('verify_loot_pickup','Xác minh nhặt sạch đồ'),
       sbBool('auto_eat_pean','Ăn đậu & thu hoạch đậu'),
@@ -1083,12 +1240,12 @@ function renderSanBoss(force=false){
     return true;
   };
   const applySanBoss=async ids=>{
+    flushActiveInput();
     if(!validateSanBossInputs())return;
     if(!ids.length)throw new Error('Chưa chọn tài khoản');
-    await api('settings',{method:'PUT',body:{ids,settings:S.draft}});
-    S.dirty=false;await refreshMeta();await loadWorld();
-    if(S.detail)S.draft=clone(S.detail.settings);
-    renderSanBoss(true);
+    await api('settings',{method:'PUT',body:{ids,settings:normalizeSettings(S.draft,S.defaults)}});
+    await refreshMeta();await loadWorld();
+    syncDraftFromWorld({clearDirty:true});
     toast(`Đã lưu cấu hình Săn Boss cho ${ids.length} tài khoản`);
   };
   const discHoursCheck=E('input',{type:'checkbox',checked:Boolean(S.draft.auto_disconnect_hours_enabled),onChange:e=>{S.draft.auto_disconnect_hours_enabled=e.target.checked;markSanBossDirty();updateSanBossLiveSections(detail,cfg);}});
@@ -1128,8 +1285,8 @@ function renderSanBoss(force=false){
       E('button',{class:'primary',onClick:()=>perform(()=>applySanBoss([detail.account_id]))},'Lưu acc này'),
       E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>applySanBoss([...S.checked]))},'Áp acc đã tick'),
       E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng cấu hình đang xem?','Áp cho tất cả'))await applySanBoss(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ'),
-      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=clone(S.detail.settings);S.dirty=false;renderSanBoss(true);})},'Tải lại'),
-      E('button',{onClick:()=>presetSaveDialog()},'Lưu preset')));
+      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=normalizeSettings(S.detail.settings,S.defaults);S.draftAccountId=S.detail.account_id;S.dirty=false;renderSanBoss(true);})},'Tải lại')),
+    buildPresetBar(validateSanBossInputs));
 
   const pickerCol=E('div',{class:'sanboss-col sanboss-picker-col'});
   const subTabs=E('nav',{class:'tabs'},
@@ -1175,9 +1332,11 @@ function renderSanBoss(force=false){
 
   const runBox=E('div',{id:'sb-run-box',class:'sanboss-run-box'},
     E('button',{id:'sb-start-btn',class:'trade-run-btn primary',onClick:()=>perform(async()=>{
+      flushActiveInput();
       if(!validateSanBossInputs())return;
       if(S.dirty){
-        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:S.draft}});
+        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:normalizeSettings(S.draft,S.defaults)}});
+        await refreshMeta();
         S.dirty=false;
         const note=$('sb-dirty-note');if(note){note.textContent='Đã đồng bộ';note.className='dirty-note is-synced';}
       }
@@ -1333,7 +1492,7 @@ function renderTrichXuat(force=false){
     root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
     return;
   }
-  if(!S.draft)S.draft=clone(detail.settings||S.defaults);
+  ensureDraft(detail);
   const cfg=S.draft.auto_trich_xuat;
   if(!force && S.txDomAcc===detail.account_id && $('tx-log-scroll')){
     updateTxLiveSections(detail,cfg);
@@ -1416,12 +1575,12 @@ function renderTrichXuat(force=false){
     return true;
   };
   const applyTx=async ids=>{
+    flushActiveInput();
     if(!validateTxInputs())return;
     if(!ids.length)throw new Error('Chưa chọn tài khoản');
-    await api('settings',{method:'PUT',body:{ids,settings:S.draft}});
-    S.dirty=false;await refreshMeta();await loadWorld();
-    if(S.detail)S.draft=clone(S.detail.settings);
-    renderTrichXuat(true);
+    await api('settings',{method:'PUT',body:{ids,settings:normalizeSettings(S.draft,S.defaults)}});
+    await refreshMeta();await loadWorld();
+    syncDraftFromWorld({clearDirty:true});
     toast(`Đã lưu cấu hình Trích Xuất TT cho ${ids.length} tài khoản`);
   };
   configCol.append(
@@ -1429,8 +1588,8 @@ function renderTrichXuat(force=false){
       E('button',{class:'primary',onClick:()=>perform(()=>applyTx([detail.account_id]))},'Lưu acc này'),
       E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>applyTx([...S.checked]))},'Áp acc đã tick'),
       E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng cấu hình đang xem?','Áp cho tất cả'))await applyTx(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ'),
-      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=clone(S.detail.settings);S.dirty=false;renderTrichXuat(true);})},'Tải lại'),
-      E('button',{onClick:()=>presetSaveDialog()},'Lưu preset')));
+      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=normalizeSettings(S.detail.settings,S.defaults);S.draftAccountId=S.detail.account_id;S.dirty=false;renderTrichXuat(true);})},'Tải lại')),
+    buildPresetBar(validateTxInputs));
 
   const itemCol=E('div',{class:'sanboss-col'},
     E('div',{class:'sanboss-col-head'},
@@ -1466,6 +1625,9 @@ function renderTrichXuat(force=false){
     for(const item of cfg.items){
       const cb=E('input',{type:'checkbox',checked:Boolean(item.enabled),onChange:e=>{item.enabled=e.target.checked;markTxDirty();}});
       const delayInp=E('input',{type:'text',value:formatShortDuration(item.delay_seconds),'aria-label':`Delay ${item.item_name}`});
+      delayInp.addEventListener('input',()=>{
+        try{item.delay_seconds=parseDurationSeconds(delayInp.value,true);markTxDirty();}catch{}
+      });
       delayInp.addEventListener('change',()=>{
         try{
           item.delay_seconds=parseDurationSeconds(delayInp.value,true);
@@ -1488,10 +1650,12 @@ function renderTrichXuat(force=false){
 
   const runBox=E('div',{id:'tx-run-box',class:'sanboss-run-box'},
     E('button',{id:'tx-start-btn',class:'trade-run-btn primary',onClick:()=>perform(async()=>{
+      flushActiveInput();
       if(!validateTxInputs())return;
       if(!cfg.extract_enabled&&!cfg.item_auto_enabled){toast('Hãy bật ít nhất Trích Xuất TT hoặc Auto Dùng Item',true);return;}
       if(S.dirty){
-        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:S.draft}});
+        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:normalizeSettings(S.draft,S.defaults)}});
+        await refreshMeta();
         S.dirty=false;
         const note=$('tx-dirty-note');if(note){note.textContent='Đã đồng bộ';note.className='dirty-note is-synced';}
       }
@@ -1615,8 +1779,7 @@ function updateFqLiveSections(detail,cfg){
   const nextSkillSig=(detail.skills||[]).map(s=>`${s.template_id}:${s.cool_down}`).join(';');
   if(nextSkillSig!==S.fqSkillSig){
     S.fqSkillSig=nextSkillSig;
-    renderFarmQuai(true);
-    return;
+    renderFqSkillList(detail,cfg);
   }
   const logScroll=$('fq-log-scroll');
   const nextSig=sanBossLogSignature(detail);
@@ -1630,6 +1793,25 @@ function updateFqLiveSections(detail,cfg){
     else logScroll.scrollTop=prevTop;
     S.fqLogSig=nextSig;
   }
+}
+function renderFqSkillList(detail,cfg){
+  const list=$('fq-skill-list');if(!list)return;
+  const countEl=$('fq-skill-count');
+  if(countEl)countEl.textContent=`Chọn skill đánh xoay vòng (${(cfg.selected_skill_ids||[]).length||'Tự chọn 2 skill nhanh nhất'})`;
+  const atkSkills=(detail.skills||[]).filter(isAttackSkill);
+  if(!atkSkills.length){
+    list.replaceChildren(E('p',{class:'subtle-note m-0'},'Chưa có danh sách skill (kết nối acc hoặc bấm Tải lại skill). Mặc định tự dùng 2 skill hồi chiêu nhanh nhất.'));
+    return;
+  }
+  list.replaceChildren(...atkSkills.map(sk=>{
+    const checked=(cfg.selected_skill_ids||[]).map(Number).includes(Number(sk.template_id));
+    const cb=E('input',{type:'checkbox',checked,onChange:e=>{
+      cfg.selected_skill_ids=toggleSkillId(cfg.selected_skill_ids,sk.template_id,e.target.checked);
+      markFqDirty();
+      renderFqSkillList(detail,cfg);
+    }});
+    return E('label',{class:'field checkbox'},cb,E('span',{},`${sk.name} (ID ${sk.template_id} · ${sk.cool_down}ms)`));
+  }));
 }
 function renderFarmQuai(force=false){
   const root=$('farmquai-view');if(!root||root.hidden)return;
@@ -1646,7 +1828,7 @@ function renderFarmQuai(force=false){
     root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
     return;
   }
-  if(!S.draft)S.draft=clone(detail.settings||S.defaults);
+  ensureDraft(detail);
   if(!S.draft.auto_farm_quai)S.draft.auto_farm_quai=clone(S.defaults.auto_farm_quai);
   const cfg=S.draft.auto_farm_quai;
   if(!force && S.fqDomAcc===detail.account_id && $('fq-log-scroll')){
@@ -1705,29 +1887,19 @@ function renderFarmQuai(force=false){
     E('p',{class:'subtle-note m-0'},'Nếu map không có trong Capsule, Auto tự bay Capsule tới map gần nhất (VD: TP Vegeta) rồi Xmap qua NPC/cổng tới đúng ID Map đích.'));
 
   // Chọn nhiều skill đánh (xoay vòng không delay thừa)
-  const atkSkills=(detail.skills||[]).filter(isAttackSkill);
+  const skillList=E('div',{id:'fq-skill-list',class:'sanboss-check-grid'});
   const skillWrap=E('div',{class:'tx-loc-card'},
     E('div',{class:'sanboss-col-head'},
-      E('strong',{},`Chọn skill đánh xoay vòng (${(cfg.selected_skill_ids||[]).length||'Tự chọn 2 skill nhanh nhất'})`),
-      E('button',{type:'button',onClick:()=>perform(async()=>{await send('refresh_skills',[detail.account_id]);toast('Đã yêu cầu tải lại danh sách skill');})},'↻ Tải lại skill')));
-  const skillList=E('div',{class:'sanboss-check-grid'});
-  if(!atkSkills.length){
-    skillList.append(E('p',{class:'subtle-note m-0'},'Chưa có danh sách skill (kết nối acc hoặc bấm Tải lại skill). Mặc định tự dùng 2 skill hồi chiêu nhanh nhất.'));
-  }else{
-    for(const sk of atkSkills){
-      const checked=(cfg.selected_skill_ids||[]).map(Number).includes(Number(sk.template_id));
-      const cb=E('input',{type:'checkbox',checked,onChange:e=>{
-        cfg.selected_skill_ids=toggleSkillId(cfg.selected_skill_ids,sk.template_id,e.target.checked);
-        markFqDirty();
-        renderFarmQuai(true);
-      }});
-      skillList.append(E('label',{class:'field checkbox'},cb,E('span',{},`${sk.name} (ID ${sk.template_id} · ${sk.cool_down}ms)`)));
-    }
-  }
-  skillWrap.append(skillList);
+      E('strong',{id:'fq-skill-count'},`Chọn skill đánh xoay vòng (${(cfg.selected_skill_ids||[]).length||'Tự chọn 2 skill nhanh nhất'})`),
+      E('button',{type:'button',onClick:()=>perform(async()=>{await send('refresh_skills',[detail.account_id]);toast('Đã yêu cầu tải lại danh sách skill');})},'↻ Tải lại skill')),
+    skillList);
 
   // Lọc template_id quái (tùy chọn)
   const mobFilterInput=E('input',{type:'text',value:(cfg.mob_template_filter||[]).join(', '),placeholder:'Để trống = đánh tất cả quái thường (VD: 50, 53, 54)','aria-label':'Lọc template_id quái'});
+  mobFilterInput.addEventListener('input',()=>{
+    mobFilterInput.setCustomValidity('');
+    try{cfg.mob_template_filter=parseMobTemplateFilter(mobFilterInput.value);markFqDirty();}catch{}
+  });
   mobFilterInput.addEventListener('change',()=>{
     mobFilterInput.setCustomValidity('');
     try{cfg.mob_template_filter=parseMobTemplateFilter(mobFilterInput.value);markFqDirty();}
@@ -1744,10 +1916,13 @@ function renderFarmQuai(force=false){
     markFqDirty();
   }});
   const discHrsInput=E('input',{type:'number',min:0.5,max:168,step:0.5,value:minutesToHoursText(S.draft.auto_disconnect_minutes),'aria-label':'Ngắt kết nối sau (giờ)'});
-  discHrsInput.addEventListener('change',()=>{
+  const syncFqHours=(strict)=>{
+    discHrsInput.setCustomValidity('');
     try{S.draft.auto_disconnect_minutes=hoursToMinutes(discHrsInput.value);markFqDirty();}
-    catch(err){toast(err.message,true);}
-  });
+    catch(err){if(strict){discHrsInput.setCustomValidity(err.message);toast(err.message,true);}}
+  };
+  discHrsInput.addEventListener('input',()=>syncFqHours(false));
+  discHrsInput.addEventListener('change',()=>syncFqHours(true));
 
   configCol.append(
     locCard,
@@ -1771,12 +1946,12 @@ function renderFarmQuai(force=false){
     return true;
   };
   const applyFq=async ids=>{
+    flushActiveInput();
     if(!validateFqInputs())return;
     if(!ids.length)throw new Error('Chưa chọn tài khoản');
-    await api('settings',{method:'PUT',body:{ids,settings:S.draft}});
-    S.dirty=false;await refreshMeta();await loadWorld();
-    if(S.detail)S.draft=clone(S.detail.settings);
-    renderFarmQuai(true);
+    await api('settings',{method:'PUT',body:{ids,settings:normalizeSettings(S.draft,S.defaults)}});
+    await refreshMeta();await loadWorld();
+    syncDraftFromWorld({clearDirty:true});
     toast(`Đã lưu cấu hình Auto Farm Quái cho ${ids.length} tài khoản`);
   };
   configCol.append(
@@ -1784,8 +1959,8 @@ function renderFarmQuai(force=false){
       E('button',{class:'primary',onClick:()=>perform(()=>applyFq([detail.account_id]))},'Lưu acc này'),
       E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>applyFq([...S.checked]))},'Áp acc đã tick'),
       E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng cấu hình đang xem?','Áp cho tất cả'))await applyFq(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ'),
-      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=clone(S.detail.settings);S.dirty=false;renderFarmQuai(true);})},'Tải lại'),
-      E('button',{onClick:()=>presetSaveDialog()},'Lưu preset')));
+      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=normalizeSettings(S.detail.settings,S.defaults);S.draftAccountId=S.detail.account_id;S.dirty=false;renderFarmQuai(true);})},'Tải lại')),
+    buildPresetBar(validateFqInputs));
 
   // Cột phải: Auto Dùng Nhiều Item + đếm ngược thời gian dùng tiếp theo
   const itemCol=E('div',{class:'sanboss-col'},
@@ -1822,6 +1997,9 @@ function renderFarmQuai(force=false){
     for(const item of cfg.items){
       const cb=E('input',{type:'checkbox',checked:Boolean(item.enabled),onChange:e=>{item.enabled=e.target.checked;markFqDirty();}});
       const delayInp=E('input',{type:'text',value:formatShortDuration(item.delay_seconds),'aria-label':`Delay ${item.item_name}`});
+      delayInp.addEventListener('input',()=>{
+        try{item.delay_seconds=parseDurationSeconds(delayInp.value,true);markFqDirty();}catch{}
+      });
       delayInp.addEventListener('change',()=>{
         try{
           item.delay_seconds=parseDurationSeconds(delayInp.value,true);
@@ -1845,9 +2023,11 @@ function renderFarmQuai(force=false){
 
   const runBox=E('div',{id:'fq-run-box',class:'sanboss-run-box'},
     E('button',{id:'fq-start-btn',class:'trade-run-btn primary',onClick:()=>perform(async()=>{
+      flushActiveInput();
       if(!validateFqInputs())return;
       if(S.dirty){
-        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:S.draft}});
+        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:normalizeSettings(S.draft,S.defaults)}});
+        await refreshMeta();
         S.dirty=false;
         const note=$('fq-dirty-note');if(note){note.textContent='Đã đồng bộ';note.className='dirty-note is-synced';}
       }
@@ -1882,6 +2062,7 @@ function renderFarmQuai(force=false){
     E('div',{class:'sanboss-mid'},configCol,itemCol),
     E('div',{class:'sanboss-bottom'},runBox,logCol,statBox));
 
+  renderFqSkillList(detail,cfg);
   updateFqLiveSections(detail,cfg);
 }
 
@@ -1996,7 +2177,7 @@ function renderRongThan(force=false){
     root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
     return;
   }
-  if(!S.draft)S.draft=clone(detail.settings||S.defaults);
+  ensureDraft(detail);
   if(!S.draft.auto_rong_than)S.draft.auto_rong_than=clone(S.defaults.auto_rong_than);
   const cfg=S.draft.auto_rong_than;
   if(!force && S.rtDomAcc===detail.account_id && $('rt-log-scroll')){
@@ -2101,12 +2282,12 @@ function renderRongThan(force=false){
     return true;
   };
   const applyRt=async ids=>{
+    flushActiveInput();
     if(!validateRtInputs())return;
     if(!ids.length)throw new Error('Chưa chọn tài khoản');
-    await api('settings',{method:'PUT',body:{ids,settings:S.draft}});
-    S.dirty=false;await refreshMeta();await loadWorld();
-    if(S.detail)S.draft=clone(S.detail.settings);
-    renderRongThan(true);
+    await api('settings',{method:'PUT',body:{ids,settings:normalizeSettings(S.draft,S.defaults)}});
+    await refreshMeta();await loadWorld();
+    syncDraftFromWorld({clearDirty:true});
     toast(`Đã lưu cấu hình Gọi Rồng Thần cho ${ids.length} tài khoản`);
   };
   configCol.append(
@@ -2114,8 +2295,8 @@ function renderRongThan(force=false){
       E('button',{class:'primary',onClick:()=>perform(()=>applyRt([detail.account_id]))},'Lưu acc này'),
       E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>applyRt([...S.checked]))},'Áp acc đã tick'),
       E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng cấu hình đang xem?','Áp cho tất cả'))await applyRt(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ'),
-      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=clone(S.detail.settings);S.dirty=false;renderRongThan(true);})},'Tải lại'),
-      E('button',{onClick:()=>presetSaveDialog()},'Lưu preset')));
+      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=normalizeSettings(S.detail.settings,S.defaults);S.draftAccountId=S.detail.account_id;S.dirty=false;renderRongThan(true);})},'Tải lại')),
+    buildPresetBar(validateRtInputs));
 
   const rightCol=E('div',{class:'sanboss-col'},
     E('div',{class:'sanboss-col-head'},E('h3',{},'Đếm ngược & Bộ 7 Ngọc Rồng (1s–7s)')),
@@ -2130,9 +2311,11 @@ function renderRongThan(force=false){
 
   const runBox=E('div',{class:'sanboss-run-box'},
     E('button',{id:'rt-start-btn',class:'trade-run-btn primary',onClick:()=>perform(async()=>{
+      flushActiveInput();
       if(!validateRtInputs())return;
       if(S.dirty){
-        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:S.draft}});
+        await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:normalizeSettings(S.draft,S.defaults)}});
+        await refreshMeta();
         S.dirty=false;
         const note=$('rt-dirty-note');if(note){note.textContent='Đã đồng bộ';note.className='dirty-note is-synced';}
       }

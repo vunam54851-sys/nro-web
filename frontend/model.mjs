@@ -423,3 +423,55 @@ export function bootstrapStepBadge(step) {
     default: return { label: 'Chờ chạy', tone: 'neutral' };
   }
 }
+export function normalizeSettings(raw, defaults) {
+  const isPlain = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  if (!isPlain(defaults)) return raw == null ? {} : clone(raw);
+  const mergeNode = (base, src) => {
+    if (Array.isArray(base)) return Array.isArray(src) ? clone(src) : clone(base);
+    if (isPlain(base)) {
+      const source = isPlain(src) ? src : {};
+      const out = {};
+      for (const key of Object.keys(base)) {
+        out[key] = Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined && source[key] !== null
+          ? mergeNode(base[key], source[key])
+          : clone(base[key]);
+      }
+      for (const key of Object.keys(source)) {
+        if (!Object.prototype.hasOwnProperty.call(out, key) && source[key] !== undefined) {
+          out[key] = clone(source[key]);
+        }
+      }
+      return out;
+    }
+    return src !== undefined ? src : base;
+  };
+  return mergeNode(defaults, raw);
+}
+export function presetSummary(settings) {
+  const s = settings || {};
+  const sb = s.auto_san_boss || {};
+  const tx = s.auto_trich_xuat || {};
+  const fq = s.auto_farm_quai || {};
+  const rt = s.auto_rong_than || {};
+  const sbNormal = (sb.selected_bosses_normal || []).length;
+  const sbVip = (sb.selected_bosses_vip || []).length;
+  const sbSkills = (sb.selected_skill_ids || []).length;
+  const sbMode = sb.fast_hunt_mode === false ? 'Cũ' : 'Mới';
+  const txItems = (tx.items || []).length;
+  const txLoc = tx.use_saved_location ? ` · Map ${tx.saved_map_name || tx.saved_map_id} K${tx.saved_zone_id >= 0 ? tx.saved_zone_id : '*'}` : '';
+  const fqMap = fq.return_to_saved_map ? `Map ${fq.saved_map_name || fq.saved_map_id}` : 'Tại chỗ';
+  const fqItems = (fq.items || []).length ? ` · ${fq.items.length} item` : '';
+  const rtMap = rt.target_map_name || `Map ${rt.target_map_id ?? 7}`;
+  const rtWish = (DRAGON_WISH_OPTIONS.find(([k]) => k === rt.wish) || [])[1] || rt.wish || '+20 Khí Vận';
+  const parts = [
+    `Săn Boss: ${sbNormal} thường / ${sbVip} VIP · ${sbSkills ? `${sbSkills} skill` : 'Skill tự động'} · Cơ chế ${sbMode}`,
+    `Trích Xuất: ${txItems} item${txLoc}`,
+    `Farm Quái: ${fqMap}${fqItems}`,
+    `Rồng Thần: ${rtMap} (${rtWish})`,
+  ];
+  const disc = [];
+  if (s.auto_disconnect_hours_enabled) disc.push(`${minutesToHoursText(s.auto_disconnect_minutes ?? 300)}h`);
+  if (s.disconnect_on_hao_tai) disc.push('Hao Tài');
+  if (disc.length) parts.push(`Tự ngắt: ${disc.join(' + ')}`);
+  return parts.join(' | ');
+}

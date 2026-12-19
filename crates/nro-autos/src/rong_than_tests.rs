@@ -376,7 +376,7 @@ fn cooldown_after_confirm_summon_menu_triggers_sleep_and_fast_spam_rearm() {
     let sm2 = runner.on_event(10_020, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
     assert_eq!(sm2.packets, vec![nro_protocol::build_confirm_menu(5, 1)]);
 
-    // Server replies 8s cooldown (<= 12s): must NOT sleep and must rearm spam after 100ms (no 8s stall!)
+    // Server replies 8s cooldown (<= 12s): must NOT sleep and stays quiet until <= 5.5s calibration window!
     let cd2 = runner.on_event(
         10_040,
         &ctx(&bag, 7, &[]),
@@ -385,19 +385,19 @@ fn cooldown_after_confirm_summon_menu_triggers_sleep_and_fast_spam_rearm() {
     assert_eq!(cd2.dragon_cooldown_secs, Some(8));
     assert_eq!(cd2.dragon_sleep_secs, None);
 
-    // Before 100ms from t=10_000 -> waits
-    assert!(runner.tick(10_090, &ctx(&bag, 7, &[])).packets.is_empty());
+    // During Quiet Wait (> 5.5s left from est_zero=18_030, e.g. at 10_500 and 12_000) -> stays silent
+    assert!(runner.tick(10_500, &ctx(&bag, 7, &[])).packets.is_empty());
+    assert!(runner.tick(12_000, &ctx(&bag, 7, &[])).packets.is_empty());
 
-    // At t=10_105 (>= 100ms) -> immediately sends NR 1s again!
-    let s2 = runner.tick(10_105, &ctx(&bag, 7, &[]));
-    assert_eq!(s2.packets.len(), 1);
+    // Once inside calibration window (<= 5.5s left, at 12_530) -> fires pipelined [NR 1s, confirm_menu(5, 1)]!
+    let s2 = runner.tick(12_530, &ctx(&bag, 7, &[]));
+    assert_eq!(s2.packets.len(), 2);
     assert_eq!(s2.packets[0].cmd, -43);
+    assert_eq!(s2.packets[1], nro_protocol::build_confirm_menu(5, 1));
 
-    // If someone else steals dragon during spam after confirm #1 (e.g. 895s), sleeps again!
-    let sm3 = runner.on_event(10_120, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
-    assert_eq!(sm3.packets, vec![nro_protocol::build_confirm_menu(5, 1)]);
+    // If someone else steals dragon during calibration/spam (e.g. 895s), sleeps again!
     let cd3 = runner.on_event(
-        10_140,
+        12_550,
         &ctx(&bag, 7, &[]),
         AutoEvent::Info("Vui lòng đợi 895 giây để gọi rồng"),
     );
@@ -431,16 +431,20 @@ fn spam_keeps_firing_every_100ms_without_server_info_and_honors_menu_timeout() {
         ],
     };
 
-    // Server opens NPC 5 menu but does NOT send -25 cooldown text at all:
-    // runner clicks #1 and STILL sends next NR 1s at +100ms!
+    // Server opens NPC 5 menu -> runner caches (5, 1), clicks #1, and at +100ms pipelines [NR 1s, confirm_menu(5, 1)]!
     let c1 = runner.on_event(1_020, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
     assert_eq!(c1.packets, vec![nro_protocol::build_confirm_menu(5, 1)]);
 
     assert!(runner.tick(1_090, &ctx(&bag, 7, &[])).packets.is_empty());
     let s2 = runner.tick(1_105, &ctx(&bag, 7, &[]));
-    assert_eq!(s2.packets.len(), 1);
+    assert_eq!(s2.packets.len(), 2);
     assert_eq!(s2.packets[0].cmd, -43);
+    assert_eq!(s2.packets[1], nro_protocol::build_confirm_menu(5, 1));
     assert_eq!(s2.rong_than_stats.as_ref().unwrap().spam_count, 2);
+
+    // Server echoes summon_menu from the pipelined NR 1s -> suppressed (no duplicate confirm_menu!)
+    let echo_suppressed = runner.on_event(1_115, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
+    assert!(echo_suppressed.packets.is_empty());
 
     // When own DragonEffect::Summoned arrives, stops spamming and waits for Panel A (3s custom timeout)
     let eff = DragonEffectEvent::Summoned {
@@ -458,4 +462,239 @@ fn spam_keeps_firing_every_100ms_without_server_info_and_honors_menu_timeout() {
     // After custom 3s menu_timeout_secs (1_120 + 3_000 = 4_120), times out and re-probes
     let to_out = runner.tick(4_150, &ctx(&bag, 7, &[]));
     assert!(to_out.log.unwrap().contains("3s"));
+}
+
+#[test]
+fn subsecond_edge_calibration_preopens_menu_and_fires_sniper_at_rtt_lead() {
+    let bag = full_dragon_bag(2);
+    let mut runner = RongThanRunner::new(AutoRongThanConfig {
+        target_map_id: 7,
+        pre_login_secs: 12,
+        spam_delay_ms: 100,
+        ..Default::default()
+    });
+    let summon_menu = NpcMenuPacket {
+        npc_id: 5,
+        say: "Bạn muốn gọi rồng thần ?".into(),
+        options: vec![
+            "Hướng dẫn thêm (mới)".into(),
+            "Gọi Rồng Thần 1 Sao".into(),
+        ],
+    };
+
+    // Learn summon menu (5, 1) and measure 40ms RTT via initial probe
+    assert_eq!(runner.tick(1_000, &ctx(&bag, 7, &[])).packets.len(), 1);
+    assert_eq!(
+        runner
+            .on_event(1_040, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu))
+            .packets,
+        vec![nro_protocol::build_confirm_menu(5, 1)]
+    );
+    // At t=1_080: RTT=40ms, one_way=20ms -> est_zero = 1080 - 20 + 8000 = 9060
+    let cd_init = runner.on_event(
+        1_080,
+        &ctx(&bag, 7, &[]),
+        AutoEvent::Info("Còn 8 giây nữa mới gọi được Rồng Thần"),
+    );
+    assert_eq!(cd_init.dragon_cooldown_secs, Some(8));
+    assert!(cd_init.packets.is_empty()); // Quiet wait (> 5.5s left)
+
+    // Quiet wait through t=3_500
+    assert!(runner.tick(3_500, &ctx(&bag, 7, &[])).packets.is_empty());
+
+    // Calibration window starts at 9060 - 5500 = 3560 -> fires pipelined calibration probe at 3_600
+    let cal1 = runner.tick(3_600, &ctx(&bag, 7, &[]));
+    assert_eq!(cal1.packets.len(), 2);
+    assert_eq!(cal1.packets[0].cmd, -43);
+    assert_eq!(cal1.packets[1], nro_protocol::build_confirm_menu(5, 1));
+    // Menu echo suppressed, RTT=40ms
+    assert!(runner
+        .on_event(3_620, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu))
+        .packets
+        .is_empty());
+    // Server reports 5s at 3_640 -> last_reported_secs = 5
+    assert!(runner
+        .on_event(
+            3_640,
+            &ctx(&bag, 7, &[]),
+            AutoEvent::Info("Còn 5 giây nữa mới gọi được Rồng Thần"),
+        )
+        .packets
+        .is_empty());
+
+    // Suppose server second edge (5 -> 4) happens right at server T=5000ms (arrives client at 5020ms, probe sent at 5000ms? wait: probe at 4_990 -> 4s arrives at 5_030, RTT=40ms -> est_zero = 5030 - 20 + 4000 = 9010!)
+    let cal_edge = runner.tick(4_990, &ctx(&bag, 7, &[]));
+    assert_eq!(cal_edge.packets.len(), 2);
+    assert!(runner
+        .on_event(5_010, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu))
+        .packets
+        .is_empty());
+    assert!(runner
+        .on_event(
+            5_030,
+            &ctx(&bag, 7, &[]),
+            AutoEvent::Info("Còn 4 giây nữa mới gọi được Rồng Thần"),
+        )
+        .packets
+        .is_empty());
+    // edge_locked = true! Calibration probes MUST stop now (silent until Pre-Open at <= 1800ms)!
+    assert!(runner.tick(5_500, &ctx(&bag, 7, &[])).packets.is_empty());
+    assert!(runner.tick(6_500, &ctx(&bag, 7, &[])).packets.is_empty());
+
+    // Pre-Open window: T_zero=9010 -> <= 1800ms starts at 7210. At 7250 sends 1 single NR 1s (no confirm_menu!)
+    let pre = runner.tick(7_250, &ctx(&bag, 7, &[]));
+    assert_eq!(pre.packets.len(), 1);
+    assert_eq!(pre.packets[0].cmd, -43);
+
+    // Server opens summon menu at 7_290 -> runner HOLDS menu open (returns 0 packets!)
+    let hold = runner.on_event(7_290, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
+    assert!(hold.packets.is_empty(), "Phải giữ menu mở sẵn, chưa xác nhận trước giờ G");
+
+    // Still quiet right before fire_at = 9013 - (17 + 25) = 8971
+    assert!(runner.tick(8_965, &ctx(&bag, 7, &[])).packets.is_empty());
+
+    // At 8_971 (T_zero - RTT/2 - 25ms) -> fires 1-packet 0.5 RTT confirm_menu(5, 1)!
+    let sniper = runner.tick(8_971, &ctx(&bag, 7, &[]));
+    assert_eq!(sniper.packets, vec![nro_protocol::build_confirm_menu(5, 1)]);
+}
+
+#[test]
+fn golden_window_event_driven_retry_on_1s_and_0s_with_pipeline_suppression() {
+    let bag = full_dragon_bag(2);
+    let mut runner = RongThanRunner::new(AutoRongThanConfig {
+        target_map_id: 7,
+        pre_login_secs: 12,
+        spam_delay_ms: 100,
+        ..Default::default()
+    });
+    let summon_menu = NpcMenuPacket {
+        npc_id: 5,
+        say: "Bạn muốn gọi rồng thần ?".into(),
+        options: vec![
+            "Hướng dẫn thêm (mới)".into(),
+            "Gọi Rồng Thần 1 Sao".into(),
+        ],
+    };
+
+    // Setup cached menu + calibrated window near T_zero
+    runner.tick(1_000, &ctx(&bag, 7, &[]));
+    runner.on_event(1_040, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
+    // Report 1s left at 1_080 -> est_zero = 1080 - 20 + 1000 = 2060, fire_at = 2060 - 45 = 2015
+    runner.on_event(
+        1_080,
+        &ctx(&bag, 7, &[]),
+        AutoEvent::Info("Còn 1 giây nữa mới gọi được"),
+    );
+
+    // At 2_015 (fire_at): fires first golden shot (pipelined [NR 1s, confirm(5, 1)])
+    let b1 = runner.tick(2_015, &ctx(&bag, 7, &[]));
+    assert_eq!(b1.packets.len(), 2);
+    assert_eq!(b1.packets[0].cmd, -43);
+    assert_eq!(b1.packets[1], nro_protocol::build_confirm_menu(5, 1));
+
+    // Server echoes summon_menu -> suppressed (no duplicate confirm)
+    assert!(runner
+        .on_event(2_030, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu))
+        .packets
+        .is_empty());
+
+    // Server replies "Còn 1 giây" at 2_045 (30ms >= 25ms min spacing) -> IMMEDIATELY fires pipelined retry on event!
+    let retry_1s = runner.on_event(
+        2_045,
+        &ctx(&bag, 7, &[]),
+        AutoEvent::Info("Vui lòng đợi 1 giây để gọi rồng"),
+    );
+    assert_eq!(retry_1s.packets.len(), 2);
+    assert_eq!(retry_1s.packets[0].cmd, -43);
+    assert_eq!(retry_1s.packets[1], nro_protocol::build_confirm_menu(5, 1));
+
+    // Echo suppressed
+    assert!(runner
+        .on_event(2_060, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu))
+        .packets
+        .is_empty());
+
+    // Server replies "Còn 0 giây" at 2_075 (30ms >= 25ms) -> IMMEDIATELY fires pipelined retry on 0s!
+    let retry_0s = runner.on_event(
+        2_075,
+        &ctx(&bag, 7, &[]),
+        AutoEvent::Info("Vui lòng đợi 0 giây để gọi rồng"),
+    );
+    assert_eq!(retry_0s.packets.len(), 2);
+    assert_eq!(retry_0s.packets[0].cmd, -43);
+    assert_eq!(retry_0s.packets[1], nro_protocol::build_confirm_menu(5, 1));
+}
+
+#[test]
+fn safe_confirm_guard_cancels_wrong_wish_instead_of_confirming() {
+    let bag = full_dragon_bag(3);
+    let mut runner = RongThanRunner::new(AutoRongThanConfig {
+        target_map_id: 7,
+        wish: DragonWishKind::KhiVan20,
+        ..Default::default()
+    });
+
+    // Suppose a stray packet picked "Găng tay đang mang lên 1 cấp" and server opened its confirm menu
+    let wrong_confirm = NpcMenuPacket {
+        npc_id: 5,
+        say: "Ngươi có chắc muốn ước?".into(),
+        options: vec![
+            "Găng tay đang mang lên 1 cấp".into(),
+            "Từ chối".into(),
+        ],
+    };
+    let out = runner.on_event(1_000, &ctx(&bag, 7, &[]), AutoEvent::Menu(&wrong_confirm));
+    assert_eq!(out.packets, vec![nro_protocol::build_confirm_menu(5, 1)]);
+    assert!(out.log.unwrap().contains("sai điều ước"));
+}
+
+#[test]
+fn other_player_summon_during_quiet_wait_probes_immediately_for_resleep() {
+    let bag = full_dragon_bag(2);
+    let mut runner = RongThanRunner::new(AutoRongThanConfig {
+        target_map_id: 7,
+        pre_login_secs: 12,
+        ..Default::default()
+    });
+    let summon_menu = NpcMenuPacket {
+        npc_id: 5,
+        say: "Bạn muốn gọi rồng thần ?".into(),
+        options: vec![
+            "Hướng dẫn thêm (mới)".into(),
+            "Gọi Rồng Thần 1 Sao".into(),
+        ],
+    };
+
+    runner.tick(1_000, &ctx(&bag, 7, &[]));
+    runner.on_event(1_040, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
+    // Enter quiet wait with 8s left
+    runner.on_event(
+        1_080,
+        &ctx(&bag, 7, &[]),
+        AutoEvent::Info("Còn 8 giây nữa mới gọi được Rồng Thần"),
+    );
+
+    // Another player summons dragon during our quiet wait -> must immediately fire a probe!
+    let steal_out = runner.on_event(
+        2_000,
+        &ctx(&bag, 7, &[]),
+        AutoEvent::DragonEffect(&DragonEffectEvent::Summoned {
+            map_id: 7,
+            zone_id: 2,
+            char_id: 8888,
+            is_namek: false,
+        }),
+    );
+    assert!(!steal_out.packets.is_empty());
+    assert_eq!(steal_out.packets[0].cmd, -43);
+
+    // Suppress echo, then server reports fresh 899s cooldown -> immediately sleeps!
+    runner.on_event(2_020, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));
+    let sleep_out = runner.on_event(
+        2_040,
+        &ctx(&bag, 7, &[]),
+        AutoEvent::Info("Vui lòng đợi 899 giây để gọi Rồng Thần"),
+    );
+    assert_eq!(sleep_out.dragon_sleep_secs, Some(899));
+    assert!(sleep_out.log.unwrap().contains("người khác gọi mất"));
 }
