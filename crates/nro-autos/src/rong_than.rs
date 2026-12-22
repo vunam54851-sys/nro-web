@@ -194,7 +194,7 @@ impl RongThanRunner {
         }
     }
 
-    fn telemetry(&self) -> RongThanTelemetry {
+    pub(crate) fn telemetry(&self) -> RongThanTelemetry {
         RongThanTelemetry {
             success_count: self.success_count,
             spam_count: self.spam_count,
@@ -216,7 +216,6 @@ impl RongThanRunner {
             packets,
         );
         out.log = log;
-        out.rong_than_stats = Some(self.telemetry());
         out
     }
 
@@ -666,6 +665,8 @@ impl RongThanRunner {
             )),
         );
         out.dragon_wish_completed = Some(completed);
+        // Persisted before the worker publishes the next display sample.
+        out.rong_than_stats = Some(self.telemetry());
         out
     }
 
@@ -803,7 +804,7 @@ impl RongThanRunner {
         ctx: &AutoContext<'_>,
         event: AutoEvent<'_>,
     ) -> AutoTickOutput {
-        match event {
+        let mut out = match event {
             AutoEvent::CapsuleMaps(maps) => {
                 if ctx.map_id != self.cfg.target_map_id {
                     let step = self.xmap.on_capsule_list(now, ctx.map_id, maps);
@@ -811,9 +812,10 @@ impl RongThanRunner {
                         return self.stopped_output(step.status_label);
                     }
                     self.state_label = step.status_label.clone();
-                    return self.running_output(step.status_label, step.packets, step.log);
+                    self.running_output(step.status_label, step.packets, step.log)
+                } else {
+                    self.running_output(&self.state_label, vec![], None)
                 }
-                self.running_output(&self.state_label, vec![], None)
             }
             AutoEvent::ZoneList(zones) => self.handle_zone_list(now, ctx, zones),
             AutoEvent::Menu(menu) => self.handle_menu(now, ctx, menu),
@@ -821,7 +823,11 @@ impl RongThanRunner {
             AutoEvent::Info(text) => self.handle_server_text(now, ctx, text),
             AutoEvent::NpcSay(say) => self.handle_server_text(now, ctx, &say.text),
             _ => self.running_output(&self.state_label, vec![], None),
+        };
+        if out.rong_than_stats.is_none() {
+            out.rong_than_stats = Some(self.telemetry());
         }
+        out
     }
 
     fn handle_zone_list(

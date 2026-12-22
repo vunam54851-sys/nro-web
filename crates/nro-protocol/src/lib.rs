@@ -11,7 +11,7 @@ pub mod packets;
 pub use cipher::SessionCipher;
 pub use combat::*;
 pub use io::{MsgReader, MsgWriter};
-pub use message::{encode_frame, is_big_command, read_frame_async, Message};
+pub use message::{encode_frame, encode_frame_into, is_big_command, read_frame_async, Message};
 pub use packets::*;
 pub use interactions::*;
 

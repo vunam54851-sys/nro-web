@@ -38,10 +38,11 @@ def verify():
     assert 'ENV NRO_BIND=' not in image and 'ENV PORT=8080' in image
     assert 'NRO_KEY_FILE: /app/secrets/vault.key' in (ROOT/'compose.yaml').read_text()
     schema = json.loads((ROOT/'frontend/schema.json').read_text(encoding='utf-8'))
-    assert len(schema) == 5
-    assert {s['key'] for s in schema} == {'general','auto_mua_nhieu','auto_dung_nhanh','auto_gop','npc_menu_helper'}
+    expected_sections = {'general', 'auto_mua_nhieu', 'auto_dung_nhanh', 'auto_gop', 'npc_menu_helper', 'auto_rong_than'}
+    assert len(schema) == len(expected_sections)
+    assert {s['key'] for s in schema} == expected_sections
     assert all((ROOT/'frontend'/p).is_file() for p in STATIC)
-    print(f'Deployment verification PASS: {len(files)} source files, standalone paths, 4 Auto schemas, no runtime directories.')
+    print(f'Deployment verification PASS: {len(files)} source files, standalone paths, 5 Auto schemas, no runtime directories.')
     return files
 
 def write_zip(path, files, prefix=''):

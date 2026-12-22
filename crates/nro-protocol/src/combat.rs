@@ -79,9 +79,16 @@ pub struct PlayerMoveUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharDamageUpdate {
+    pub attacker_id: i32,
     pub target_char_id: i32,
     pub damage: i64,
     pub is_die: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMapPacket {
+    pub char_id: i32,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,10 +389,19 @@ pub fn parse_player_attack_damage(
     let is_die = r.read_bool()?;
     let _is_crit = r.read_bool().ok();
     Ok(Some(CharDamageUpdate {
+        attacker_id,
         target_char_id: last_target,
         damage,
         is_die,
     }))
+}
+
+/// Giải mã gói `44`: bong bóng chat map trên đầu nhân vật / boss (`Controller.cs:4450`).
+pub fn parse_chat_map(msg: &Message) -> Result<ChatMapPacket, ProtocolError> {
+    let mut r = msg.reader();
+    let char_id = r.read_i32()?;
+    let text = r.read_utf()?;
+    Ok(ChatMapPacket { char_id, text })
 }
 
 /// Giải mã các sub-command `-30` (sub `9..=15`): đồng bộ HP của nhân vật / boss khác (`Controller.cs:5841-6112`).
@@ -712,9 +728,17 @@ mod tests {
         let dmg = parse_player_attack_damage(&Message::from_writer(-60, wa), 1234)
             .unwrap()
             .unwrap();
+        assert_eq!(dmg.attacker_id, 1234);
         assert_eq!(dmg.target_char_id, -500);
         assert_eq!(dmg.damage, 250_000);
         assert!(!dmg.is_die);
+
+        let mut wc = MsgWriter::new();
+        wc.write_i32(1234)
+            .write_utf("Đánh boss quá sớm! Ngừng đánh 5 giây rồi đánh lại");
+        let chat = parse_chat_map(&Message::from_writer(44, wc)).unwrap();
+        assert_eq!(chat.char_id, 1234);
+        assert!(chat.text.contains("Đánh boss quá sớm"));
     }
 
     #[test]

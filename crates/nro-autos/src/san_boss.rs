@@ -45,6 +45,7 @@ const PHAP_TAC_MAX_RUBY_ROUNDS: u8 = 3;
 const WAIT_BOSS_LIST_TIMEOUT_MS: u64 = 3000;
 const WAIT_ARRIVE_TIMEOUT_MS: u64 = 4500;
 const FIGHT_NO_DAMAGE_EXTRA_MS: u64 = 8000;
+const PRE_PK_WAIT_TIMEOUT_MS: u64 = 22_000;
 const LOOT_DROP_GRACE_MS: u64 = 500;
 const LOOT_MOVE_SETTLE_MS: u64 = 70;
 const LOOT_ACK_TIMEOUT_MS: u64 = 400;
@@ -120,6 +121,7 @@ pub struct SanBossRunner {
     state_entered_at: u64,
     next_scan_ready_at: u64,
     killed_count: u32,
+    ks_count: u32,
     skipped_count: u32,
     skip_cooldown_until: HashMap<String, u64>,
     tracked_bosses: HashMap<String, TrackedBoss>,
@@ -142,6 +144,16 @@ pub struct SanBossRunner {
     damage_started_at: Option<u64>,
     ranged_attack_started_at: Option<u64>,
     force_close_range: bool,
+    boss_was_pre_pk: bool,
+    pk_unlocked_at: Option<u64>,
+    early_penalty_started_at: Option<u64>,
+    early_penalty_until: Option<u64>,
+    boss_killed_by_me: bool,
+    boss_killed_by_other: bool,
+    tentative_kill_counted_as_me: bool,
+    last_boss_death_at: u64,
+    loot_picked_any_by_me: bool,
+    loot_other_owner_rejected: bool,
     map_before_teleport: u8,
     zone_before_teleport: i8,
     has_map_changed_since_tp: bool,
@@ -165,10 +177,8 @@ pub struct SanBossRunner {
     rejected_loot_ids: HashSet<i16>,
 
     phap_tac_xmap: XmapNavigator,
-    phap_tac_types_owned: u8,
     phap_tac_progress_pct: Option<u8>,
     phap_tac_done_count: u32,
-    phap_tac_state_label: String,
     phap_tac_suspended: bool,
     phap_tac_suspend_reason: String,
     phap_tac_retry_cooldown_until: u64,
@@ -197,17 +207,13 @@ pub struct SanBossRunner {
 
 impl SanBossRunner {
     pub fn new(cfg: AutoSanBossConfig) -> Self {
-        let phap_tac_state_label = if cfg.auto_linh_hoi_phap_tac {
-            "Đang gom (0/18)".to_string()
-        } else {
-            "Đang tắt".to_string()
-        };
         Self {
             cfg,
             state: SanBossState::ScanBoss,
             state_entered_at: 0,
             next_scan_ready_at: 0,
             killed_count: 0,
+            ks_count: 0,
             skipped_count: 0,
             skip_cooldown_until: HashMap::new(),
             tracked_bosses: HashMap::new(),
@@ -229,6 +235,16 @@ impl SanBossRunner {
             damage_started_at: None,
             ranged_attack_started_at: None,
             force_close_range: false,
+            boss_was_pre_pk: false,
+            pk_unlocked_at: None,
+            early_penalty_started_at: None,
+            early_penalty_until: None,
+            boss_killed_by_me: false,
+            boss_killed_by_other: false,
+            tentative_kill_counted_as_me: false,
+            last_boss_death_at: 0,
+            loot_picked_any_by_me: false,
+            loot_other_owner_rejected: false,
             map_before_teleport: 0,
             zone_before_teleport: -1,
             has_map_changed_since_tp: false,
@@ -248,10 +264,8 @@ impl SanBossRunner {
             last_pick_at: 0,
             rejected_loot_ids: HashSet::new(),
             phap_tac_xmap: XmapNavigator::new(PHAP_TAC_MAP_ID),
-            phap_tac_types_owned: 0,
             phap_tac_progress_pct: None,
             phap_tac_done_count: 0,
-            phap_tac_state_label,
             phap_tac_suspended: false,
             phap_tac_suspend_reason: String::new(),
             phap_tac_retry_cooldown_until: 0,
@@ -311,6 +325,7 @@ impl SanBossRunner {
 
     pub fn reset_stats(&mut self) {
         self.killed_count = 0;
+        self.ks_count = 0;
         self.skipped_count = 0;
         self.skip_cooldown_until.clear();
         self.phap_tac_done_count = 0;
@@ -356,6 +371,18 @@ impl SanBossRunner {
         self.state
     }
 
+    fn reset_fight_trackers(&mut self) {
+        self.boss_was_pre_pk = false;
+        self.pk_unlocked_at = None;
+        self.early_penalty_started_at = None;
+        self.early_penalty_until = None;
+        self.boss_killed_by_me = false;
+        self.boss_killed_by_other = false;
+        self.tentative_kill_counted_as_me = false;
+        self.loot_picked_any_by_me = false;
+        self.loot_other_owner_rejected = false;
+    }
+
     fn clear_active_target(&mut self) {
         self.active_boss_name.clear();
         self.active_boss_key.clear();
@@ -366,6 +393,7 @@ impl SanBossRunner {
         self.ranged_attack_started_at = None;
         self.force_close_range = false;
         self.has_map_changed_since_tp = false;
+        self.reset_fight_trackers();
     }
 
     fn reset_loot_trackers(&mut self) {
@@ -386,15 +414,17 @@ impl SanBossRunner {
         self.cfg.boss_teleport_lead_ms.clamp(0, 15_000) as u64
     }
 
-    fn telemetry(&self, now: u64) -> SanBossTelemetry {
+    pub(crate) fn telemetry(&self, now: u64, bag: &[Option<BagItem>]) -> SanBossTelemetry {
+        let phap_tac_types_owned = count_phap_tac_types(bag);
         let active_skip_count = self
             .skip_cooldown_until
             .values()
             .filter(|&&until| until > now)
             .count();
         let damage_elapsed_ms = if self.state == SanBossState::FightBoss {
+            let effective_now = self.early_penalty_started_at.unwrap_or(now);
             self.damage_started_at
-                .map_or(0, |s| now.saturating_sub(s))
+                .map_or(0, |s| effective_now.saturating_sub(s))
         } else {
             0
         };
@@ -428,6 +458,7 @@ impl SanBossRunner {
         });
         SanBossTelemetry {
             killed_count: self.killed_count,
+            ks_count: self.ks_count,
             skipped_count: self.skipped_count,
             active_skip_count,
             active_boss_name: self.active_boss_name.clone(),
@@ -435,18 +466,18 @@ impl SanBossRunner {
             damage_timeout_sec: self.cfg.boss_damage_timeout_sec.clamp(1, 120),
             state_label: self.status_text.clone(),
             boss_queue: boss_queue.into_iter().map(|(_, e)| e).collect(),
-            phap_tac_types_owned: self.phap_tac_types_owned,
+            phap_tac_types_owned,
             phap_tac_progress_pct: self.phap_tac_progress_pct,
             phap_tac_done_count: self.phap_tac_done_count,
-            phap_tac_state_label: self.phap_tac_state_label.clone(),
+            phap_tac_state_label: self.phap_tac_state_label(phap_tac_types_owned),
         }
     }
 
-    fn output(&mut self, now: u64, packets: Vec<Message>) -> AutoTickOutput {
+    fn output(&mut self, _now: u64, packets: Vec<Message>) -> AutoTickOutput {
         let logs = std::mem::take(&mut self.pending_logs);
         let progress = format!(
-            "Hạ: {} | Bỏ qua: {}",
-            self.killed_count, self.skipped_count
+            "Hạ: {} | KS: {} | Bỏ qua: {}",
+            self.killed_count, self.ks_count, self.skipped_count
         );
         AutoTickOutput {
             packets,
@@ -458,15 +489,13 @@ impl SanBossRunner {
             stopped: false,
             log: None,
             logs,
-            san_boss_stats: Some(self.telemetry(now)),
             ..Default::default()
         }
     }
 
-    fn stop_with_stats(&mut self, now: u64, reason: impl Into<String>) -> AutoTickOutput {
+    fn stop_with_logs(&mut self, _now: u64, reason: impl Into<String>) -> AutoTickOutput {
         let mut out = stopped(AutoKind::AutoSanBoss, reason);
         out.logs = std::mem::take(&mut self.pending_logs);
-        out.san_boss_stats = Some(self.telemetry(now));
         out
     }
 
@@ -579,7 +608,7 @@ impl SanBossRunner {
     }
 
     pub fn tick(&mut self, now: u64, ctx: &AutoContext<'_>) -> AutoTickOutput {
-        self.refresh_phap_tac_status(ctx.bag);
+        self.reset_phap_tac_bag_warning(ctx.bag);
         let mut packets = Vec::new();
         self.maybe_eat_pean_and_harvest(now, ctx, &mut packets);
 
@@ -610,9 +639,8 @@ impl SanBossRunner {
                 self.tick_phap_tac_use_ruby_box(now, ctx, &mut packets)
             }
         };
-        if !out.stopped {
-            self.refresh_phap_tac_status(ctx.bag);
-            out.san_boss_stats = Some(self.telemetry(now));
+        if out.stopped {
+            out.san_boss_stats = Some(self.telemetry(now, ctx.bag));
         }
         out
     }
@@ -630,11 +658,11 @@ impl SanBossRunner {
             return self.output(now, packets.drain(..).collect());
         }
         if !self.cfg.use_detector_normal && !self.cfg.use_detector_vip {
-            return self.stop_with_stats(now, "Chưa bật máy dò Boss nào (1296 hoặc 1728)");
+            return self.stop_with_logs(now, "Chưa bật máy dò Boss nào (1296 hoặc 1728)");
         }
         if self.scan_queue.is_empty() || self.scan_queue_index >= self.scan_queue.len() {
             if !self.build_scan_queue(ctx.bag) {
-                return self.stop_with_stats(
+                return self.stop_with_logs(
                     now,
                     "Không tìm thấy máy dò Boss đã chọn (1296 / 1728) trong hành trang",
                 );
@@ -646,7 +674,7 @@ impl SanBossRunner {
             if self.scan_queue_index < self.scan_queue.len() {
                 return self.output(now, packets.drain(..).collect());
             }
-            return self.stop_with_stats(now, "Hết máy dò Boss trong hành trang");
+            return self.stop_with_logs(now, "Hết máy dò Boss trong hành trang");
         };
 
         packets.push(build_use_item(0, 1, slot as i8, -1));
@@ -685,7 +713,7 @@ impl SanBossRunner {
                     self.consecutive_stuck_cycles, MAX_STUCK_SCAN_CYCLES
                 ));
                 if self.consecutive_stuck_cycles >= MAX_STUCK_SCAN_CYCLES {
-                    return self.stop_with_stats(
+                    return self.stop_with_logs(
                         now,
                         "Kẹt không nhận phản hồi máy dò Boss -> Chờ tự phục hồi/reconnect",
                     );
@@ -716,12 +744,16 @@ impl SanBossRunner {
             ctx,
             self.active_boss_char_id,
             &self.active_boss_name,
-            self.cfg.auto_attack_ak,
+            true,
             self.cfg.skip_hao_tai,
         )
         .cloned()
         {
-            let settle_ms = if self.cfg.auto_attack_ak { 300 } else { 500 };
+            let settle_ms = if self.cfg.fast_hunt_mode || self.cfg.auto_attack_ak {
+                300
+            } else {
+                500
+            };
             if changed || now.saturating_sub(self.state_entered_at) >= settle_ms {
                 self.active_boss_char_id = boss.char_id;
                 self.active_boss_initial_hp = boss.hp;
@@ -729,6 +761,7 @@ impl SanBossRunner {
                 self.damage_started_at = None;
                 self.ranged_attack_started_at = None;
                 self.force_close_range = false;
+                self.reset_fight_trackers();
                 self.reset_loot_trackers();
                 self.state = SanBossState::FightBoss;
                 self.state_entered_at = now;
@@ -737,22 +770,25 @@ impl SanBossRunner {
                 } else {
                     boss.name.clone()
                 };
-                if !self.cfg.fast_hunt_mode {
-                    if self.cfg.auto_attack_ak && boss.type_pk != 5 {
-                        self.attack_char_classic(now, ctx, &boss, true, packets);
+                if boss.type_pk != 5 {
+                    self.boss_was_pre_pk = true;
+                    if self.cfg.auto_attack_ak {
+                        if !self.cfg.fast_hunt_mode {
+                            self.attack_char_classic(now, ctx, &boss, true, packets);
+                        } else {
+                            self.pre_pk_engage(now, ctx, &boss, packets);
+                        }
                         self.status_text = format!("AK chờ nhận dame: {name}...");
                     } else {
-                        self.status_text = format!("Đang đánh: {name}");
+                        self.pre_pk_position(now, ctx, &boss, packets);
+                        self.status_text = format!("Chờ mở PK (đã áp sát): {name}...");
                     }
-                } else if boss.type_pk == 5 {
+                } else if self.cfg.fast_hunt_mode {
                     let attacked = self.attack_char(now, ctx, &boss, true, packets);
                     if attacked && self.damage_started_at.is_none() {
                         self.damage_started_at = Some(now);
                     }
                     self.status_text = format!("Đang đánh: {name}");
-                } else if self.cfg.auto_attack_ak {
-                    self.pre_pk_engage(now, ctx, &boss, packets);
-                    self.status_text = format!("AK chờ nhận dame: {name}...");
                 } else {
                     self.status_text = format!("Đang đánh: {name}");
                 }
@@ -786,7 +822,7 @@ impl SanBossRunner {
             ctx,
             self.active_boss_char_id,
             &self.active_boss_name,
-            self.cfg.auto_attack_ak,
+            true,
             self.cfg.skip_hao_tai,
         )
         .cloned()
@@ -798,7 +834,79 @@ impl SanBossRunner {
                 self.damage_started_at = None;
                 self.ranged_attack_started_at = None;
                 self.force_close_range = false;
+                self.reset_fight_trackers();
             }
+            let bname = if boss.name.is_empty() {
+                self.active_boss_name.clone()
+            } else {
+                boss.name.clone()
+            };
+
+            if let Some(until) = self.early_penalty_until {
+                if now >= until {
+                    let paused_dur =
+                        now.saturating_sub(self.early_penalty_started_at.unwrap_or(now));
+                    self.damage_started_at =
+                        self.damage_started_at.map(|s| s.saturating_add(paused_dur));
+                    self.state_entered_at = self.state_entered_at.saturating_add(paused_dur);
+                    self.early_penalty_started_at = None;
+                    self.early_penalty_until = None;
+                    self.last_attack_at = 0;
+                    self.push_log(format!(
+                        "Hết thời gian chờ phạt đánh sớm -> Đánh tiếp {bname}."
+                    ));
+                } else {
+                    self.pre_pk_position(now, ctx, &boss, packets);
+                    let rem_sec = until.saturating_sub(now) as f64 / 1000.0;
+                    self.status_text = format!("Ngừng đánh phạt sớm (còn {rem_sec:.1}s): {bname}");
+                    return self.output(now, std::mem::take(packets));
+                }
+            }
+
+            if boss.type_pk != 5 {
+                self.boss_was_pre_pk = true;
+                if !self.cfg.auto_attack_ak {
+                    if now.saturating_sub(self.state_entered_at) >= PRE_PK_WAIT_TIMEOUT_MS {
+                        self.skipped_count += 1;
+                        if !self.active_boss_key.is_empty() {
+                            self.skip_cooldown_until
+                                .insert(self.active_boss_key.clone(), now + SKIP_BOSS_COOLDOWN_MS);
+                        }
+                        self.push_log(format!(
+                            "Bỏ qua {bname} (chờ mở PK quá {}s, Tổng bỏ qua: {}).",
+                            PRE_PK_WAIT_TIMEOUT_MS / 1000,
+                            self.skipped_count
+                        ));
+                        self.state = SanBossState::DelayNextBoss;
+                        self.state_entered_at = now;
+                        self.status_text = "Chờ mở PK quá lâu -> Chuyển boss".to_string();
+                        return self.output(now, std::mem::take(packets));
+                    }
+                    self.pre_pk_position(now, ctx, &boss, packets);
+                    self.status_text = format!("Chờ mở PK (đã áp sát): {bname}...");
+                    return self.output(now, std::mem::take(packets));
+                }
+            } else {
+                if self.boss_was_pre_pk && self.pk_unlocked_at.is_none() {
+                    self.pk_unlocked_at = Some(now);
+                    self.state_entered_at = now;
+                }
+                let pk_delay = self.cfg.attack_after_pk_delay_ms.clamp(0, 5_000) as u64;
+                if self.boss_was_pre_pk && pk_delay > 0 {
+                    if let Some(unlocked) = self.pk_unlocked_at {
+                        let elapsed = now.saturating_sub(unlocked);
+                        if elapsed < pk_delay {
+                            self.pre_pk_position(now, ctx, &boss, packets);
+                            self.status_text = format!(
+                                "Chờ sau mở PK ({}ms): {bname}...",
+                                pk_delay - elapsed
+                            );
+                            return self.output(now, std::mem::take(packets));
+                        }
+                    }
+                }
+            }
+
             if self.active_boss_initial_hp > 0 && boss.hp < self.active_boss_initial_hp {
                 self.ranged_attack_started_at = None;
                 if self.damage_started_at.is_none() {
@@ -820,13 +928,8 @@ impl SanBossRunner {
                         self.skip_cooldown_until
                             .insert(self.active_boss_key.clone(), now + SKIP_BOSS_COOLDOWN_MS);
                     }
-                    let label = if boss.name.is_empty() {
-                        self.active_boss_name.clone()
-                    } else {
-                        boss.name.clone()
-                    };
                     self.push_log(format!(
-                        "Bỏ qua {label} (quá {}s chưa hạ, Tổng bỏ qua: {}).",
+                        "Bỏ qua {bname} (quá {}s chưa hạ, Tổng bỏ qua: {}).",
                         self.cfg.boss_damage_timeout_sec, self.skipped_count
                     ));
                     self.state = SanBossState::DelayNextBoss;
@@ -877,11 +980,6 @@ impl SanBossRunner {
                     }
                 }
             }
-            let bname = if boss.name.is_empty() {
-                self.active_boss_name.as_str()
-            } else {
-                boss.name.as_str()
-            };
             if let Some(started) = self.damage_started_at {
                 let sec = now.saturating_sub(started) as f64 / 1000.0;
                 self.status_text = format!(
@@ -897,9 +995,12 @@ impl SanBossRunner {
         }
 
         // Boss đã chết hoặc rời map
-        if self.boss_seen_in_map {
-            self.killed_count += 1;
+        self.early_penalty_started_at = None;
+        self.early_penalty_until = None;
+        let skip_loot_due_to_ks = if self.boss_seen_in_map {
             self.boss_seen_in_map = false;
+            self.last_boss_death_at = now;
+            let had_damage = self.damage_started_at.is_some();
             self.damage_started_at = None;
             if !self.active_boss_name.is_empty() {
                 let norm = normalized(&self.active_boss_name);
@@ -907,12 +1008,36 @@ impl SanBossRunner {
                 self.last_alive_normal.remove(&norm);
                 self.last_alive_vip.remove(&norm);
             }
-            self.push_log(format!(
-                "Đã hạ boss {} (Tổng hạ: {}).",
-                self.active_boss_name, self.killed_count
-            ));
-        }
-        if self.cfg.auto_pick {
+            if self.boss_killed_by_me {
+                self.killed_count += 1;
+                self.tentative_kill_counted_as_me = false;
+                self.push_log(format!(
+                    "Đã hạ boss {} (Của mình: {}, Bị KS: {}).",
+                    self.active_boss_name, self.killed_count, self.ks_count
+                ));
+                false
+            } else if self.boss_killed_by_other || !had_damage {
+                self.ks_count += 1;
+                self.boss_killed_by_other = true;
+                self.tentative_kill_counted_as_me = false;
+                self.push_log(format!(
+                    "Boss {} đã bị người khác hạ (Của mình: {}, Bị KS: {}).",
+                    self.active_boss_name, self.killed_count, self.ks_count
+                ));
+                true
+            } else {
+                self.killed_count += 1;
+                self.tentative_kill_counted_as_me = true;
+                self.push_log(format!(
+                    "Đã hạ boss {} (Của mình: {}, Bị KS: {}).",
+                    self.active_boss_name, self.killed_count, self.ks_count
+                ));
+                false
+            }
+        } else {
+            false
+        };
+        if self.cfg.auto_pick && !skip_loot_due_to_ks {
             self.reset_loot_trackers();
             self.state = SanBossState::LootItems;
             self.state_entered_at = now;
@@ -920,18 +1045,16 @@ impl SanBossRunner {
         } else {
             self.state = SanBossState::DelayNextBoss;
             self.state_entered_at = now;
-            self.status_text = "Boss đã hạ -> Chuẩn bị chuyển boss...".to_string();
+            self.status_text = if skip_loot_due_to_ks {
+                "Bị KS -> Bỏ nhặt đồ, chuyển boss...".to_string()
+            } else {
+                "Boss đã hạ -> Chuẩn bị chuyển boss...".to_string()
+            };
         }
         self.output(now, std::mem::take(packets))
     }
 
-    fn pre_pk_engage(
-        &mut self,
-        now: u64,
-        ctx: &AutoContext<'_>,
-        boss: &MapCharEntry,
-        packets: &mut Vec<Message>,
-    ) -> bool {
+    fn pick_probe_skill(&self, ctx: &AutoContext<'_>) -> Option<SkillInfo> {
         let mut candidates: Vec<&SkillInfo> = ctx
             .skills
             .iter()
@@ -954,11 +1077,45 @@ impl SanBossRunner {
                 candidates = preferred;
             }
         }
-        let Some(probe) = candidates
+        candidates
             .into_iter()
             .min_by_key(|s| (s.cool_down.max(0), s.skill_id))
             .cloned()
-        else {
+    }
+
+    /// Di chuyển áp sát sẵn & chọn trước skill khi boss còn bảo hộ (KHÔNG gửi gói tấn công -60).
+    fn pre_pk_position(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        boss: &MapCharEntry,
+        packets: &mut Vec<Message>,
+    ) {
+        let Some(probe) = self.pick_probe_skill(ctx) else {
+            return;
+        };
+        let (rx, ry) = effective_skill_range(&probe, self.force_close_range);
+        let move_pacing = self.move_pacing_ms();
+        if !is_within_range(ctx, boss, rx, ry)
+            && now.saturating_sub(self.last_move_at) >= move_pacing
+        {
+            packets.push(build_char_move(boss.x, boss.y, false));
+            self.last_move_at = now;
+        }
+        if self.selected_skill_template != Some(probe.template_id) {
+            packets.push(build_select_skill(probe.template_id as i16));
+            self.selected_skill_template = Some(probe.template_id);
+        }
+    }
+
+    fn pre_pk_engage(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        boss: &MapCharEntry,
+        packets: &mut Vec<Message>,
+    ) -> bool {
+        let Some(probe) = self.pick_probe_skill(ctx) else {
             return false;
         };
 
@@ -1260,7 +1417,7 @@ impl SanBossRunner {
             return self.output(now, vec![]);
         }
         if !self.build_scan_queue(ctx.bag) {
-            return self.stop_with_stats(now, "Không tìm thấy máy dò Boss trong hành trang");
+            return self.stop_with_logs(now, "Không tìm thấy máy dò Boss trong hành trang");
         }
         self.state = SanBossState::ScanBoss;
         self.state_entered_at = now;
@@ -1357,7 +1514,7 @@ impl SanBossRunner {
             return self.output(now, std::mem::take(packets));
         }
         if !self.build_scan_queue(ctx.bag) {
-            return self.stop_with_stats(now, "Không tìm thấy máy dò Boss trong hành trang");
+            return self.stop_with_logs(now, "Không tìm thấy máy dò Boss trong hành trang");
         }
         self.state = SanBossState::ScanBoss;
         self.state_entered_at = now;
@@ -1376,7 +1533,7 @@ impl SanBossRunner {
         ctx: &AutoContext<'_>,
         event: AutoEvent<'_>,
     ) -> AutoTickOutput {
-        self.refresh_phap_tac_status(ctx.bag);
+        self.reset_phap_tac_bag_warning(ctx.bag);
         let mut out = match event {
             AutoEvent::TopList(top) => self.on_top_list(now, ctx, top),
             AutoEvent::CapsuleMaps(maps) => self.on_capsule_maps(now, ctx, maps),
@@ -1395,19 +1552,73 @@ impl SanBossRunner {
                 self.tick_wait_arrive_boss(now, ctx, &mut packets)
             }
             AutoEvent::CharTypePkChanged { char_id, type_pk }
-                if self.cfg.fast_hunt_mode && char_id < 0 && type_pk == 5 =>
+                if char_id < 0 && type_pk == 5 =>
             {
                 let mut packets = Vec::new();
                 match self.state {
-                    SanBossState::WaitArriveBoss => {
+                    SanBossState::WaitArriveBoss if self.cfg.fast_hunt_mode => {
                         self.tick_wait_arrive_boss(now, ctx, &mut packets)
                     }
                     SanBossState::FightBoss => {
-                        self.last_attack_at = 0;
-                        self.tick_fight_boss(now, ctx, &mut packets)
+                        if self.active_boss_char_id == 0 || char_id == self.active_boss_char_id {
+                            if self.boss_was_pre_pk && self.pk_unlocked_at.is_none() {
+                                self.pk_unlocked_at = Some(now);
+                                self.state_entered_at = now;
+                            }
+                            if self.cfg.fast_hunt_mode {
+                                self.last_attack_at = 0;
+                                self.tick_fight_boss(now, ctx, &mut packets)
+                            } else {
+                                self.output(now, packets)
+                            }
+                        } else {
+                            self.output(now, packets)
+                        }
                     }
                     _ => self.output(now, packets),
                 }
+            }
+            AutoEvent::CharDamaged {
+                attacker_id,
+                target_char_id,
+                damage,
+                is_die,
+            } => {
+                if self.state == SanBossState::FightBoss
+                    && self.active_boss_char_id != 0
+                    && target_char_id == self.active_boss_char_id
+                {
+                    let boss_hp_zero = ctx
+                        .map_chars
+                        .iter()
+                        .find(|c| c.char_id == target_char_id)
+                        .is_none_or(|c| c.hp <= 0 || c.is_dead);
+                    let is_my_hit = attacker_id == ctx.char_id || attacker_id == -ctx.char_id;
+                    if is_my_hit {
+                        if damage > 0
+                            && self.damage_started_at.is_none()
+                            && self.early_penalty_until.is_none()
+                        {
+                            self.damage_started_at = Some(now);
+                        }
+                        if is_die || boss_hp_zero {
+                            self.boss_killed_by_me = true;
+                            self.boss_killed_by_other = false;
+                        }
+                    } else if (is_die || boss_hp_zero) && attacker_id != 0 && !self.boss_killed_by_me
+                    {
+                        self.boss_killed_by_other = true;
+                    }
+                }
+                self.output(now, vec![])
+            }
+            AutoEvent::ChatMap { char_id, text } => {
+                if (char_id == ctx.char_id || char_id == self.active_boss_char_id)
+                    && is_early_attack_penalty_text(text)
+                {
+                    self.trigger_early_attack_penalty(now);
+                }
+                self.output(now, vec![])
             }
             AutoEvent::MapCharGone { char_id }
                 if self.cfg.fast_hunt_mode
@@ -1426,10 +1637,7 @@ impl SanBossRunner {
             AutoEvent::Info(text) => self.on_server_info(now, ctx, text),
             _ => self.output(now, vec![]),
         };
-        if !out.stopped {
-            self.refresh_phap_tac_status(ctx.bag);
-            out.san_boss_stats = Some(self.telemetry(now));
-        }
+        out.san_boss_stats = Some(self.telemetry(now, ctx.bag));
         out
     }
 
@@ -1554,6 +1762,7 @@ impl SanBossRunner {
             self.active_boss_initial_hp = -1;
             self.boss_seen_in_map = false;
             self.damage_started_at = None;
+            self.reset_fight_trackers();
             self.map_before_teleport = ctx.map_id;
             self.zone_before_teleport = ctx.zone_id;
             self.has_map_changed_since_tp = false;
@@ -1664,8 +1873,11 @@ impl SanBossRunner {
         &mut self,
         now: u64,
         item_map_id: i16,
-        _by_me: bool,
+        by_me: bool,
     ) -> AutoTickOutput {
+        if by_me && self.state == SanBossState::LootItems {
+            self.loot_picked_any_by_me = true;
+        }
         if self.state == SanBossState::LootItems
             && self.pending_ack_item.is_some_and(|(id, _)| id == item_map_id)
         {
@@ -1673,6 +1885,22 @@ impl SanBossRunner {
             self.last_pick_at = 0;
         }
         self.output(now, vec![])
+    }
+
+    fn trigger_early_attack_penalty(&mut self, now: u64) {
+        if !self.cfg.pause_on_early_attack_penalty || self.state != SanBossState::FightBoss {
+            return;
+        }
+        let wait_ms = self.cfg.early_attack_penalty_wait_ms.clamp(500, 30_000) as u64;
+        let was_paused = self.early_penalty_until.is_some_and(|u| u > now);
+        if !was_paused {
+            self.early_penalty_started_at = Some(now);
+            self.push_log(format!(
+                "Phạt đánh sớm -> Ngừng đánh {}ms (không tính vào timeout dame).",
+                wait_ms
+            ));
+        }
+        self.early_penalty_until = Some(now.saturating_add(wait_ms));
     }
 
     fn record_spawn_announcement(&mut self, now: u64, text: &str) {
@@ -1718,6 +1946,28 @@ impl SanBossRunner {
 
     fn on_server_info(&mut self, now: u64, ctx: &AutoContext<'_>, text: &str) -> AutoTickOutput {
         self.record_spawn_announcement(now, text);
+        if is_early_attack_penalty_text(text) {
+            self.trigger_early_attack_penalty(now);
+        }
+        if is_boss_kill_reward_text(text) {
+            if self.state == SanBossState::FightBoss {
+                self.boss_killed_by_me = true;
+                self.boss_killed_by_other = false;
+            } else if matches!(
+                self.state,
+                SanBossState::LootItems | SanBossState::DelayNextBoss
+            ) && now.saturating_sub(self.last_boss_death_at) <= 2_000
+                && !self.boss_killed_by_me
+            {
+                self.boss_killed_by_me = true;
+                if self.boss_killed_by_other {
+                    self.boss_killed_by_other = false;
+                    self.ks_count = self.ks_count.saturating_sub(1);
+                    self.killed_count += 1;
+                }
+                self.tentative_kill_counted_as_me = false;
+            }
+        }
         let lower = text.to_lowercase();
         if self.state == SanBossState::WaitArriveBoss
             && (lower.contains("không thể dịch chuyển")
@@ -1740,6 +1990,23 @@ impl SanBossRunner {
             && self.cfg.verify_loot_pickup
             && is_pick_rejected_info(&lower)
         {
+            if (lower.contains("người khác") || lower.contains("nguoi khac"))
+                && !self.loot_other_owner_rejected
+            {
+                self.loot_other_owner_rejected = true;
+                if self.tentative_kill_counted_as_me
+                    && !self.boss_killed_by_me
+                    && !self.loot_picked_any_by_me
+                {
+                    self.tentative_kill_counted_as_me = false;
+                    self.killed_count = self.killed_count.saturating_sub(1);
+                    self.ks_count += 1;
+                    self.push_log(format!(
+                        "Vật phẩm thuộc người khác -> Chuyển sang Bị KS (Của mình: {}, Bị KS: {}).",
+                        self.killed_count, self.ks_count
+                    ));
+                }
+            }
             if let Some((ack_id, _)) = self.pending_ack_item.take() {
                 if !lower.contains("hành trang") && !lower.contains("hanh trang") {
                     self.rejected_loot_ids.insert(ack_id);
@@ -1806,19 +2073,21 @@ impl SanBossRunner {
         self.phap_tac_ruby_rounds_since_success = 0;
     }
 
-    fn refresh_phap_tac_status(&mut self, bag: &[Option<BagItem>]) {
-        self.phap_tac_types_owned = count_phap_tac_types(bag);
-        if !is_bag_full(bag) {
+    fn reset_phap_tac_bag_warning(&mut self, bag: &[Option<BagItem>]) {
+        if self.phap_tac_bag_full_warned && !is_bag_full(bag) {
             self.phap_tac_bag_full_warned = false;
         }
-        self.phap_tac_state_label = if !self.cfg.auto_linh_hoi_phap_tac {
+    }
+
+    fn phap_tac_state_label(&self, phap_tac_types_owned: u8) -> String {
+        if !self.cfg.auto_linh_hoi_phap_tac {
             "Đang tắt".to_string()
         } else if self.phap_tac_suspended {
             format!("Tạm bỏ qua: {}", self.phap_tac_suspend_reason)
         } else {
             match self.state {
                 SanBossState::PhapTacDiscardExcess => {
-                    format!("Dọn túi thừa ({}/18)", self.phap_tac_types_owned)
+                    format!("Dọn túi thừa ({}/18)", phap_tac_types_owned)
                 }
                 SanBossState::PhapTacTravel => "Đang bay về Vách núi đen (20)".to_string(),
                 SanBossState::PhapTacOpenNpc => "Đang mở NPC Vua Vegeta (15)".to_string(),
@@ -1836,9 +2105,9 @@ impl SanBossRunner {
                 SanBossState::PhapTacUseRubyBox => {
                     format!("Đang mở Hộp Hồng Ngọc (còn {})", self.phap_tac_ruby_left)
                 }
-                _ => format!("Đang gom ({}/18)", self.phap_tac_types_owned),
+                _ => format!("Đang gom ({}/18)", phap_tac_types_owned),
             }
-        };
+        }
     }
 
     fn return_to_scan_boss(&mut self, now: u64, status: &str) {
@@ -1893,6 +2162,7 @@ impl SanBossRunner {
             let min_keep = i64::from(self.cfg.linh_hoi_min_keep_per_item.clamp(1, 99));
             let targets = select_phap_tac_discard_types(ctx.bag, top_k, min_keep);
             if !targets.is_empty() {
+                let phap_tac_types_owned = count_phap_tac_types(ctx.bag);
                 let ids_str = targets
                     .iter()
                     .map(|id| id.to_string())
@@ -1906,10 +2176,10 @@ impl SanBossRunner {
                 self.phap_tac_discarded_session = 0;
                 self.state = SanBossState::PhapTacDiscardExcess;
                 self.state_entered_at = now;
-                self.status_text = format!("Đầy túi ({}/18) -> Dọn bớt ID [{ids_str}]...", self.phap_tac_types_owned);
+                self.status_text = format!("Đầy túi ({}/18) -> Dọn bớt ID [{ids_str}]...", phap_tac_types_owned);
                 self.push_log(format!(
                     "Auto Lĩnh Hội: Hành trang đầy ({}/18 loại) -> Bỏ bớt các ID [{ids_str}], giữ tối thiểu {min_keep}/loại.",
-                    self.phap_tac_types_owned
+                    phap_tac_types_owned
                 ));
                 return true;
             }
@@ -2946,6 +3216,19 @@ fn pick_best_skill(
             )
         })
         .cloned()
+}
+
+fn is_early_attack_penalty_text(text: &str) -> bool {
+    let folded = fold_vietnamese_ascii(&strip_color_tags(text));
+    folded.contains("danh boss qua som")
+        || (folded.contains("ngung danh") && folded.contains("danh lai"))
+}
+
+fn is_boss_kill_reward_text(text: &str) -> bool {
+    let folded = fold_vietnamese_ascii(&strip_color_tags(text));
+    folded.contains("tieu diet boss")
+        || (folded.contains("ban nhan duoc")
+            && (folded.contains("noi cong") || folded.contains("tu tien") || folded.contains("exp")))
 }
 
 fn is_pick_rejected_info(lower: &str) -> bool {

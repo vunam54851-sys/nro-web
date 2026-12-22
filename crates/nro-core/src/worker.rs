@@ -9,12 +9,14 @@ use nro_autos::san_boss::{
     extract_spawned_boss_name, is_hao_tai_boss_name, server_info_mentions_hao_tai_spawn,
 };
 use nro_autos::{AutoContext, AutoEvent, AutoKind, AutoRunStatus, AutoRunner, ToolSettings};
+#[cfg(test)]
+use nro_protocol::encode_frame;
 use nro_protocol::{
     build_buy_item, build_capsule_select, build_char_move, build_chat, build_client_ok,
     build_finish_load_map, build_finish_update, build_get_key, build_get_map_offline,
     build_giaodich, build_login, build_open_ui_zone, build_request_change_map, build_request_change_zone,
     build_request_update_skill, build_return_town_from_dead, build_set_client_type,
-    build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame, parse_bag_update,
+    build_update_caption, build_use_item, build_wake_up_from_dead, encode_frame_into, parse_bag_update,
     parse_char_died, parse_char_stats, parse_dragon_effect, parse_item_dropped_slot,
     parse_item_map_add,
     parse_item_map_drop_from_char, parse_item_map_id, parse_item_text_time, parse_key_packet,
@@ -26,7 +28,7 @@ use nro_protocol::{
     BagUpdate, Message,
     SessionCipher, SkillInfo, ITEM_ID_BOSS_DETECTOR_NORMAL, ITEM_ID_BOSS_DETECTOR_VIP,
 };
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, timeout, Instant};
@@ -114,6 +116,7 @@ fn record_menu_spy(snap: &mut AccountSnapshot, menu: &nro_protocol::NpcMenuPacke
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_TICK_PERIOD: Duration = Duration::from_millis(5);
+const AUTO_TELEMETRY_PERIOD: Duration = Duration::from_millis(250);
 const NORMAL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const AUTO_RECOVERY_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const AUTO_RECOVERY_RECONNECT_MAX_RETRIES: u32 = 5;
@@ -356,11 +359,12 @@ pub fn spawn_account_worker_with_data_dir(
             let (frame_tx, mut frame_rx) = mpsc::channel(32);
             // JoinSet aborts the reader on disconnect, retry, removal or shutdown.
             let mut reader_tasks = tokio::task::JoinSet::new();
-            reader_tasks.spawn(receive_frames(reader, frame_tx));
+            reader_tasks.spawn(receive_frames(BufReader::with_capacity(8 * 1024, reader), frame_tx));
 
             // Bước 1: gửi gói bắt tay -27
-            let get_key_bytes = encode_frame(&build_get_key(), &mut cipher);
-            if let Err(e) = writer.write_all(&get_key_bytes).await {
+            let mut write_buf = Vec::with_capacity(256);
+            encode_frame_into(&build_get_key(), &mut cipher, &mut write_buf);
+            if let Err(e) = writer.write_all(&write_buf).await {
                 snap.push_log(LogLevel::Error, format!("Gửi gói -27 thất bại: {e}"));
                 drop(reader_tasks);
                 drop(writer);
@@ -403,6 +407,7 @@ pub fn spawn_account_worker_with_data_dir(
             let mut tick_timer = interval(Duration::from_millis(100));
             tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut auto_timer = auto_tick_timer();
+            let mut next_auto_telemetry = Instant::now();
             let mut session_alive = true;
             let mut force_death_reconnect = false;
             let login_deadline = Instant::now() + LOGIN_TIMEOUT;
@@ -427,6 +432,7 @@ pub fn spawn_account_worker_with_data_dir(
                                     &mut cipher,
                                     &out_packets,
                                     &mut snap,
+                                    &mut write_buf,
                                 )
                                 .await
                                 {
@@ -545,7 +551,7 @@ pub fn spawn_account_worker_with_data_dir(
                                     );
                                 }
                                 if let Err(e) =
-                                    write_packets(&mut writer, &mut cipher, &out, &mut snap).await
+                                    write_packets(&mut writer, &mut cipher, &out, &mut snap, &mut write_buf).await
                                 {
                                     snap.push_log(LogLevel::Error, format!("Lỗi gửi lệnh: {e}"));
                                     session_alive = false;
@@ -563,7 +569,7 @@ pub fn spawn_account_worker_with_data_dir(
                             &mut auto_runner,
                         );
                         if let Err(e) =
-                            write_packets(&mut writer, &mut cipher, &out, &mut snap).await
+                            write_packets(&mut writer, &mut cipher, &out, &mut snap, &mut write_buf).await
                         {
                             snap.push_log(LogLevel::Error, format!("Lỗi gửi gói auto: {e}"));
                             session_alive = false;
@@ -591,7 +597,7 @@ pub fn spawn_account_worker_with_data_dir(
                                 Instant::now(), &mut snap, &mut active_auto, &mut auto_runner,
                             );
                             if let Err(e) =
-                                write_packets(&mut writer, &mut cipher, &packets, &mut snap).await
+                                write_packets(&mut writer, &mut cipher, &packets, &mut snap, &mut write_buf).await
                             {
                                 snap.push_log(
                                     LogLevel::Error,
@@ -625,8 +631,13 @@ pub fn spawn_account_worker_with_data_dir(
                                 snap.rong_than_stats.cooldown_remaining_secs = Some(rem);
                                 snap.rong_than_stats.login_in_secs = Some(0);
                             }
-                            // Publish snapshots at 10Hz, independently of the
-                            // faster action timer, to avoid cloning bag/logs 50Hz.
+                            // Reuse the snapshot timer instead of waking an additional task.
+                            let now = Instant::now();
+                            if now >= next_auto_telemetry {
+                                refresh_auto_telemetry(&mut snap, auto_runner.as_ref());
+                                next_auto_telemetry = now + AUTO_TELEMETRY_PERIOD;
+                            }
+                            // Publish snapshots independently of the faster action timer.
                             let _ = state_tx.send(snap.clone());
                         }
                     }
@@ -949,29 +960,17 @@ fn handle_offline_command_with_store(
 ) {
     match cmd {
         tracked @ (AccountCommand::StartAutoTracked { .. } | AccountCommand::RestoreAutoTracked { .. }) => {
-            let (kind, generation, restoring, review) = match tracked {
-                AccountCommand::StartAutoTracked { kind, generation } => (kind, generation, false, false),
-                AccountCommand::RestoreAutoTracked { kind, generation, review } => (kind, generation, true, review),
+            let (kind, generation, restoring) = match tracked {
+                AccountCommand::StartAutoTracked { kind, generation } => (kind, generation, false),
+                AccountCommand::RestoreAutoTracked { kind, generation } => (kind, generation, true),
                 _ => unreachable!(),
             };
             snap.auto_restart_generation = generation;
             snap.auto_restart_record = Some(kind);
-            if restoring && (review || snap.restart_policy(kind) == crate::AutoRestartPolicy::Review) {
-                clear_auto_recovery(snap);
-                *active_auto = AutoKind::None;
-                *auto_runner = None;
-                snap.travel_retry_available = false;
-                let reason = "Chờ đối soát sau khi NroWeb khởi động lại. Kiểm tra tài nguyên và số lượt còn lại trước khi bấm Chạy.";
-                snap.auto_status = AutoRunStatus::Stopped { kind, reason: reason.into() };
-                snap.push_log(LogLevel::Warn, reason);
-                return;
-            }
             if restoring {
                 *should_stay_connected = true;
                 *reconnect_attempts = 0;
-            }
-            if restoring {
-                snap.push_log(LogLevel::Info, "Tự khởi động lại Auto an toàn sau khi NroWeb khởi động lại.");
+                snap.push_log(LogLevel::Info, "Tự bật lại Auto theo cấu hình đã lưu sau khi NroWeb khởi động lại.");
             }
             return handle_offline_command_with_store(AccountCommand::StartAuto(kind), snap, config, endpoint, active_auto, auto_runner, should_stay_connected, reconnect_attempts, rong_than_store);
         }
@@ -1131,25 +1130,15 @@ fn handle_online_command_with_store(
     let mut out = Vec::new();
     match cmd {
         tracked @ (AccountCommand::StartAutoTracked { .. } | AccountCommand::RestoreAutoTracked { .. }) => {
-            let (kind, generation, restoring, review) = match tracked {
-                AccountCommand::StartAutoTracked { kind, generation } => (kind, generation, false, false),
-                AccountCommand::RestoreAutoTracked { kind, generation, review } => (kind, generation, true, review),
+            let (kind, generation, restoring) = match tracked {
+                AccountCommand::StartAutoTracked { kind, generation } => (kind, generation, false),
+                AccountCommand::RestoreAutoTracked { kind, generation } => (kind, generation, true),
                 _ => unreachable!(),
             };
             snap.auto_restart_generation = generation;
             snap.auto_restart_record = Some(kind);
-            if restoring && (review || snap.restart_policy(kind) == crate::AutoRestartPolicy::Review) {
-                clear_auto_recovery(snap);
-                *active_auto = AutoKind::None;
-                *auto_runner = None;
-                snap.travel_retry_available = false;
-                let reason = "Chờ đối soát sau khi NroWeb khởi động lại. Kiểm tra tài nguyên và số lượt còn lại trước khi bấm Chạy.";
-                snap.auto_status = AutoRunStatus::Stopped { kind, reason: reason.into() };
-                snap.push_log(LogLevel::Warn, reason);
-                return vec![];
-            }
             if restoring {
-                snap.push_log(LogLevel::Info, "Tự khởi động lại Auto an toàn sau khi NroWeb khởi động lại.");
+                snap.push_log(LogLevel::Info, "Tự bật lại Auto theo cấu hình đã lưu sau khi NroWeb khởi động lại.");
             }
             return handle_online_command_with_store(AccountCommand::StartAuto(kind), snap, config, endpoint, active_auto, auto_runner, rong_than_store);
         }
@@ -1225,6 +1214,7 @@ fn handle_online_command_with_store(
             }
         }
         AccountCommand::StopAuto(reason) => {
+            refresh_auto_telemetry(snap, auto_runner.as_ref());
             clear_auto_recovery(snap);
             let prev = *active_auto;
             snap.travel_retry_available = false;
@@ -1656,6 +1646,7 @@ fn handle_server_message(
                 resolve_skills_for_snapshot(snap);
                 snap.bag.set_full_bag(info.bag);
                 snap.bag.set_full_box(info.box_items);
+                snap.bag_view_seq = snap.bag_view_seq.wrapping_add(1);
                 snap.connection = if snap.map_name.is_empty() {
                     ConnectionStatus::LoggingIn
                 } else {
@@ -1971,16 +1962,34 @@ fn handle_server_message(
                         snap.set_dead(true);
                         snap.death_recovery.note_life(false);
                     }
-                } else if let Some(ch) = snap
-                    .map_chars
-                    .iter_mut()
-                    .find(|c| c.char_id == dmg.target_char_id)
-                {
-                    ch.hp = (ch.hp - dmg.damage).max(0);
-                    if dmg.is_die || ch.hp == 0 {
-                        ch.hp = 0;
-                        ch.is_dead = true;
-                        if dmg.target_char_id < 0 {
+                } else {
+                    let mut died_now = false;
+                    if let Some(ch) = snap
+                        .map_chars
+                        .iter_mut()
+                        .find(|c| c.char_id == dmg.target_char_id)
+                    {
+                        ch.hp = (ch.hp - dmg.damage).max(0);
+                        if dmg.is_die || ch.hp == 0 {
+                            ch.hp = 0;
+                            ch.is_dead = true;
+                            died_now = true;
+                        }
+                    }
+                    if dmg.target_char_id < 0 {
+                        dispatch_san_boss_event(
+                            AutoEvent::CharDamaged {
+                                attacker_id: dmg.attacker_id,
+                                target_char_id: dmg.target_char_id,
+                                damage: dmg.damage,
+                                is_die: dmg.is_die || died_now,
+                            },
+                            snap,
+                            active_auto,
+                            auto_runner,
+                            &mut out,
+                        );
+                        if died_now {
                             dispatch_san_boss_event(
                                 AutoEvent::MapCharGone {
                                     char_id: dmg.target_char_id,
@@ -2054,10 +2063,12 @@ fn handle_server_message(
             Ok(BagUpdate::Full(slots)) => {
                 snap.bag.set_full_bag(slots);
                 snap.bag_seq = snap.bag_seq.wrapping_add(1);
+                snap.bag_view_seq = snap.bag_view_seq.wrapping_add(1);
             }
             Ok(BagUpdate::UpdateQuantity { slot, quantity }) => {
                 snap.bag.update_quantity(slot, quantity);
                 snap.bag_seq = snap.bag_seq.wrapping_add(1);
+                snap.bag_view_seq = snap.bag_view_seq.wrapping_add(1);
             }
             Ok(BagUpdate::Ignored(_)) => {}
             Err(e) => snap.push_log(LogLevel::Warn, format!("Lỗi đọc gói hành trang -36: {e}")),
@@ -2067,6 +2078,7 @@ fn handle_server_message(
         -18 => {
             if let Ok(slot) = parse_item_dropped_slot(msg) {
                 snap.bag.clear_slot(slot);
+                snap.bag_view_seq = snap.bag_view_seq.wrapping_add(1);
             }
         }
 
@@ -2142,6 +2154,24 @@ fn handle_server_message(
                 snap.push_log(LogLevel::Warn, format!("[Server Dialog] {text}"));
                 if !snap.connection.is_online() {
                     snap.connection = ConnectionStatus::Error(text);
+                }
+            }
+        }
+
+        // Bong bóng chat map trên đầu nhân vật / boss (cmd 44)
+        44 => {
+            if let Ok(chat) = nro_protocol::parse_chat_map(msg) {
+                if chat.char_id == snap.char_id || chat.char_id < 0 {
+                    dispatch_san_boss_event(
+                        AutoEvent::ChatMap {
+                            char_id: chat.char_id,
+                            text: &chat.text,
+                        },
+                        snap,
+                        active_auto,
+                        auto_runner,
+                        &mut out,
+                    );
                 }
             }
         }
@@ -2249,6 +2279,7 @@ fn cancel_auto(
     runner: &mut Option<AutoRunner>,
     reason: &str,
 ) {
+    refresh_auto_telemetry(snap, runner.as_ref());
     clear_auto_recovery(snap);
     snap.auto_restart_record = None;
     let kind = *active;
@@ -2536,15 +2567,16 @@ async fn write_packets(
     cipher: &mut SessionCipher,
     packets: &[Message],
     snap: &mut AccountSnapshot,
+    write_buf: &mut Vec<u8>,
 ) -> Result<(), std::io::Error> {
     if packets.is_empty() {
         return Ok(());
     }
-    let mut buf = Vec::with_capacity(packets.len() * 16);
+    write_buf.clear();
     for pkt in packets {
-        buf.extend_from_slice(&encode_frame(pkt, cipher));
+        encode_frame_into(pkt, cipher, write_buf);
     }
-    writer.write_all(&buf).await?;
+    writer.write_all(write_buf).await?;
     for pkt in packets {
         record_sent_packet(pkt, snap);
     }
@@ -2578,8 +2610,12 @@ fn dispatch_san_boss_event(
     auto_runner: &mut Option<AutoRunner>,
     out: &mut Vec<Message>,
 ) {
+    let always_dispatch = matches!(
+        event,
+        AutoEvent::CharDamaged { .. } | AutoEvent::ChatMap { .. }
+    );
     if *active_auto != AutoKind::AutoSanBoss
-        || !snap.settings.auto_san_boss.fast_hunt_mode
+        || (!always_dispatch && !snap.settings.auto_san_boss.fast_hunt_mode)
         || !session_ready(snap)
         || snap.death_recovery.is_blocking()
     {
@@ -2589,6 +2625,30 @@ fn dispatch_san_boss_event(
         let res = runner.on_event(now_millis(), &auto_context(snap), event, &snap.settings);
         out.extend(apply_auto_output(res, snap, active_auto, auto_runner));
     }
+}
+
+fn refresh_auto_telemetry(snap: &mut AccountSnapshot, runner: Option<&AutoRunner>) {
+    use nro_autos::automation::AutoDisplayTelemetry;
+
+    if !session_ready(snap)
+        || snap.death_recovery.is_blocking()
+        || !matches!(snap.auto_status, AutoRunStatus::Running { .. })
+    {
+        return;
+    }
+    match runner.and_then(|r| r.display_telemetry(now_millis(), &auto_context(snap))) {
+        Some(AutoDisplayTelemetry::SanBoss(stats)) => snap.san_boss_stats = stats,
+        Some(AutoDisplayTelemetry::FarmQuai(stats)) => snap.farm_quai_stats = stats,
+        Some(AutoDisplayTelemetry::RongThan(stats)) => apply_rong_than_telemetry(snap, stats),
+        None => {}
+    }
+}
+
+fn apply_rong_than_telemetry(snap: &mut AccountSnapshot, stats: nro_autos::RongThanTelemetry) {
+    // Cooldown and persisted history are worker-owned.
+    snap.rong_than_stats.success_count = stats.success_count;
+    snap.rong_than_stats.spam_count = stats.spam_count;
+    snap.rong_than_stats.state_label = stats.state_label;
 }
 
 fn apply_auto_output(
@@ -2614,9 +2674,7 @@ fn apply_auto_output(
         snap.farm_quai_stats = stats;
     }
     if let Some(stats) = out.rong_than_stats {
-        snap.rong_than_stats.success_count = stats.success_count;
-        snap.rong_than_stats.spam_count = stats.spam_count;
-        snap.rong_than_stats.state_label = stats.state_label;
+        apply_rong_than_telemetry(snap, stats);
     }
     if let Some(secs) = out.dragon_cooldown_secs {
         snap.pending_dragon_cooldown_secs = Some(secs);

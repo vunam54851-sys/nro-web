@@ -41,8 +41,15 @@ pub fn is_big_command(cmd: i8) -> bool {
 
 /// Đóng gói 1 `Message` thành byte truyền qua TCP (`Session_ME.doSendMessage`).
 pub fn encode_frame(msg: &Message, cipher: &mut SessionCipher) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + msg.data.len());
+    encode_frame_into(msg, cipher, &mut out);
+    out
+}
+
+/// Append a frame to an existing transport buffer without changing the wire format.
+pub fn encode_frame_into(msg: &Message, cipher: &mut SessionCipher, out: &mut Vec<u8>) {
     let len = msg.data.len();
-    let mut out = Vec::with_capacity(3 + len);
+    out.reserve(3 + len);
 
     if cipher.is_key_complete() {
         out.push(cipher.write_key(msg.cmd as u8));
@@ -64,8 +71,6 @@ pub fn encode_frame(msg: &Message, cipher: &mut SessionCipher) -> Vec<u8> {
         out.push((len & 0xFF) as u8);
         out.extend_from_slice(&msg.data);
     }
-
-    out
 }
 
 /// Đọc 1 `Message` hoàn chỉnh từ TCP stream (`Session_ME.readMessage` & `readMessage2`).
@@ -149,6 +154,30 @@ mod tests {
         let mut cursor = Cursor::new(wire);
         let decoded = read_frame_async(&mut cursor, &mut c_recv).await.unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[tokio::test]
+    async fn append_frames_to_reused_buffer_and_read_coalesced_frames() {
+        let mut writer = SessionCipher::new();
+        let mut reader = SessionCipher::new();
+        let key = [1, 2, 3, 4, 5];
+        writer.init_from_raw_key(&key);
+        reader.init_from_raw_key(&key);
+        let first = Message::empty(9);
+        let second = Message::new(10, vec![7, 8, 9, 10]);
+        let mut wire = Vec::with_capacity(64);
+        let initial_capacity = wire.capacity();
+        encode_frame_into(&first, &mut writer, &mut wire);
+        encode_frame_into(&second, &mut writer, &mut wire);
+        assert_eq!(wire.len(), 10);
+        assert_eq!(wire.capacity(), initial_capacity);
+        let mut input = tokio::io::BufReader::new(Cursor::new(wire.as_slice()));
+        assert_eq!(read_frame_async(&mut input, &mut reader).await.unwrap(), first);
+        assert_eq!(read_frame_async(&mut input, &mut reader).await.unwrap(), second);
+        wire.clear();
+        encode_frame_into(&first, &mut writer, &mut wire);
+        let mut input = Cursor::new(wire);
+        assert_eq!(read_frame_async(&mut input, &mut reader).await.unwrap(), first);
     }
 
     #[tokio::test]

@@ -7,6 +7,37 @@ use tokio::net::TcpListener;
 mod capsule_tests;
 
 #[tokio::test]
+async fn inventory_display_revision_keeps_trade_ack_independent() {
+    let (mut server, _cmd, mut state, task, _) = start_worker(ToolSettings::default()).await;
+    let mut cipher = mock_login(&mut server).await;
+    server.write_all(&server_frame(&character(), &mut cipher)).await.unwrap();
+    let _ = next_client_frame(&mut server, &mut cipher).await;
+    wait_snapshot(&mut state, |s| s.bag_view_seq == 1).await;
+    assert_eq!(state.borrow().bag_seq, 0);
+
+    let mut full = MsgWriter::new();
+    full.write_i8(0).write_u8(1).write_i16(459).write_i32(2)
+        .write_utf("").write_utf("").write_u8(0);
+    let mut quantity = MsgWriter::new();
+    quantity.write_i8(2).write_u8(0).write_i32(1);
+    for (msg, revision, ack, count) in [
+        (Message::from_writer(-36, full), 2, 1, 2),
+        (Message::from_writer(-36, quantity), 3, 2, 1),
+        (Message::new(-18, vec![0]), 4, 2, 0),
+    ] {
+        server.write_all(&server_frame(&msg, &mut cipher)).await.unwrap();
+        wait_snapshot(&mut state, |s| s.bag_view_seq == revision).await;
+        let snap = state.borrow();
+        assert_eq!(snap.bag.count_item(459), count);
+        assert_eq!(snap.bag_seq, ack);
+        let json = serde_json::to_value(&*snap).unwrap();
+        assert_eq!(json["bag_view_seq"], revision);
+        assert!(json.get("bag_seq").is_none());
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn tcp_coupon_refill_waits_for_real_bag_then_starts_gop_shop() {
     use nro_protocol::{build_buy_item, build_client_input, build_confirm_menu, build_open_menu};
     let mut settings = ToolSettings::default();

@@ -3,7 +3,7 @@ use super::*;
 const ORIGIN: &str = "https://frontend.example";
 
 #[tokio::test]
-async fn recovery_intents_require_auth_and_restore_only_safe_runners() {
+async fn recovery_intents_require_auth_and_restart_farm_and_purchase_runners() {
     let (state, dir) = setup().await;
     let (token, csrf) = identity(&state).await;
     let ident = Some((token.as_str(), csrf.as_str()));
@@ -22,7 +22,7 @@ async fn recovery_intents_require_auth_and_restore_only_safe_runners() {
         .0,
         StatusCode::OK
     );
-    for id in ["safe", "review", "removed"] {
+    for id in ["safe", "buyer", "removed"] {
         let mut item = account(id);
         item["server"] = json!("MOCK");
         assert_eq!(
@@ -87,7 +87,7 @@ async fn recovery_intents_require_auth_and_restore_only_safe_runners() {
             Method::POST,
             "/api/commands",
             ident,
-            Some(json!({"ids":["review"],"action":"start","kind":AutoKind::AutoMuaNhieu})),
+            Some(json!({"ids":["buyer"],"action":"start","kind":AutoKind::AutoMuaNhieu})),
             ORIGIN
         )
         .await
@@ -110,12 +110,12 @@ async fn recovery_intents_require_auth_and_restore_only_safe_runners() {
     let stored = state.vault.load().unwrap();
     assert_eq!(stored.auto_restart_intents.len(), 2);
     assert_eq!(
-        stored.auto_restart_intents["safe"].policy,
-        AutoRestartPolicy::Resume
+        stored.auto_restart_intents["safe"].kind,
+        AutoKind::AutoFarmQuai
     );
     assert_eq!(
-        stored.auto_restart_intents["review"].policy,
-        AutoRestartPolicy::Review
+        stored.auto_restart_intents["buyer"].kind,
+        AutoKind::AutoMuaNhieu
     );
     drop(state);
 
@@ -127,25 +127,24 @@ async fn recovery_intents_require_auth_and_restore_only_safe_runners() {
         WebConfig::new("http://127.0.0.1:8080", ORIGIN).unwrap(),
     );
     use tokio::io::AsyncReadExt;
-    let (mut game, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut header = [0; 3];
-    tokio::time::timeout(Duration::from_secs(2), game.read_exact(&mut header))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(header, [229, 0, 0]);
+    // Both restored workers connect to the local mock, including the buyer.
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let (mut game, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await.unwrap().unwrap();
+        let mut header = [0; 3];
+        tokio::time::timeout(Duration::from_secs(2), game.read_exact(&mut header))
+            .await.unwrap().unwrap();
+        assert_eq!(header, [229, 0, 0]);
+        sessions.push(game);
+    }
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let world = restarted.world.lock().await;
-            let review = world.manager.snapshot("review").unwrap();
-            if review.auto_restart_record == Some(AutoKind::AutoMuaNhieu) {
-                let status = serde_json::to_string(&review.auto_status).unwrap();
-                assert!(status.contains("Chờ đối soát"), "{status}");
-                assert_eq!(review.active_auto_kind(), AutoKind::None);
+            let buyer = world.manager.snapshot("buyer").unwrap();
+            if buyer.auto_restart_record == Some(AutoKind::AutoMuaNhieu) {
+                assert_eq!(buyer.active_auto_kind(), AutoKind::AutoMuaNhieu);
                 assert_eq!(
                     world
                         .manager
@@ -172,7 +171,7 @@ async fn recovery_intents_require_auth_and_restore_only_safe_runners() {
         .load()
         .unwrap()
         .auto_restart_intents
-        .contains_key("review"));
+        .contains_key("buyer"));
     let (token, csrf) = identity(&restarted).await;
     assert_eq!(
         call(
@@ -180,7 +179,7 @@ async fn recovery_intents_require_auth_and_restore_only_safe_runners() {
             Method::POST,
             "/api/commands",
             Some((&token, &csrf)),
-            Some(json!({"ids":["review", "safe"],"action":"stop"})),
+            Some(json!({"ids":["buyer", "safe"],"action":"stop"})),
             ORIGIN
         )
         .await
@@ -256,13 +255,19 @@ async fn restored_trade_holds_account_intent_until_released() {
     let (state, dir) = setup().await;
     let (token, csrf) = identity(&state).await;
     let ident = Some((token.as_str(), csrf.as_str()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_eq!(call(&state, Method::PUT, "/api/servers/MOCK", ident,
+        Some(json!({"host":"127.0.0.1","port":port})), ORIGIN).await.0, StatusCode::OK);
+    let mut anchor = account("anchor");
+    anchor["server"] = json!("MOCK");
     assert_eq!(
         call(
             &state,
             Method::POST,
             "/api/accounts",
             ident,
-            Some(account("anchor")),
+            Some(anchor),
             ORIGIN
         )
         .await
@@ -359,4 +364,13 @@ async fn restored_trade_holds_account_intent_until_released() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn legacy_review_intent_loads_as_a_regular_restart() {
+    let intent: crate::store::AutoRestartIntent = serde_json::from_value(json!({
+        "kind": "AutoMuaNhieu", "policy": "Review"
+    })).unwrap();
+    assert_eq!(intent.kind, AutoKind::AutoMuaNhieu);
+    assert_eq!(serde_json::to_value(intent).unwrap(), json!({"kind": "AutoMuaNhieu"}));
 }

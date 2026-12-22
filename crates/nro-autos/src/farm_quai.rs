@@ -2,7 +2,7 @@
 //! gộp Move(-7) + SelectSkill(34) + Attack(54) 0ms gap, Xmap + Capsule theo Map ID,
 //! né boss đổi khu (ở lại khu mới), nhặt đồ, ăn đậu thần và Auto Dùng Items có đếm ngược.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Write};
 
 use nro_protocol::{
     build_attack_mobs, build_char_move, build_open_ui_zone, build_pick_item,
@@ -60,6 +60,8 @@ pub struct FarmQuaiRunner {
     current_skill: Option<i16>,
     skill_cursor: usize,
     skill_next_ready: HashMap<i8, u64>,
+    cached_skills: Option<(i8, Vec<SkillInfo>, Vec<ResolvedSkill>)>,
+    cached_progress: Option<((u64, u32), String)>,
     last_attack_ms: u64,
 
     // Boss dodge, empty-zone & saved-zone state
@@ -101,6 +103,8 @@ impl FarmQuaiRunner {
             current_skill: None,
             skill_cursor: 0,
             skill_next_ready: HashMap::new(),
+            cached_skills: None,
+            cached_progress: None,
             last_attack_ms: 0,
             dodged_boss_in_map: false,
             settled_zone_in_map: false,
@@ -125,6 +129,9 @@ impl FarmQuaiRunner {
         let map_changed = self.cfg.saved_map_id != cfg.saved_map_id;
         let zone_changed = self.cfg.saved_zone_id != cfg.saved_zone_id;
         let prefer_changed = self.cfg.prefer_empty_zone != cfg.prefer_empty_zone;
+        if self.cfg.selected_skill_ids != cfg.selected_skill_ids {
+            self.cached_skills = None;
+        }
         self.cfg = cfg.clone();
         if map_changed {
             self.xmap.reset(cfg.saved_map_id);
@@ -176,6 +183,15 @@ impl FarmQuaiRunner {
             self.recent_boss_zones.clear();
             self.zone_return_attempts = 0;
         }
+    }
+
+    fn refresh_resolved_skills(&mut self, ctx: &AutoContext<'_>) {
+        if self.cached_skills.as_ref().is_some_and(|(gender, skills, _)| {
+            *gender == ctx.gender && skills.as_slice() == ctx.skills
+        }) {
+            return;
+        }
+        self.cached_skills = Some((ctx.gender, ctx.skills.to_vec(), self.resolve_skills(ctx)));
     }
 
     fn resolve_skills(&self, ctx: &AutoContext<'_>) -> Vec<ResolvedSkill> {
@@ -230,8 +246,16 @@ impl FarmQuaiRunner {
         out
     }
 
+    fn is_player_accessory(name: &str) -> bool {
+        // The server marks player accessories with '$' in their raw names.
+        name.contains('$')
+    }
+
     fn has_boss_in_zone(ctx: &AutoContext<'_>) -> Option<String> {
         for ch in ctx.map_chars {
+            if Self::is_player_accessory(&ch.name) {
+                continue;
+            }
             if ch.char_id != ctx.char_id && !ch.is_dead && (ch.type_pk == 5 || ch.char_id < 0) {
                 if crate::san_boss::is_hao_tai_boss_name(&ch.name) {
                     continue;
@@ -256,7 +280,12 @@ impl FarmQuaiRunner {
     fn other_players_in_zone(ctx: &AutoContext<'_>) -> usize {
         ctx.map_chars
             .iter()
-            .filter(|ch| ch.char_id > 0 && ch.char_id != ctx.char_id && ch.type_pk != 5)
+            .filter(|ch| {
+                ch.char_id > 0
+                    && ch.char_id != ctx.char_id
+                    && ch.type_pk != 5
+                    && !Self::is_player_accessory(&ch.name)
+            })
             .count()
     }
 
@@ -488,17 +517,19 @@ impl FarmQuaiRunner {
         }
     }
 
-    fn build_telemetry(&self, now: u64, ctx: &AutoContext<'_>) -> FarmQuaiTelemetry {
+    fn kills_per_min_x10(&self, now: u64) -> u32 {
         let elapsed_ms = self
             .started_at_ms
             .map(|s| now.saturating_sub(s))
             .unwrap_or(0);
-        let kills_per_min_x10 = if elapsed_ms >= 3_000 {
+        if elapsed_ms >= 3_000 {
             ((self.killed_count as f64) * 600_000.0 / (elapsed_ms as f64)).round() as u32
         } else {
             0
-        };
+        }
+    }
 
+    pub(crate) fn telemetry(&self, now: u64, ctx: &AutoContext<'_>) -> FarmQuaiTelemetry {
         let item_timers = self
             .cfg
             .items
@@ -525,7 +556,7 @@ impl FarmQuaiRunner {
 
         FarmQuaiTelemetry {
             killed_count: self.killed_count,
-            kills_per_min_x10,
+            kills_per_min_x10: self.kills_per_min_x10(now),
             items_picked: self.items_picked,
             items_used: self.items_used,
             boss_dodges: self.boss_dodges,
@@ -535,24 +566,22 @@ impl FarmQuaiRunner {
     }
 
     fn make_output(
-        &self,
+        &mut self,
         now: u64,
-        ctx: &AutoContext<'_>,
         packets: Vec<Message>,
         logs: Vec<String>,
     ) -> AutoTickOutput {
-        let tel = self.build_telemetry(now, ctx);
-        let progress = format!(
-            "Diệt: {} quái ({:.1}/phút)",
-            tel.killed_count,
-            tel.kills_per_min_x10 as f64 / 10.0
-        );
-        let first_log = logs.first().cloned();
-        let rest_logs = if logs.len() > 1 {
-            logs[1..].to_vec()
-        } else {
-            Vec::new()
-        };
+        let rate = self.kills_per_min_x10(now);
+        let key = (self.killed_count, rate);
+        if !self.cached_progress.as_ref().is_some_and(|(previous, _)| *previous == key) {
+            self.cached_progress = Some((key, format!(
+                "Diệt: {} quái ({:.1}/phút)", self.killed_count, rate as f64 / 10.0
+            )));
+        }
+        let progress = self.cached_progress.as_ref().unwrap().1.clone();
+        let mut logs = logs.into_iter();
+        let first_log = logs.next();
+        let rest_logs = logs.collect();
         AutoTickOutput {
             packets,
             status: AutoRunStatus::Running {
@@ -562,7 +591,6 @@ impl FarmQuaiRunner {
             },
             log: first_log,
             logs: rest_logs,
-            farm_quai_stats: Some(tel),
             ..Default::default()
         }
     }
@@ -593,7 +621,7 @@ impl FarmQuaiRunner {
                 logs.push(l);
             }
             packets.extend(step.packets);
-            return self.make_output(now, ctx, packets, logs);
+            return self.make_output(now, packets, logs);
         }
 
         // Dọn cache khu có boss đã hết hạn
@@ -645,7 +673,7 @@ impl FarmQuaiRunner {
                         ctx.zone_id
                     ));
                 }
-                return self.make_output(now, ctx, packets, logs);
+                return self.make_output(now, packets, logs);
             }
         }
 
@@ -671,7 +699,7 @@ impl FarmQuaiRunner {
                     packets.push(build_open_ui_zone());
                 }
                 self.state_label = "Đang tìm khu trống / ít người...".into();
-                return self.make_output(now, ctx, packets, logs);
+                return self.make_output(now, packets, logs);
             }
             self.state_label = format!("Đang về khu {} đã lưu...", self.cfg.saved_zone_id);
             if now.saturating_sub(self.last_zone_return_ms) >= ZONE_RETURN_RETRY_MS {
@@ -687,7 +715,7 @@ impl FarmQuaiRunner {
                     MAX_ZONE_RETURN_ATTEMPTS
                 ));
             }
-            return self.make_output(now, ctx, packets, logs);
+            return self.make_output(now, packets, logs);
         }
 
         // 5.5. Chủ động quét khu trống / ít người nhất khi khu hiện tại có người chơi khác (chạy nền, không gián đoạn đánh quái)
@@ -727,7 +755,7 @@ impl FarmQuaiRunner {
                 }
                 packets.push(build_pick_item(item.item_map_id));
                 self.state_label = format!("Đang nhặt đồ (ID {})", item.template_id);
-                return self.make_output(now, ctx, packets, logs);
+                return self.make_output(now, packets, logs);
             }
         }
 
@@ -735,16 +763,19 @@ impl FarmQuaiRunner {
         let Some(mob) = self.pick_target_mob(ctx) else {
             self.target_mob_id = None;
             self.state_label = "Chờ quái hồi sinh...".into();
-            return self.make_output(now, ctx, packets, logs);
+            return self.make_output(now, packets, logs);
         };
         self.target_mob_id = Some(mob.mob_id);
 
-        let skills = self.resolve_skills(ctx);
         let floor_ms = self.cfg.attack_delay_ms.clamp(20, 5_000) as u64;
         if now.saturating_sub(self.last_attack_ms) < floor_ms {
-            self.state_label = format!("Đang farm quái #{} (chờ nhịp)", mob.mob_id);
-            return self.make_output(now, ctx, packets, logs);
+            self.state_label.clear();
+            let _ = write!(self.state_label, "Đang farm quái #{} (chờ nhịp)", mob.mob_id);
+            return self.make_output(now, packets, logs);
         }
+
+        self.refresh_resolved_skills(ctx);
+        let skills = &self.cached_skills.as_ref().unwrap().2;
 
         // Tìm skill sẵn sàng tiếp theo bắt đầu từ `skill_cursor`
         let mut chosen: Option<(usize, &ResolvedSkill)> = None;
@@ -763,8 +794,9 @@ impl FarmQuaiRunner {
         }
 
         let Some((idx, sk)) = chosen else {
-            self.state_label = format!("Đang farm quái #{} (chờ hồi chiêu)", mob.mob_id);
-            return self.make_output(now, ctx, packets, logs);
+            self.state_label.clear();
+            let _ = write!(self.state_label, "Đang farm quái #{} (chờ hồi chiêu)", mob.mob_id);
+            return self.make_output(now, packets, logs);
         };
 
         let dx = (i32::from(mob.x) - i32::from(ctx.x)).abs();
@@ -792,7 +824,7 @@ impl FarmQuaiRunner {
             mob.mob_id, mob.hp, sk.template_id
         );
 
-        self.make_output(now, ctx, packets, logs)
+        self.make_output(now, packets, logs)
     }
 
     pub fn on_event(
@@ -917,7 +949,9 @@ impl FarmQuaiRunner {
             }
             _ => {}
         }
-        self.make_output(now, ctx, packets, logs)
+        let mut out = self.make_output(now, packets, logs);
+        out.farm_quai_stats = Some(self.telemetry(now, ctx));
+        out
     }
 }
 
@@ -990,6 +1024,39 @@ mod tests {
             level_boss: 0,
             is_boss,
         }
+    }
+
+    #[test]
+    fn skill_cache_tracks_metadata_config_and_fallback_gender() {
+        let mut runner = FarmQuaiRunner::new(AutoFarmQuaiConfig::default());
+        let skills = [skill(17, "attack", 330, 60)];
+        let ctx = base_ctx(&[], &[], &[], &[], &skills);
+        runner.refresh_resolved_skills(&ctx);
+        let (_, _, resolved) = runner.cached_skills.as_ref().unwrap();
+        assert_eq!((resolved[0].template_id, resolved[0].range_dx), (17, 60));
+        let cached = resolved.as_ptr();
+        runner.refresh_resolved_skills(&ctx);
+        assert_eq!(runner.cached_skills.as_ref().unwrap().2.as_ptr(), cached);
+
+        let updated = [skill(17, "attack", 500, 25)];
+        let updated_ctx = base_ctx(&[], &[], &[], &[], &updated);
+        runner.refresh_resolved_skills(&updated_ctx);
+        let sk = &runner.cached_skills.as_ref().unwrap().2[0];
+        assert_eq!((sk.server_cd_ms, sk.range_dx), (440, 25));
+
+        let mut cfg = AutoFarmQuaiConfig { selected_skill_ids: vec![4], ..Default::default() };
+        runner.sync_config(&cfg);
+        runner.refresh_resolved_skills(&updated_ctx);
+        assert_eq!(runner.cached_skills.as_ref().unwrap().2[0].template_id, 4);
+
+        cfg.selected_skill_ids.clear();
+        runner.sync_config(&cfg);
+        let mut no_skills = base_ctx(&[], &[], &[], &[], &[]);
+        runner.refresh_resolved_skills(&no_skills);
+        assert_eq!(runner.cached_skills.as_ref().unwrap().2[0].template_id, 2);
+        no_skills.gender = 2;
+        runner.refresh_resolved_skills(&no_skills);
+        assert_eq!(runner.cached_skills.as_ref().unwrap().2[0].template_id, 4);
     }
 
     #[test]
@@ -1285,7 +1352,8 @@ mod tests {
         let pick_pkt = out.packets.iter().find(|p| p.cmd == -20).unwrap();
         assert_eq!(pick_pkt.reader().read_i16().unwrap(), 11);
 
-        let tel = out.farm_quai_stats.unwrap();
+        assert!(out.farm_quai_stats.is_none());
+        let tel = runner.telemetry(10_000, &ctx);
         assert_eq!(tel.items_used, 1);
         assert_eq!(tel.item_timers.len(), 1);
         assert_eq!(tel.item_timers[0].remaining_secs, 60);
@@ -1359,6 +1427,48 @@ mod tests {
         // Tick kế tiếp: không dùng "Cuồng nộ" vì server vẫn báo còn hiệu lực
         let out_next = runner.tick(13_000, &ctx);
         assert!(!out_next.packets.iter().any(|p| p.cmd == -43));
+    }
+
+    #[test]
+    fn dollar_accessories_do_not_trigger_boss_or_player_avoidance() {
+        let mobs = [mob(0, 50, 324, 336, 180_000, false)];
+        let mut pk_accessory = player(9002, "Dragon$Accessory");
+        pk_accessory.type_pk = 5;
+        let accessories = [
+            player(-999, "$TH\u{1ea6}N LONG T\u{1ef6} T\u{1ef6}"),
+            pk_accessory,
+            player(9003, "Aura$"),
+        ];
+        let ctx = base_ctx(&[], &mobs, &accessories, &[], &[]);
+        assert_eq!(FarmQuaiRunner::other_players_in_zone(&ctx), 0);
+        for prefer_empty_zone in [true, false] {
+            let cfg = AutoFarmQuaiConfig {
+                prefer_empty_zone,
+                ..Default::default()
+            };
+            let mut runner = FarmQuaiRunner::new(cfg);
+            let out = runner.tick(5_000, &ctx);
+            assert!(out.packets.iter().any(|p| p.cmd == 54));
+            assert!(!out.packets.iter().any(|p| matches!(p.cmd, 21 | 29)));
+        }
+    }
+
+    #[test]
+    fn accessory_does_not_hide_real_boss_or_exclude_real_player() {
+        let chars = [
+            player(-999, "$Accessory"),
+            player(-998, "Broly"),
+            player(9001, "Real Player"),
+        ];
+        let ctx = base_ctx(&[], &[], &chars, &[], &[]);
+        assert_eq!(
+            FarmQuaiRunner::has_boss_in_zone(&ctx).as_deref(),
+            Some("Broly")
+        );
+        assert_eq!(FarmQuaiRunner::other_players_in_zone(&ctx), 1);
+        let mut runner = FarmQuaiRunner::new(AutoFarmQuaiConfig::default());
+        let out = runner.tick(5_000, &ctx);
+        assert!(out.packets.iter().any(|p| p.cmd == 29));
     }
 
     #[test]

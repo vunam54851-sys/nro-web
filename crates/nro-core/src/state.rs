@@ -284,31 +284,14 @@ pub struct AccountSnapshot {
     pub last_capsule_maps: Vec<CapsuleDestination>,
     #[serde(skip)]
     pub bag_seq: u64,
+    /// Display revision, independent of the trade/bootstrap acknowledgement.
+    pub bag_view_seq: u64,
     #[serde(skip)]
     pub(crate) pending_dragon_sleep_secs: Option<u64>,
     #[serde(skip)]
     pub(crate) pending_dragon_cooldown_secs: Option<u64>,
     #[serde(skip)]
     pub(crate) pending_dragon_wish: Option<DragonWishCompleted>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AutoRestartPolicy {
-    Resume,
-    Review,
-}
-
-pub fn restart_policy(settings: &ToolSettings, kind: nro_autos::AutoKind) -> AutoRestartPolicy {
-    // Only automatic combat with no configured timer items or discard can safely
-    // start a fresh runner; other runners can repeat spending or reset quotas.
-    if kind == nro_autos::AutoKind::AutoFarmQuai
-        && !settings.auto_farm_quai.item_auto_enabled
-        && !settings.auto_discard.enabled
-    {
-        AutoRestartPolicy::Resume
-    } else {
-        AutoRestartPolicy::Review
-    }
 }
 
 impl AccountSnapshot {
@@ -387,6 +370,7 @@ impl AccountSnapshot {
             capsule_seq: 0,
             last_capsule_maps: Vec::new(),
             bag_seq: 0,
+            bag_view_seq: 0,
             pending_dragon_sleep_secs: None,
             pending_dragon_cooldown_secs: None,
             pending_dragon_wish: None,
@@ -406,10 +390,6 @@ impl AccountSnapshot {
             });
         }
         self.is_dead = is_dead;
-    }
-
-    pub fn restart_policy(&self, kind: nro_autos::AutoKind) -> AutoRestartPolicy {
-        restart_policy(&self.settings, kind)
     }
 
     pub fn active_auto_kind(&self) -> nro_autos::AutoKind {

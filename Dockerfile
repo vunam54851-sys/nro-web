@@ -1,7 +1,7 @@
 FROM node:24-bookworm-slim AS frontend-check
 WORKDIR /frontend
 COPY frontend ./
-RUN node --check app.mjs && node --test model.test.mjs
+RUN node --check app.mjs && node --test model.test.mjs app.test.mjs
 
 FROM rust:1.100-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*

@@ -5,7 +5,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use nro_autos::AutoKind;
-use nro_core::{AccountsFile, AppConfigStore, AutoRestartPolicy, PresetsFile};
+use nro_core::{AccountsFile, AppConfigStore, PresetsFile};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -23,7 +23,6 @@ pub struct Owner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AutoRestartIntent {
     pub kind: AutoKind,
-    pub policy: AutoRestartPolicy,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,39 +41,6 @@ pub struct Stored {
 }
 
 impl Stored {
-    pub(crate) fn auto_restart_policy(
-        &self,
-        id: &str,
-        kind: AutoKind,
-    ) -> Option<AutoRestartPolicy> {
-        let account = self
-            .accounts
-            .accounts
-            .iter()
-            .find(|account| account.id == id)?;
-        Some(nro_core::restart_policy(
-            &self.core().effective_settings(account),
-            kind,
-        ))
-    }
-
-    /// Never downgrade a previously accepted Review intent after settings edits.
-    pub(crate) fn promote_auto_restart_policies(&mut self) {
-        if self.auto_restart_intents.is_empty() {
-            return;
-        }
-        let core = self.core();
-        for account in &self.accounts.accounts {
-            if let Some(intent) = self.auto_restart_intents.get_mut(&account.id) {
-                if nro_core::restart_policy(&core.effective_settings(account), intent.kind)
-                    == AutoRestartPolicy::Review
-                {
-                    intent.policy = AutoRestartPolicy::Review;
-                }
-            }
-        }
-    }
-
     pub fn core(&self) -> AppConfigStore {
         // Core only resolves settings/endpoints. All web persistence goes
         // through Vault; never call the desktop plaintext save() here.

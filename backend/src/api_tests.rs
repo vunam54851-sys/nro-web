@@ -9,6 +9,8 @@ const PASSWORD: &str = "synthetic-test-only-password";
 
 #[path = "capsule_api_tests.rs"]
 mod capsule;
+#[path = "static_api_tests.rs"]
+mod static_assets;
 
 async fn setup() -> (AppState, PathBuf) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

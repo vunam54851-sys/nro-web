@@ -1,3 +1,10 @@
 {$NRO_DOMAIN} {
+    @https protocol https
+    header @https Strict-Transport-Security "max-age=31536000"
+
+    # Only public static assets are eligible; API, WebSocket and config are excluded.
+    @public_assets path / /app.mjs /model.mjs /styles.css /schema.json
+    encode @public_assets zstd gzip
+
     reverse_proxy app:8080
 }

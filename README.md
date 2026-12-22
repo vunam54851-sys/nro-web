@@ -169,7 +169,7 @@ Setup từ chối ghi đè vault đã tồn tại. Khi dữ liệu hỏng hoặc
 
 Khởi động lại backend giữ tài khoản, preset và cài đặt; acc bật “Tự kết nối khi backend khởi động” sẽ kết nối lại. Các đợt Auto Giao Dịch đang chạy được lưu cùng tiến độ đã xác nhận. Nếu một lượt không đủ bằng chứng chuyển đồ, Auto ghi log và bỏ qua acc đang giao dịch để tiếp tục với acc kế tiếp. Lượt này không được tính thành công và không tự gửi lại.
 
-Với các Auto khởi chạy bằng nút **Chạy** trên dashboard, NroWeb lưu ý định chạy theo từng acc. **Farm Quái** không bật dùng item theo lịch hoặc vứt đồ sẽ tự kết nối và khởi động lại từ cấu hình hiện tại; các bộ đếm của lần chạy trước không được khôi phục. Các Auto khác, hoặc Farm Quái có cấu hình tác động tới hành trang, hiện **Chờ đối soát**: hãy kiểm tra số vật phẩm và hạn mức còn lại trước khi bấm **Chạy**. Không tự phát lại lệnh mua, đổi, dùng vật phẩm hoặc gọi Rồng. **Dừng**, **Ngắt kết nối** và xóa acc hủy trạng thái khôi phục. Reconnect mạng trong cùng tiến trình vẫn dùng cơ chế riêng để giữ tiến độ.
+Với các Auto khởi chạy bằng nút **Chạy** trên dashboard, NroWeb lưu Auto đang bật theo từng acc. Sau khi backend khởi động lại, acc tự kết nối và bật lại Auto theo cấu hình hiện tại như bấm **Chạy** lần nữa. Số lượt mua, đổi hoặc dùng vật phẩm bắt đầu lại theo cấu hình, không trừ số lượt đã làm từ phiên trước. **Dừng**, **Ngắt kết nối**, hoàn tất Auto và xóa acc hủy tự bật lại. Reconnect mạng trong cùng tiến trình vẫn dùng cơ chế riêng.
 
 ### Tự khôi phục Auto đã dừng
 

@@ -1,8 +1,11 @@
-import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
+import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,bootstrapStepBadge,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
-const S={meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,draftAccountId:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,bootstrap:null,bootstrapDraft:null,bootstrapDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,pending:false,csrf:'',token:sessionStorage.getItem('nro_session_token')||'',schema:[],logFollow:true,renderKey:null};
+const dashboardState=()=>({meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,draftAccountId:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,bootstrap:null,bootstrapDraft:null,bootstrapDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,csrf:'',token:'',logFollow:true,renderKey:null,savePreset:''});
+const S={...dashboardState(),token:sessionStorage.getItem('nro_session_token')||'',schema:[]};
+let session=new AbortController(), socketAttempt=0, worldRequest=0;
+const operations=new Set(), notifications=new Map();
 
 const SVG_NS='http://www.w3.org/2000/svg';
 const ICON_PATHS={
@@ -46,10 +49,18 @@ function applyTheme(theme){
 try{applyTheme(localStorage.getItem('nro_theme')||'dark');}catch{applyTheme('dark');}
 
 const uiEvents=new WeakMap();
+let actionControl=null;
+function listen(el,type,handler){
+  el.addEventListener(type,event=>{
+    const previous=actionControl;
+    actionControl=event.submitter||el;
+    try{return handler(event);}finally{actionControl=previous;}
+  });
+}
 function setUiEvent(el,type,handler){
   let events=uiEvents.get(el);
   if(!events){events=new Map();uiEvents.set(el,events);}
-  if(!events.has(type))el.addEventListener(type,event=>events.get(type)?.(event));
+  if(!events.has(type))listen(el,type,event=>events.get(type)?.(event));
   events.set(type,handler);
 }
 function E(tag,attrs={},...children){
@@ -62,22 +73,75 @@ function E(tag,attrs={},...children){
   for(const child of children.flat(Infinity)) if(child!==null && child!==undefined) el.append(child instanceof Node?child:document.createTextNode(String(child)));
   return el;
 }
-function toast(message,error=false){
-  const closeBtn=E('button',{type:'button',class:'toast-close','aria-label':'Đóng thông báo',onClick:()=>item.remove()},svgIcon('close'));
-  const item=E('div',{class:`toast${error?' error':''}`},svgIcon(error?'alert':'check','toast-icon'),E('span',{class:'toast-body'},message),closeBtn);
-  $('toasts').append(item);
-  setTimeout(()=>item.remove(),6500);
+function removeToast(key){
+  const entry=notifications.get(key);if(!entry)return;
+  notifications.delete(key);clearTimeout(entry.timer);entry.item.remove();
 }
-async function api(path,{method='GET',body,silent=false}={}){
+function toast(message,error=false){
+  const key=JSON.stringify([error,message]),existing=notifications.get(key);
+  if(existing){existing.body.textContent=`${message} (×${++existing.count})`;return;}
+  if(notifications.size>=5)removeToast(notifications.keys().next().value);
+  const closeBtn=E('button',{type:'button',class:'toast-close','aria-label':'Đóng thông báo',onClick:()=>removeToast(key)},svgIcon('close'));
+  const body=E('span',{class:'toast-body'},message);
+  const item=E('div',{class:`toast${error?' error':''}`},svgIcon(error?'alert':'check','toast-icon'),body,closeBtn);
+  notifications.set(key,{item,body,count:1,timer:setTimeout(()=>removeToast(key),6500)});
+  $('toasts').append(item);
+}
+async function requestJson(url,options,owner){
+  owner?.signal.throwIfAborted();
+  const deadline=new AbortController();
+  const timer=setTimeout(()=>deadline.abort(),15000);
+  const onCancel=()=>deadline.abort();
+  owner?.signal.addEventListener('abort',onCancel,{once:true});
+  try{
+    const response=await fetch(url,{...options,signal:deadline.signal});
+    const data=await response.json().catch(()=>({error:'Phản hồi máy chủ không hợp lệ'}));
+    deadline.signal.throwIfAborted();
+    return {response,data};
+  }catch(error){
+    owner?.signal.throwIfAborted();
+    if(deadline.signal.aborted)throw new Error('Máy chủ chưa phản hồi sau 15 giây. Hãy kiểm tra kết nối và trạng thái trước khi thử lại.');
+    throw error;
+  }finally{
+    clearTimeout(timer);
+    owner?.signal.removeEventListener('abort',onCancel);
+  }
+}
+async function api(path,{method='GET',body}={}){
+  const owner=session;
   const headers={};if(body!==undefined)headers['Content-Type']='application/json';
   if(S.token)headers.Authorization=`Bearer ${S.token}`;
   if(method!=='GET' && S.csrf)headers['X-CSRF-Token']=S.csrf;
-  const response=await fetch(`${base}/api/${path}`,{method,headers,credentials:split?'omit':'same-origin',body:body===undefined?undefined:JSON.stringify(body)});
-  const data=await response.json().catch(()=>({error:'Phản hồi máy chủ không hợp lệ'}));
-  if(!response.ok){if(response.status===401 && S.loggedIn)showLogin();throw new Error(data.error||`Yêu cầu thất bại (${response.status})`);}
+  const {response,data}=await requestJson(`${base}/api/${path}`,{method,headers,credentials:split?'omit':'same-origin',body:body===undefined?undefined:JSON.stringify(body)},owner);
+  owner.signal.throwIfAborted();
+  if(!response.ok){if(response.status===401 && S.loggedIn){showLogin();if(path!=='logout')$('login-error').textContent='Phiên đăng nhập đã hết. Vui lòng đăng nhập lại.';}throw new Error(data.error||`Yêu cầu thất bại (${response.status})`);}
   return data;
 }
-async function perform(task){if(S.pending)return;S.pending=true;try{await task();}catch(error){toast(error.message,true);}finally{S.pending=false;}}
+function releaseOperation(operation){
+  if(!operations.delete(operation))return;
+  operation.control?.removeAttribute('aria-busy');
+}
+// Single-request commands can overlap on disjoint accounts. Configuration
+// workflows may span requests and accounts, so they conflict with commands.
+function overlaps(scope,other){
+  if(scope==='logout'||other==='logout')return scope===other;
+  if(scope==='read'||other==='read')return false;
+  if(scope==='select'||other==='select')return scope===other||scope==='write'||other==='write';
+  if(scope==='write'||other==='write')return true;
+  return scope.some(id=>other.includes(id));
+}
+async function perform(task,scope='write',control=actionControl){
+  if(!S.loggedIn)return;
+  if([...operations].some(active=>active.scope==='logout'||(control&&active.control===control)||overlaps(scope,active.scope))){
+    toast('Thao tác liên quan đang được xử lý. Hãy thử lại khi hoàn tất.');return;
+  }
+  const owner=session,operation={scope,control};
+  operations.add(operation);control?.setAttribute('aria-busy','true');
+  try{await task();}catch(error){if(!owner.signal.aborted)toast(error.message,true);}finally{releaseOperation(operation);}
+}
+function command(action,ids=S.selected?[S.selected]:[],extra={}){
+  return perform(()=>send(action,ids,extra),ids);
+}
 function connection(online,text){$('connection-dot').classList.toggle('online',online);$('connection-text').textContent=text;}
 function setText(el,text){if(el&&el.textContent!==text)el.textContent=text;}
 function ensureDraft(detail){
@@ -108,7 +172,35 @@ function syncDraftFromWorld({clearDirty=true}={}){
   if(clearDirty)S.dirty=false;
   rerenderCurrentView();
 }
-function showLogin(){S.loggedIn=false;S.csrf='';S.token='';sessionStorage.removeItem('nro_session_token');clearTimeout(S.retry);if(S.socket){S.socket.onclose=null;S.socket.close();S.socket=null;}$('login-view').hidden=false;$('app-view').hidden=true;$('login-password').value='';$('login-password').type='password';const toggle=$('toggle-password');if(toggle){toggle.setAttribute('aria-pressed','false');toggle.setAttribute('aria-label','Hiện mật khẩu');const old=toggle.querySelector('svg');if(old)old.replaceWith(svgIcon('eye',''));}S.detail=null;S.draft=null;S.draftAccountId=null;S.dirty=false;S.rowIdsSig='';S.detailStatusSig='';S.overviewDomAcc=null;S.bagSig='';S.detailLogSig='';$('account-rows').replaceChildren();$('detail-content').replaceChildren();if($('dialog').open)$('dialog').close();}
+const secondaryViews=['trade','bootstrap','sanboss','trichxuat','farmquai','rongthan'];
+function closeSocket(){
+  clearTimeout(S.retry);S.retry=null;
+  const socket=S.socket;S.socket=null;
+  if(!socket)return;
+  socket.onopen=socket.onmessage=socket.onerror=socket.onclose=null;
+  if(socket.readyState===WebSocket.CONNECTING || socket.readyState===WebSocket.OPEN)socket.close();
+}
+function showLogin(){
+  session.abort();session=new AbortController();++socketAttempt;
+  closeSocket();
+  for(const operation of operations)releaseOperation(operation);
+  for(const key of notifications.keys())removeToast(key);
+  Object.assign(S,dashboardState());
+  sessionStorage.removeItem('nro_session_token');
+  const dialog=$('dialog');if(dialog.open)dialog.close();
+  finishDialog();
+  for(const view of secondaryViews){const panel=$(`${view}-view`);panel.hidden=true;panel.replaceChildren();}
+  for(const id of ['account-rows','detail-content','detail-status'])$(id).replaceChildren();
+  for(const id of ['owner-name','detail-title','detail-server','login-error'])$(id).textContent='';
+  $('search').value='';$('last-update').textContent='Đang chờ dữ liệu';
+  $('detail-empty').hidden=false;$('detail-active').hidden=true;
+  setNav('dashboard');connection(false,'Chưa kết nối backend');
+  document.querySelectorAll('[data-filter]').forEach(button=>button.classList.toggle('active',button.dataset.filter===S.filter));
+  document.querySelectorAll('[data-tab]').forEach(button=>button.classList.toggle('active',button.dataset.tab===S.tab));
+  $('login-view').hidden=false;$('app-view').hidden=true;
+  $('login-password').value='';$('login-password').type='password';
+  const toggle=$('toggle-password');if(toggle){toggle.setAttribute('aria-pressed','false');toggle.setAttribute('aria-label','Hiện mật khẩu');const old=toggle.querySelector('svg');if(old)old.replaceWith(svgIcon('eye',''));}
+}
 async function refreshMeta(){
   const data=await api('bootstrap');S.meta=data.accounts;S.presets=data.presets.presets;S.servers=data.servers;S.defaults=data.defaults;S.fast=data.fast;
   if(S.savePreset && !S.presets[S.savePreset])S.savePreset='';
@@ -122,24 +214,46 @@ function acceptWorld(data){
   if(S.nav==='dashboard'){renderRows();renderMetrics();renderDetail();}
   if(S.nav==='trade')renderTrade();if(S.nav==='bootstrap')renderBootstrap();if(S.nav==='sanboss')renderSanBoss(false);if(S.nav==='trichxuat')renderTrichXuat(false);if(S.nav==='farmquai')renderFarmQuai(false);if(S.nav==='rongthan')renderRongThan(false);setText($('last-update'),`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`);
 }
-async function loadWorld(){acceptWorld(await api(`world${S.selected?`?account=${encodeURIComponent(S.selected)}`:''}`));}
-async function enter(){await refreshMeta();S.loggedIn=true;$('login-view').hidden=true;$('app-view').hidden=false;await loadWorld();connectSocket();}
+async function loadWorld(){
+  const owner=session,selected=S.selected,request=++worldRequest;
+  const data=await api(`world${selected?`?account=${encodeURIComponent(selected)}`:''}`);
+  owner.signal.throwIfAborted();
+  if(request===worldRequest && selected===S.selected)acceptWorld(data);
+}
+async function enter(owner){
+  await refreshMeta();owner.signal.throwIfAborted();
+  await loadWorld();owner.signal.throwIfAborted();
+  S.loggedIn=true;$('login-view').hidden=true;$('app-view').hidden=false;connectSocket();
+}
 async function connectSocket(){
-  if(!S.loggedIn)return;clearTimeout(S.retry);connection(false,'Đang đồng bộ…');
+  if(!S.loggedIn)return;
+  const owner=session,attempt=++socketAttempt;
+  const currentAttempt=()=>!owner.signal.aborted && S.loggedIn && attempt===socketAttempt;
+  closeSocket();connection(false,'Đang đồng bộ…');
+  const scheduleRetry=delay=>{S.retry=setTimeout(()=>{if(currentAttempt())connectSocket();},delay);};
   try{
-    const {ticket}=await api('ws-ticket',{method:'POST'});if(!S.loggedIn)return;
+    const {ticket}=await api('ws-ticket',{method:'POST'});if(!currentAttempt())return;
     const origin=new URL(base||location.origin);origin.protocol=origin.protocol==='https:'?'wss:':'ws:';origin.pathname='/api/ws';origin.search=`ticket=${encodeURIComponent(ticket)}`;
     const socket=new WebSocket(origin);S.socket=socket;
-    socket.onopen=()=>{if(socket!==S.socket)return;S.retryMs=1000;connection(true,'Backend trực tuyến');socket.send(JSON.stringify({account:S.selected}));};
-    socket.onmessage=event=>{if(socket!==S.socket)return;try{acceptWorld(JSON.parse(event.data));}catch{toast('Không đọc được cập nhật trạng thái',true);}};
-    socket.onclose=()=>{if(socket!==S.socket || !S.loggedIn)return;connection(false,'Đang nối lại dashboard…');S.retry=setTimeout(connectSocket,S.retryMs);S.retryMs=Math.min(10000,S.retryMs*2);};
-    socket.onerror=()=>socket.close();
-  }catch(error){if(S.loggedIn){connection(false,'Chưa kết nối backend');S.retry=setTimeout(connectSocket,5000);}}
+    const currentSocket=()=>currentAttempt() && socket===S.socket;
+    socket.onopen=()=>{if(!currentSocket())return;S.retryMs=1000;connection(true,'Backend trực tuyến');socket.send(JSON.stringify({account:S.selected}));};
+    socket.onmessage=event=>{
+      if(!currentSocket())return;
+      try{
+        const data=JSON.parse(event.data);
+        // The previous subscription can still have a snapshot in flight.
+        if(data.detail ? data.detail.account_id===S.selected : !data.accounts.some(account=>account.id===S.selected))acceptWorld(data);
+      }catch{toast('Không đọc được cập nhật trạng thái',true);}
+    };
+    socket.onclose=()=>{if(!currentSocket())return;connection(false,'Đang nối lại dashboard…');scheduleRetry(S.retryMs);S.retryMs=Math.min(10000,S.retryMs*2);};
+    socket.onerror=()=>{if(currentSocket())socket.close();};
+  }catch(error){if(currentAttempt()){connection(false,'Chưa kết nối backend');scheduleRetry(5000);}}
 }
 async function selectAccount(id){
-  if(id===S.selected)return;
+  if(id===S.selected && S.detail?.account_id===id)return;
   if(S.dirty && !await confirmDialog('Đổi tài khoản?','Bạn có thay đổi cài đặt chưa áp dụng. Bỏ bản nháp để xem tài khoản khác?','Bỏ bản nháp'))return;
   S.selected=id;S.detail=null;S.draft=null;S.draftAccountId=null;S.dirty=false;S.renderKey=null;S.detailStatusSig='';S.overviewDomAcc=null;S.bagSig='';S.detailLogSig='';
+  rerenderCurrentView();
   if(S.socket?.readyState===WebSocket.OPEN)S.socket.send(JSON.stringify({account:id}));
   await loadWorld();
   if(S.nav==='sanboss')renderSanBoss(true);
@@ -149,8 +263,6 @@ async function selectAccount(id){
 }
 function renderMetrics(){const v=totals(S.accounts),fc=filterCounts(S.accounts);$('metric-online').replaceChildren(String(v.online),E('span',{},`/ ${S.accounts.length}`));for(const key of ['running','paused','ruby','coupon'])$(`metric-${key}`).textContent=fmt(v[key]);$('nav-count').textContent=S.accounts.length;$('account-count').textContent=S.accounts.length;for(const el of document.querySelectorAll('[data-filter-count]'))el.textContent=fmt(fc[el.dataset.filterCount]??0);}
 function badgeSpec(account){
-  const reason=autoLabel(account.auto_status);
-  if(reason.startsWith('Chờ đối soát sau khi NroWeb'))return {className:'badge wait',title:reason,text:'Chờ đối soát'};
   const auto=autoTag(account.auto_status),tone=statusTone(account),running=account.online&&auto==='Running';
   const text=account.is_dead?'Đang chết':account.online?({Running:'Đang chạy',Paused:'Tạm dừng',Stopped:'Đã dừng'}[auto]||'Online'):account.connection_label;
   return {className:`badge ${tone}${running?' running':''}`,title:autoLabel(account.auto_status),text};
@@ -170,7 +282,7 @@ function buildAccountRow(account){
   const mapEl=E('td',{},account.map);
   const bagEl=E('td',{class:'tabular'},`${account.bag_used}/${account.bag_total}`);
   const rubyEl=E('td',{class:'hp-text'},`${fmt(account.ruby)} / ${fmt(account.coupon)}`);
-  const tr=E('tr',{class:account.id===S.selected?'selected':'',tabindex:'0','aria-label':`Xem ${account.id}`,onClick:()=>perform(()=>selectAccount(account.id)),onKeydown:event=>{if(event.key==='Enter'){event.preventDefault();perform(()=>selectAccount(account.id));}}},E('td',{},box),E('td',{},nameEl,subEl),E('td',{},badgeEl),E('td',{class:'hp-cell hp-text'},hpTextEl,hpMeterEl,mpTextEl),mapEl,bagEl,rubyEl);
+  const tr=E('tr',{class:account.id===S.selected?'selected':'',tabindex:'0','aria-label':`Xem ${account.id}`,onClick:()=>perform(()=>selectAccount(account.id),'select'),onKeydown:event=>{if(event.key==='Enter'){event.preventDefault();perform(()=>selectAccount(account.id),'select');}}},E('td',{},box),E('td',{},nameEl,subEl),E('td',{},badgeEl),E('td',{class:'hp-cell hp-text'},hpTextEl,hpMeterEl,mpTextEl),mapEl,bagEl,rubyEl);
   tr._refs={box,nameEl,subEl,badgeEl,hpTextEl,hpMeterEl,mpTextEl,mapEl,bagEl,rubyEl};
   return tr;
 }
@@ -229,7 +341,7 @@ function renderDetail(force=false){
     return;
   }
   if(S.tab==='bag'){
-    const bagSig=`${detail.account_id}:${manualAllowed(detail)}:${detail.bag_seq??0}:${detail.bag.slots.length}:${detail.bag.box_slots.length}`;
+    const bagSig=`${detail.account_id}:${manualAllowed(detail)}:${detail.bag_view_seq??detail.bag_seq??0}:${detail.bag.slots.length}:${detail.bag.box_slots.length}`;
     if(!force && bagSig===S.bagSig)return;S.bagSig=bagSig;
   }
   if(S.tab==='log'){
@@ -246,7 +358,7 @@ function renderDetail(force=false){
   content.replaceChildren(renderers[S.tab](detail));
   if(S.tab==='log' && S.logFollow)content.scrollTop=content.scrollHeight;else content.scrollTop=scroll;
 }
-function actionButton(label,action,extra={},className=''){return E('button',{class:className,onClick:()=>perform(()=>send(action,undefined,extra))},label);}
+function actionButton(label,action,extra={},className=''){return E('button',{class:className,onClick:()=>command(action,undefined,extra)},label);}
 function updateOverviewLive(detail){
   setText($('ov-char'),detail.char_name||'Chưa vào game');
   setText($('ov-map'),detail.map_name?`${detail.map_name} · Khu ${detail.zone_id}`:'—');
@@ -270,7 +382,7 @@ function renderOverview(detail){
   wrap.append(E('div',{class:'info-grid'},cell('Nhân vật','ov-char'),cell('Bản đồ','ov-map'),cell('HP / KI','ov-hpki',hpCellExtra),cell('Túi đồ','ov-bag'),cell('Vàng / Ngọc','ov-xu'),cell('Ngọc khóa','ov-luong-khoa')));
   wrap.append(E('div',{class:'action-row'},actionButton('Kết nối','connect',{},'accent-text'),actionButton('Ngắt kết nối','disconnect'),actionButton('Hồi sinh','revive'),actionButton('Về nhà','return_home')));
   const auto=E('select',{'aria-label':'Loại Auto'});for(const [value,label]of Object.entries(AUTO_NAMES))auto.append(E('option',{value},label));
-  wrap.append(E('div',{class:'section-line'}),E('h3',{},'Điều khiển Auto'),E('div',{class:'action-row'},auto,E('button',{class:'primary',onClick:()=>perform(()=>send('start',undefined,{kind:auto.value}))},'Bắt đầu'),E('button',{id:'ov-retry-capsule',disabled:!canRetryTravel(detail),onClick:()=>perform(()=>send('retry_travel'))},'Thử lại Capsule'),actionButton('Dừng Auto','stop')));
+  wrap.append(E('div',{class:'section-line'}),E('h3',{},'Điều khiển Auto'),E('div',{class:'action-row'},auto,E('button',{class:'primary',onClick:()=>command('start',undefined,{kind:auto.value})},'Bắt đầu'),E('button',{id:'ov-retry-capsule',disabled:!canRetryTravel(detail),onClick:()=>command('retry_travel')},'Thử lại Capsule'),actionButton('Dừng Auto','stop')));
   wrap.append(E('p',{class:'subtle-note'},'Capsule VIP 194 tự đưa Gộp về Đảo Kamê (5), Mua Nhiều/NPC về map đã cấu hình. Tối đa 3 lần, 10 giây/lần; Thử lại Capsule giữ tiến độ, Bắt đầu tạo lượt Auto mới.'));
   wrap.append(E('p',{class:'subtle-note'},'Đóng tab hoặc đăng xuất không dừng Auto. Dừng/Ngắt thủ công hủy tự tiếp tục; Auto đang chạy giữ tiến độ qua reconnect.'));
   const zone=E('input',{type:'number',min:'0',max:'127',value:detail.zone_id<0?0:detail.zone_id,'aria-label':'Khu muốn chuyển'});
@@ -285,7 +397,7 @@ function renderBag(detail){
   const wrap=E('div'),entries=detail.bag.slots.map((item,index)=>({item,index})).filter(v=>v.item);
   wrap.append(E('h3',{},`${entries.length} vật phẩm trong hành trang`));
   const table=E('table',{class:'bag-table'},E('thead',{},E('tr',{},...['Ô / ID','Số lượng','Thao tác'].map(v=>E('th',{},v))))),body=E('tbody');
-  for(const {item,index}of entries)body.append(E('tr',{},E('td',{},`Ô ${index} · #${item.template_id}`,E('p',{class:'subtle-note'},item.info||item.content||'')),E('td',{},fmt(item.quantity)),E('td',{},E('button',{disabled:!manualAllowed(detail),onClick:()=>perform(()=>send('use_slot',undefined,{slot:index}))},'Dùng'))));
+  for(const {item,index}of entries)body.append(E('tr',{},E('td',{},`Ô ${index} · #${item.template_id}`,E('p',{class:'subtle-note'},item.info||item.content||'')),E('td',{},fmt(item.quantity)),E('td',{},E('button',{disabled:!manualAllowed(detail),onClick:()=>command('use_slot',undefined,{slot:index})},'Dùng'))));
   table.append(body);wrap.append(table);const box=detail.bag.box_slots.map((item,index)=>({item,index})).filter(v=>v.item);if(box.length){wrap.append(E('h3',{},'Rương đồ'));for(const {item,index}of box)wrap.append(E('div',{class:'list-item'},`Ô ${index} · #${item.template_id}`,E('strong',{},fmt(item.quantity))));}if(!entries.length)wrap.append(E('p',{class:'subtle-note'},'Chưa có dữ liệu túi; hãy kết nối acc.'));return wrap;
 }
 function renderLog(detail){
@@ -366,19 +478,19 @@ function renderNpc(detail){
   const wrap=E('div'),enabled=manualAllowed(detail);
   wrap.append(E('p',{class:'subtle-note'},enabled?'Chọn NPC trong map hiện tại để mở menu hoặc cửa hàng.':'Kết nối và Dừng Auto trước khi thao tác NPC thủ công. Các lựa chọn cũ tự hết hiệu lực khi menu thay đổi.'));
   for(const npc of detail.npcs){const id=npc.template_id,label=({39:'Santa',18:'Karin · Zeno',56:'Shop Hồng Ngọc',66:'Nồi bánh · Điểm',92:'Shop Bánh'})[id]||`NPC ${id}`;
-    wrap.append(E('div',{class:'list-item'},E('div',{},E('p',{},label),E('small',{},`ID ${id} · ${npc.x}, ${npc.y}`)),E('button',{disabled:!enabled,onClick:()=>perform(()=>send('open_npc',undefined,{npc:id}))},'Mở menu')));
+    wrap.append(E('div',{class:'list-item'},E('div',{},E('p',{},label),E('small',{},`ID ${id} · ${npc.x}, ${npc.y}`)),E('button',{disabled:!enabled,onClick:()=>command('open_npc',undefined,{npc:id})},'Mở menu')));
   }
   if(!detail.npcs.length)wrap.append(E('p',{class:'subtle-note'},'Chưa có NPC trong dữ liệu bản đồ.'));
   if(detail.npc_menu){const menu=detail.npc_menu,revision=detail.interaction_revision;
     const box=E('section',{class:'npc-menu'},E('h3',{},`NPC ${menu.npc_id}`),E('p',{},menu.say));
-    menu.options.forEach((label,option)=>box.append(E('button',{disabled:!enabled,onClick:()=>perform(()=>send('confirm_menu',undefined,{npc:menu.npc_id,option,revision}))},label)));
+    menu.options.forEach((label,option)=>box.append(E('button',{disabled:!enabled,onClick:()=>command('confirm_menu',undefined,{npc:menu.npc_id,option,revision})},label)));
     wrap.append(box);
   }
   if(detail.client_input){const formInfo=detail.client_input,revision=detail.interaction_revision;
     const form=E('form',{class:'npc-menu'}),inputs=[];form.append(E('h3',{},formInfo.title));
     for(const name of formInfo.field_names){const input=E('input',{required:true,autocomplete:'off',maxlength:'256',type:/mật khẩu|password/i.test(name)?'password':'text'});inputs.push(input);form.append(E('label',{class:'field'},E('span',{},name),input));}
     form.append(E('button',{type:'submit',class:'primary',disabled:!enabled},'Gửi biểu mẫu'));
-    form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await send('input',undefined,{values:inputs.map(v=>v.value),revision});inputs.forEach(v=>v.value='');});});wrap.append(form);
+    listen(form,'submit',event=>{event.preventDefault();perform(async()=>{await send('input',undefined,{values:inputs.map(v=>v.value),revision});inputs.forEach(v=>v.value='');});});wrap.append(form);
   }
   if(detail.shop){wrap.append(E('div',{class:'section-line'}),E('h3',{},'Cửa hàng'));
     for(const tab of detail.shop.tabs){wrap.append(E('p',{class:'subtle-note'},tab.name));const grid=E('div',{class:'shop-grid'});
@@ -389,8 +501,24 @@ function renderNpc(detail){
     }
   }return wrap;
 }
-function openDialog(title,content,onClose){const dialog=$('dialog');$('dialog-title').textContent=title;$('dialog-content').replaceChildren(content);dialog.onclose=()=>{onClose?.();$('dialog-content').replaceChildren();};if(!dialog.open)dialog.showModal();}
-function confirmDialog(title,message,label='Xác nhận'){return new Promise(resolve=>{let accepted=false;openDialog(title,E('div',{},E('p',{class:'muted'},message),E('div',{class:'dialog-actions'},E('button',{onClick:()=>$('dialog').close()},'Hủy'),E('button',{class:'danger',onClick:()=>{accepted=true;$('dialog').close();}},label))),()=>resolve(accepted));});}
+let onDialogClose=null;
+function finishDialog(){
+  const onClose=onDialogClose;onDialogClose=null;
+  $('dialog-title').textContent='';$('dialog-content').replaceChildren();onClose?.();
+}
+function openDialog(title,content,onClose){
+  const dialog=$('dialog');finishDialog();
+  $('dialog-title').textContent=title;$('dialog-content').replaceChildren(content);onDialogClose=onClose;
+  dialog.onclose=()=>{if(!dialog.open)finishDialog();};
+  if(!dialog.open)dialog.showModal();
+}
+function confirmDialog(title,message,label='Xác nhận'){
+  const owner=session;
+  return new Promise(resolve=>{
+    let accepted=false;
+    openDialog(title,E('div',{},E('p',{class:'muted'},message),E('div',{class:'dialog-actions'},E('button',{onClick:()=>$('dialog').close()},'Hủy'),E('button',{class:'danger',onClick:()=>{accepted=true;$('dialog').close();}},label))),()=>resolve(accepted&&!owner.signal.aborted));
+  });
+}
 function selectOptions(options,value){const select=E('select');for(const [key,label]of options)select.append(E('option',{value:key,selected:key===value},label));return select;}
 function labeled(label,input){return E('label',{},label,input);}
 function accountDialog(edit=false){
@@ -398,7 +526,7 @@ function accountDialog(edit=false){
   const id=E('input',{required:true,value:current?.id||nextId(S.meta),readOnly:edit,pattern:'[A-Za-z0-9_.-]{1,64}',maxlength:'64'}),user=E('input',{required:true,value:current?.username||'',autocomplete:'off',maxlength:'200'}),password=E('input',{type:'password',required:!edit,autocomplete:'new-password',maxlength:'256',placeholder:edit?'Để trống để giữ mật khẩu hiện tại':''});
   const server=selectOptions(Object.keys(S.servers).map(v=>[v,v]),current?.server||Object.keys(S.servers)[0]),preset=selectOptions(Object.entries(S.presets).map(([key,v])=>[key,v.label]),current?.preset||Object.keys(S.presets)[0]),auto=E('input',{type:'checkbox',checked:current?.auto_connect||false});
   const form=E('form',{class:'dialog-form'},labeled('ID trong dashboard',id),labeled('Tài khoản game',user),labeled('Mật khẩu game',password),E('div',{class:'small-grid'},labeled('Server',server),labeled('Preset',preset)),E('label',{class:'check'},auto,'Tự kết nối khi backend khởi động'),E('p',{class:'subtle-note'},edit?'Đổi server có hiệu lực ở lần kết nối tiếp theo.':'Tài khoản được lưu trên backend. Mật khẩu đã lưu không hiển thị lại trong dashboard.'),edit&&current?.has_overrides?E('p',{class:'subtle-note'},'Acc đang có cấu hình riêng; nếu đổi sang preset khác sẽ xóa cấu hình riêng cũ và áp cấu hình của preset mới.'):null,E('div',{class:'dialog-actions'},E('button',{type:'button',onClick:()=>$('dialog').close()},'Hủy'),E('button',{type:'submit',class:'primary'},edit?'Lưu thay đổi':'Thêm tài khoản')));
-  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await api(edit?`accounts/${encodeURIComponent(current.id)}`:'accounts',{method:edit?'PUT':'POST',body:{id:id.value,server:server.value,username:user.value,password:password.value,preset:preset.value,auto_connect:auto.checked,overrides:null}});password.value='';const created=id.value;$('dialog').close();await refreshMeta();await loadWorld();if(!edit)await selectAccount(created);else if(current.id===S.selected && (preset.value!==current.preset || !S.dirty))syncDraftFromWorld({clearDirty:true});toast(edit?'Đã lưu thay đổi tài khoản':'Đã thêm tài khoản');});});
+  listen(form,'submit',event=>{event.preventDefault();perform(async()=>{await api(edit?`accounts/${encodeURIComponent(current.id)}`:'accounts',{method:edit?'PUT':'POST',body:{id:id.value,server:server.value,username:user.value,password:password.value,preset:preset.value,auto_connect:auto.checked,overrides:null}});password.value='';const created=id.value;$('dialog').close();await refreshMeta();await loadWorld();if(!edit)await selectAccount(created);else if(current.id===S.selected && (preset.value!==current.preset || !S.dirty))syncDraftFromWorld({clearDirty:true});toast(edit?'Đã lưu thay đổi tài khoản':'Đã thêm tài khoản');});});
   openDialog(edit?'Sửa tài khoản':'Thêm tài khoản',form);
 }
 async function removeAccounts(ids){
@@ -418,7 +546,7 @@ function presetSaveDialog(){
     S.selected?E('label',{class:'check'},bindCurrent,`Gán và đồng bộ preset này cho acc hiện tại (${S.selected})`):null,
     E('p',{class:'subtle-note'},'Lưu đầy đủ mọi tab (Săn Boss, Trích Xuất, Farm Quái, Rồng Thần, Chung/Mua/Gộp) vào preset dùng chung.'),
     E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu preset')));
-  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{
+  listen(form,'submit',event=>{event.preventDefault();perform(async()=>{
     if(S.presets[key.value]&&!await confirmDialog('Ghi đè preset?',`Preset ${key.value} đã tồn tại. Cập nhật cấu hình dùng chung?`,'Cập nhật preset'))return;
     const bindIds=bindCurrent.checked&&S.selected?[S.selected]:[];
     await api(`presets/${encodeURIComponent(key.value)}`,{method:'PUT',body:{label:label.value,settings:config,bind_ids:bindIds,sync_existing_overrides:false}});
@@ -450,23 +578,23 @@ function transferDialog(){
     source=null;S.draft=null;S.dirty=false;$('dialog').close();await refreshMeta();await loadWorld();renderDetail(true);
     toast(`Đã nhập: thêm ${result.report.added}, cập nhật ${result.report.updated} acc`);
   })},'Xác nhận nhập và lưu');
-  file.addEventListener('change',()=>{
+  listen(file,'change',()=>{
     source=null;commit.disabled=true;report.textContent='';
     const selected=file.files[0],revision=++previewRevision;if(!selected)return;
-    if(S.pending){report.textContent='Đang xử lý thao tác khác. Hãy chọn lại file sau khi hoàn tất.';return;}
+    const owner=session;
     perform(async()=>{
     if(selected.size>16*1024*1024)throw new Error('File JSON tối đa 16 MiB');
-    const text=await selected.text();
+    const text=await selected.text();owner.signal.throwIfAborted();
     const result=await api('accounts/import',{method:'POST',body:{json:text,preview:true}});
     if(revision!==previewRevision||!file.isConnected)return;
     source=text;report.textContent=`Thêm ${result.report.added}, cập nhật ${result.report.updated} acc trùng ID; nhập ${result.report.presets} preset. Các acc trong file sẽ ngắt Auto/kết nối và ở Offline. Các preset/server cùng mã được cập nhật.`;commit.disabled=false;
-    });
+    },'read',null);
   });
   const download=ids=>perform(async()=>{
     const bundle=await api('accounts/export',{method:'POST',body:{ids}});
     const url=URL.createObjectURL(new Blob([JSON.stringify(bundle,null,2)],{type:'application/json'}));
     const link=E('a',{href:url,download:`nro-accounts-${new Date().toISOString().replace(/[:.]/g,'-')}.json`});document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('Đã xuất JSON kèm mật khẩu game và preset');
-  });
+  },'read');
   openDialog('Import / Export tài khoản JSON',E('div',{class:'dialog-form'},
     E('p',{class:'subtle-note'},'File chứa mật khẩu game, server, preset và cấu hình riêng. Giữ file ở nơi riêng tư. Dùng được giữa desktop và web.'),
     E('div',{class:'action-row'},E('button',{onClick:()=>download([])},'Xuất toàn bộ'),E('button',{disabled:!S.checked.size,onClick:()=>download([...S.checked])},'Xuất acc đã tick')),
@@ -490,7 +618,7 @@ function presetEditor(name){
   const syncAll=E('input',{type:'checkbox',checked:Boolean(name)});
   if(name)form.append(E('label',{class:'check'},syncAll,'Đồng bộ cho tất cả acc đang dùng preset này (gồm cả acc có chỉnh riêng)'));
   form.append(E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu preset')));
-  form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{
+  listen(form,'submit',event=>{event.preventDefault();perform(async()=>{
     flushActiveInput();
     for(const inp of form.querySelectorAll('input'))if(!inp.reportValidity())return;
     await api(`presets/${encodeURIComponent(key.value)}`,{method:'PUT',body:{label:label.value,settings:normalizeSettings(draft,S.defaults),bind_ids:[],sync_existing_overrides:Boolean(name&&syncAll.checked)}});
@@ -515,20 +643,46 @@ function serversDialog(){
   const content=E('div');for(const [name,endpoint]of Object.entries(S.servers))content.append(E('div',{class:'list-item'},E('div',{},E('p',{},name),E('small',{},`${endpoint.host}:${endpoint.port}`)),E('div',{class:'action-row'},E('button',{onClick:()=>serverEditor(name)},'Sửa'),E('button',{class:'danger-text',onClick:()=>perform(async()=>{if(await confirmDialog('Xóa server?',`Xóa ${name} khỏi danh sách? Server đang được acc sử dụng không thể xóa.`,'Xóa server')){await api(`servers/${encodeURIComponent(name)}`,{method:'DELETE'});await refreshMeta();serversDialog();}})},'Xóa'))));content.append(E('div',{class:'dialog-actions'},E('button',{class:'primary',onClick:()=>serverEditor(null)},'Thêm server')));openDialog('Máy chủ game',content);
 }
 function serverEditor(name){const current=S.servers[name],key=E('input',{required:true,value:name||'',readOnly:Boolean(name),pattern:'[A-Za-z0-9_.-]{1,64}'}),host=E('input',{required:true,value:current?.host||'',placeholder:'Địa chỉ IP hoặc tên miền'}),port=E('input',{required:true,type:'number',min:1,max:65535,value:current?.port||14445});
-  const form=E('form',{class:'dialog-form'},labeled('Tên server',key),labeled('Địa chỉ',host),labeled('Cổng',port),E('p',{class:'subtle-note'},'Thay đổi địa chỉ có hiệu lực ở lần kết nối tiếp theo của các acc dùng server này.'),E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu server')));form.addEventListener('submit',event=>{event.preventDefault();perform(async()=>{await api(`servers/${encodeURIComponent(key.value)}`,{method:'PUT',body:{host:host.value.trim(),port:Number(port.value)}});$('dialog').close();await refreshMeta();toast('Đã lưu server');});});openDialog(name?'Sửa server':'Thêm server',form);
+  const form=E('form',{class:'dialog-form'},labeled('Tên server',key),labeled('Địa chỉ',host),labeled('Cổng',port),E('p',{class:'subtle-note'},'Thay đổi địa chỉ có hiệu lực ở lần kết nối tiếp theo của các acc dùng server này.'),E('div',{class:'dialog-actions'},E('button',{type:'submit',class:'primary'},'Lưu server')));listen(form,'submit',event=>{event.preventDefault();perform(async()=>{await api(`servers/${encodeURIComponent(key.value)}`,{method:'PUT',body:{host:host.value.trim(),port:Number(port.value)}});$('dialog').close();await refreshMeta();toast('Đã lưu server');});});openDialog(name?'Sửa server':'Thêm server',form);
 }
-function guideDialog(){openDialog('Bắt đầu với NRO Control',E('div',{class:'guide-content'},E('p',{},'1. Thêm tài khoản game, chọn server và kết nối. Xem Log nếu server từ chối đăng nhập.'),E('p',{},'2. Chọn acc, vào Cài đặt để chỉnh Auto. Áp dụng cho acc, các acc đã tick hoặc TẤT CẢ; lưu preset để dùng lại.'),E('p',{},'3. Mua Nhiều: mở NPC / Shop, chọn vật phẩm để lấy cả NPC và map đích; kiểm tra số lượng rồi áp dụng và Bắt đầu. Có thể nhập ID/tên map hoặc dùng Lấy map hiện tại.'),E('p',{},'4. Gộp tự về Đảo Kamê (5); Mua Nhiều/NPC tự về map cấu hình bằng Capsule VIP 194. Cần có VIP trong túi; không tự mua hoặc dùng Capsule thường 193. Chưa có tìm đường đi bộ qua map.'),E('p',{},'5. Capsule thử tối đa 3 lần, 10 giây/lần. Thiếu VIP hoặc lỗi đích sẽ tạm dừng, giữ tiến độ. Xử lý xong bấm Thử lại Capsule trong Tổng quan; nút Bắt đầu tạo lượt mới. Đến đúng map chờ ổn định 1,5 giây và NPC trước khi tiếp tục.'),E('p',{},'6. Khi chết: hồi sinh, sau 2 giây thử về nhà, đến 5 giây chưa thành công thì reconnect. Sau khi sống/map mới xác nhận, Auto sẽ dùng Capsule quay lại map đích nếu cần.'),E('p',{},'Đóng trình duyệt hoặc đăng xuất không dừng các worker. Ngắt kết nối hủy tự tiếp tục. Nếu backend khởi động lại, Auto Giao Dịch giữ tiến độ đã xác nhận. Farm Quái không dùng item theo lịch hoặc vứt đồ có thể tự chạy lại; các Auto khác chờ đối soát để tránh lặp thao tác tiêu tài nguyên.'),E('p',{},'Các Auto Pha Lê, Độ Kiếp, Phân Rã và Doanh Trại chưa triển khai trên bản web; bản web hỗ trợ Dùng Nhanh, Mua Nhiều, Gộp, NPC Menu, Auto Giao Dịch, Auto Săn Boss và Auto Trích Xuất TT.')));}
+function guideDialog(){openDialog('Bắt đầu với NRO Control',E('div',{class:'guide-content'},E('p',{},'1. Thêm tài khoản game, chọn server và kết nối. Xem Log nếu server từ chối đăng nhập.'),E('p',{},'2. Chọn acc, vào Cài đặt để chỉnh Auto. Áp dụng cho acc, các acc đã tick hoặc TẤT CẢ; lưu preset để dùng lại.'),E('p',{},'3. Mua Nhiều: mở NPC / Shop, chọn vật phẩm để lấy cả NPC và map đích; kiểm tra số lượng rồi áp dụng và Bắt đầu. Có thể nhập ID/tên map hoặc dùng Lấy map hiện tại.'),E('p',{},'4. Gộp tự về Đảo Kamê (5); Mua Nhiều/NPC tự về map cấu hình bằng Capsule VIP 194. Cần có VIP trong túi; không tự mua hoặc dùng Capsule thường 193. Chưa có tìm đường đi bộ qua map.'),E('p',{},'5. Capsule thử tối đa 3 lần, 10 giây/lần. Thiếu VIP hoặc lỗi đích sẽ tạm dừng, giữ tiến độ. Xử lý xong bấm Thử lại Capsule trong Tổng quan; nút Bắt đầu tạo lượt mới. Đến đúng map chờ ổn định 1,5 giây và NPC trước khi tiếp tục.'),E('p',{},'6. Khi chết: hồi sinh, sau 2 giây thử về nhà, đến 5 giây chưa thành công thì reconnect. Sau khi sống/map mới xác nhận, Auto sẽ dùng Capsule quay lại map đích nếu cần.'),E('p',{},'Đóng trình duyệt hoặc đăng xuất không dừng các worker. Ngắt kết nối hủy tự tiếp tục. Nếu backend khởi động lại, Auto Giao Dịch giữ tiến độ đã xác nhận. Các Auto theo acc đã bấm Chạy sẽ tự bật lại theo cấu hình đã lưu, bắt đầu một lượt chạy mới.'),E('p',{},'Các Auto Pha Lê, Độ Kiếp, Phân Rã và Doanh Trại chưa triển khai trên bản web; bản web hỗ trợ Dùng Nhanh, Mua Nhiều, Gộp, NPC Menu, Auto Giao Dịch, Auto Săn Boss và Auto Trích Xuất TT.')));}
 
-$('login-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.submitter||$('login-form').querySelector('button[type=submit]');button.disabled=true;$('login-error').textContent='';try{const value=await api('login',{method:'POST',body:{username:$('login-user').value,password:$('login-password').value,bearer:split}});S.csrf=value.csrf;S.token=value.token||'';if(S.token)sessionStorage.setItem('nro_session_token',S.token);$('owner-name').textContent=value.username;$('login-password').value='';await enter();}catch(error){$('login-error').textContent=error.message;}finally{button.disabled=false;}});
-$('logout').addEventListener('click',()=>perform(async()=>{await api('logout',{method:'POST'});showLogin();toast('Đã đăng xuất dashboard. Auto trên backend vẫn tiếp tục.');}));
+let authenticating=false, schemaRequest=null;
+function loadSchema(){
+  if(S.schema.length)return Promise.resolve();
+  if(!schemaRequest)schemaRequest=requestJson('./schema.json',{}).then(({response,data})=>{
+    if(!response.ok||!Array.isArray(data))throw new Error('Không tải được cấu hình giao diện');
+    S.schema=data;
+  }).finally(()=>{schemaRequest=null;});
+  return schemaRequest;
+}
+$('login-form').addEventListener('submit',async event=>{
+  event.preventDefault();if(authenticating||S.loggedIn)return;
+  authenticating=true;
+  const button=event.submitter||$('login-form').querySelector('button[type=submit]');button.disabled=true;
+  const body={username:$('login-user').value,password:$('login-password').value,bearer:split};
+  showLogin();const owner=session;
+  try{
+    await loadSchema();owner.signal.throwIfAborted();
+    const value=await api('login',{method:'POST',body});owner.signal.throwIfAborted();
+    S.csrf=value.csrf;S.token=value.token||'';
+    if(S.token)sessionStorage.setItem('nro_session_token',S.token);
+    $('owner-name').textContent=value.username;
+    await enter(owner);
+  }catch(error){if(!owner.signal.aborted){showLogin();$('login-error').textContent=error.message;}}
+  finally{authenticating=false;button.disabled=false;}
+});
+listen($('logout'),'click',()=>perform(async()=>{
+  await api('logout',{method:'POST'});showLogin();toast('Đã đăng xuất dashboard. Auto trên backend vẫn tiếp tục.');
+},'logout'));
 $('dialog-close').addEventListener('click',()=>$('dialog').close());
 $('add-account').addEventListener('click',()=>accountDialog());$('add-first').addEventListener('click',()=>accountDialog());
-$('edit-account').addEventListener('click',()=>accountDialog(true));$('delete-account').addEventListener('click',()=>perform(()=>removeAccounts([S.selected])));
+$('edit-account').addEventListener('click',()=>accountDialog(true));listen($('delete-account'),'click',()=>perform(()=>removeAccounts([S.selected])));
 $('search').addEventListener('input',event=>{S.search=event.target.value;renderRows();});
 $('filters').addEventListener('click',event=>{const button=event.target.closest('[data-filter]');if(!button)return;S.filter=button.dataset.filter;document.querySelectorAll('[data-filter]').forEach(b=>b.classList.toggle('active',b===button));renderRows();});
 $('check-all').addEventListener('change',event=>{for(const account of visibleAccounts(S.accounts,S.filter,S.search))event.target.checked?S.checked.add(account.id):S.checked.delete(account.id);renderRows();});
 $('detail-tabs').addEventListener('click',event=>{const button=event.target.closest('[data-tab]');if(button)changeTab(button.dataset.tab);});
-document.querySelectorAll('[data-bulk]').forEach(button=>button.addEventListener('click',()=>perform(async()=>{const ids=[...S.checked],action=button.dataset.bulk;if(action==='delete')await removeAccounts(ids);else{await send(action,ids,action==='start'?{kind:$('bulk-auto').value}:{});toast(`Đã gửi lệnh cho ${ids.length} acc`);}})));
+document.querySelectorAll('[data-bulk]').forEach(button=>listen(button,'click',()=>perform(async()=>{const ids=[...S.checked],action=button.dataset.bulk;if(action==='delete')await removeAccounts(ids);else{await send(action,ids,action==='start'?{kind:$('bulk-auto').value}:{});toast(`Đã gửi lệnh cho ${ids.length} acc`);}})));
 const TRADE_ITEMS=[[1581,'Hộp HN SS (1581)'],[1337,'Bánh Thập Cẩm (1337)'],[459,'Phiếu Giảm Giá (459)'],[1583,'Vé Zeno (1583)']];
 const TRADE_MAPS=['Làng Moori','Đảo Kamê','Làng Aru','Làng Kakarot','Siêu thị'];
 const NAV_HEADERS={
@@ -559,19 +713,19 @@ function setNav(target){
   if(target==='trade')renderTrade(true);
   if(target==='bootstrap')renderBootstrap(true);
   if(target==='sanboss'){
-    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id));
+    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id),'select');
     renderSanBoss(true);
   }
   if(target==='trichxuat'){
-    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id));
+    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id),'select');
     renderTrichXuat(true);
   }
   if(target==='farmquai'){
-    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id));
+    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id),'select');
     renderFarmQuai(true);
   }
   if(target==='rongthan'){
-    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id));
+    if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id),'select');
     renderRongThan(true);
   }
 }
@@ -748,7 +902,6 @@ function renderTrade(force=false){
   const topBlock=isOneToMany?E('div',{class:'trade-top'},anchorCol,queueCol):E('div',{class:'trade-top'},queueCol,anchorCol);
 
   // Bảng cấu hình đa vật phẩm (áp dụng cho cả 2 chiều)
-  const neededList=isOneToMany?computeDistributeNeeded(rules,queueIds.length):[];
   const itemsBox=E('div',{class:'trade-items-box'},
     E('div',{class:'trade-col-head'},
       E('div',{},
@@ -772,9 +925,6 @@ function renderTrade(force=false){
       const keepInp=E('input',{type:'number',min:0,max:2000000000,step:1,disabled:locked,value:rule.keep_qty??0,onInput:e=>{const v=Number(e.target.value);if(Number.isFinite(v)){rule.keep_qty=Math.trunc(v);S.tradeDirty=true;}renderTradeSummaryOnly(e.currentTarget.closest('.trade-item-row').querySelector('.trade-item-summary'),rule,idx,isOneToMany,queueIds.length);}});
       const summaryEl=E('div',{class:'trade-item-summary'});
       renderTradeSummaryOnly(summaryEl,rule,idx,isOneToMany,queueIds.length);
-      if(isOneToMany&&neededList[idx]&&queueIds.length>1){
-        summaryEl.append(E('small',{class:'muted'},`Tổng cần (${queueIds.length} acc): ${fmt(neededList[idx].total_needed)}`));
-      }
       return E('div',{class:'trade-item-row'},
         E('label',{class:'field'},E('span',{},`Item #${idx+1}`),quickSel),
         E('label',{class:'field'},E('span',{},'ID Item'),idInp),
@@ -1104,10 +1254,12 @@ function updateSanBossLiveSections(detail,cfg){
   for(const [id,needOnline] of [['sb-btn-scan-normal',true],['sb-btn-scan-vip',true],['sb-btn-scan-skills',true]]){
     const btn=$(id);if(btn)btn.disabled=!online&&needOnline;
   }
-  const stats=detail.san_boss_stats||{killed_count:0,skipped_count:0,active_skip_count:0,active_boss_name:'',damage_elapsed_ms:0,state_label:''};
+  const stats=detail.san_boss_stats||{killed_count:0,ks_count:0,skipped_count:0,active_skip_count:0,active_boss_name:'',damage_elapsed_ms:0,state_label:''};
   const stEl=$('sb-status-text');
   if(stEl)stEl.textContent=`TT: ${stats.state_label||autoLabel(detail.auto_status)||'Sẵn sàng'}`;
-  const killedEl=$('sb-killed');if(killedEl)killedEl.textContent=`Đã hạ được: ${fmt(stats.killed_count)}`;
+  const killedNum=Number(stats.killed_count||0),ksNum=Number(stats.ks_count||0),totalEnc=killedNum+ksNum;
+  const killedEl=$('sb-killed');if(killedEl)killedEl.textContent=`Đã hạ (của mình): ${fmt(killedNum)}${totalEnc>0?` (${Math.round(killedNum*100/totalEnc)}%)`:''}`;
+  const ksEl=$('sb-ks');if(ksEl)ksEl.textContent=fmt(ksNum);
   const skippedEl=$('sb-skipped');if(skippedEl)skippedEl.textContent=`${fmt(stats.skipped_count)} (>${cfg.boss_damage_timeout_sec}s)`;
   const activeSkipEl=$('sb-active-skip');if(activeSkipEl)activeSkipEl.textContent=fmt(stats.active_skip_count);
   const targetEl=$('sb-target');if(targetEl)targetEl.textContent=stats.active_boss_name||'Chưa có';
@@ -1172,8 +1324,8 @@ function renderSanBoss(force=false){
   if(!detail){
     S.sanBossDomAcc=null;
     const pick=selectOptions(S.accounts.map(a=>[a.id,`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'})`]),S.selected||S.accounts[0].id);
-    pick.addEventListener('change',()=>perform(()=>selectAccount(pick.value)));
-    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
+    listen(pick,'change',()=>perform(()=>selectAccount(pick.value),'select'));
+    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value),'select')},'Tải dữ liệu acc'))));
     return;
   }
   ensureDraft(detail);
@@ -1186,15 +1338,15 @@ function renderSanBoss(force=false){
   S.sanBossDomTab=S.sanBossTab;
   S.sanBossLogSig='';
 
-  const accSelect=E('select',{id:'sb-account-select','aria-label':'Chọn tài khoản Săn Boss',onChange:e=>perform(()=>selectAccount(e.target.value))},
+  const accSelect=E('select',{id:'sb-account-select','aria-label':'Chọn tài khoản Săn Boss',onChange:e=>perform(()=>selectAccount(e.target.value),'select')},
     ...S.accounts.map(a=>E('option',{value:a.id,selected:a.id===detail.account_id},`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'} · Hạ: ${fmt(a.san_boss_killed||0)})`)));
   const topBar=E('div',{class:'sanboss-top'},
     E('div',{class:'sanboss-account-bar'},E('strong',{},'Tài khoản:'),accSelect,E('div',{id:'sb-live-header',class:'sanboss-live-meta'})),
     E('div',{class:'action-row m-0'},
-      E('button',{class:'accent-text',onClick:()=>perform(()=>send('connect',[detail.account_id]))},'Kết nối'),
-      E('button',{onClick:()=>perform(()=>send('disconnect',[detail.account_id]))},'Ngắt'),
-      E('button',{onClick:()=>perform(()=>send('revive',[detail.account_id]))},'Hồi sinh'),
-      E('button',{onClick:()=>perform(()=>send('return_home',[detail.account_id]))},'Về nhà')));
+      E('button',{class:'accent-text',onClick:()=>command('connect',[detail.account_id])},'Kết nối'),
+      E('button',{onClick:()=>command('disconnect',[detail.account_id])},'Ngắt'),
+      E('button',{onClick:()=>command('revive',[detail.account_id])},'Hồi sinh'),
+      E('button',{onClick:()=>command('return_home',[detail.account_id])},'Về nhà')));
 
   const configCol=E('div',{class:'sanboss-col sanboss-config-col'},
     E('div',{class:'sanboss-col-head'},E('h3',{},'Cấu hình Auto Săn Boss'),E('span',{id:'sb-dirty-note',class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa lưu':'Đã đồng bộ')));
@@ -1208,7 +1360,10 @@ function renderSanBoss(force=false){
     input.addEventListener('input',sync);input.addEventListener('change',sync);
     return E('label',{class:'field'},E('span',{},label),input);
   };
-  if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=true;
+  if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=false;
+  if(cfg.attack_after_pk_delay_ms===undefined)cfg.attack_after_pk_delay_ms=0;
+  if(cfg.pause_on_early_attack_penalty===undefined)cfg.pause_on_early_attack_penalty=true;
+  if(cfg.early_attack_penalty_wait_ms===undefined)cfg.early_attack_penalty_wait_ms=5100;
   if(cfg.fast_hunt_mode===undefined)cfg.fast_hunt_mode=true;
   if(cfg.boss_teleport_lead_ms===undefined)cfg.boss_teleport_lead_ms=1000;
   if(cfg.auto_linh_hoi_phap_tac===undefined)cfg.auto_linh_hoi_phap_tac=false;
@@ -1221,10 +1376,13 @@ function renderSanBoss(force=false){
       sbNum('delay_switch_boss_ms','Delay đổi boss (ms)',50,30000),
       sbNum('boss_damage_timeout_sec','Quá dame (giây)',1,120),
       sbNum('boss_teleport_lead_ms','Bay trước hết 15s (ms)',0,15000),
+      sbNum('attack_after_pk_delay_ms','Delay sau mở PK (ms)',0,5000),
+      sbNum('early_attack_penalty_wait_ms','Chờ phạt đánh sớm (ms)',500,30000),
       sbNum('home_rescan_delay_ms','Quét lại tại nhà (ms)',200,60000),
       sbNum('eat_pean_percent','Ăn đậu HP/KI (%)',5,95)),
     E('div',{class:'sanboss-check-grid'},
-      sbBool('auto_attack_ak','Tự đánh liên tục (ak)'),
+      sbBool('auto_attack_ak','Đánh sớm trước khi mở PK (AK cũ)'),
+      sbBool('pause_on_early_attack_penalty','Tự ngừng đánh khi bị báo đánh sớm'),
       sbBool('fast_hunt_mode','Cơ chế săn boss mới (tối ưu tốc độ)'),
       sbBool('auto_pick','Nhặt đồ boss rơi'),
       sbBool('verify_loot_pickup','Xác minh nhặt sạch đồ'),
@@ -1358,8 +1516,9 @@ function renderSanBoss(force=false){
   const statRow=(label,id)=>E('div',{class:'sanboss-stat-row'},E('span',{},label),E('strong',{id},'—'));
   const statBox=E('div',{id:'sb-stat-box',class:'sanboss-stat-box'},
     E('h3',{class:'section-heading'},'Thống kê Săn Boss'),
-    E('div',{id:'sb-killed',class:'sanboss-stat-big'},'Đã hạ được: 0'),
+    E('div',{id:'sb-killed',class:'sanboss-stat-big'},'Đã hạ (của mình): 0'),
     E('div',{class:'sanboss-stat-rows'},
+      statRow('Bị KS / người khác:','sb-ks'),
       statRow('Đã bỏ qua:','sb-skipped'),
       statRow('Đang skip:','sb-active-skip'),
       statRow('Mục tiêu:','sb-target'),
@@ -1488,8 +1647,8 @@ function renderTrichXuat(force=false){
   if(!detail){
     S.txDomAcc=null;
     const pick=selectOptions(S.accounts.map(a=>[a.id,`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'})`]),S.selected||S.accounts[0].id);
-    pick.addEventListener('change',()=>perform(()=>selectAccount(pick.value)));
-    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
+    listen(pick,'change',()=>perform(()=>selectAccount(pick.value),'select'));
+    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value),'select')},'Tải dữ liệu acc'))));
     return;
   }
   ensureDraft(detail);
@@ -1501,15 +1660,15 @@ function renderTrichXuat(force=false){
   S.txDomAcc=detail.account_id;
   S.txLogSig='';
 
-  const accSelect=E('select',{id:'tx-account-select','aria-label':'Chọn tài khoản Trích Xuất TT',onChange:e=>perform(()=>selectAccount(e.target.value))},
+  const accSelect=E('select',{id:'tx-account-select','aria-label':'Chọn tài khoản Trích Xuất TT',onChange:e=>perform(()=>selectAccount(e.target.value),'select')},
     ...S.accounts.map(a=>E('option',{value:a.id,selected:a.id===detail.account_id},`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'} · Trích: ${fmt(a.trich_xuat_done||0)})`)));
   const topBar=E('div',{class:'sanboss-top'},
     E('div',{class:'sanboss-account-bar'},E('strong',{},'Tài khoản:'),accSelect,E('div',{id:'tx-live-header',class:'sanboss-live-meta'})),
     E('div',{class:'action-row m-0'},
-      E('button',{class:'accent-text',onClick:()=>perform(()=>send('connect',[detail.account_id]))},'Kết nối'),
-      E('button',{onClick:()=>perform(()=>send('disconnect',[detail.account_id]))},'Ngắt'),
-      E('button',{onClick:()=>perform(()=>send('revive',[detail.account_id]))},'Hồi sinh'),
-      E('button',{onClick:()=>perform(()=>send('return_home',[detail.account_id]))},'Về nhà')));
+      E('button',{class:'accent-text',onClick:()=>command('connect',[detail.account_id])},'Kết nối'),
+      E('button',{onClick:()=>command('disconnect',[detail.account_id])},'Ngắt'),
+      E('button',{onClick:()=>command('revive',[detail.account_id])},'Hồi sinh'),
+      E('button',{onClick:()=>command('return_home',[detail.account_id])},'Về nhà')));
 
   const configCol=E('div',{id:'tx-config-col',class:'sanboss-col sanboss-config-col'},
     E('div',{class:'sanboss-col-head'},E('h3',{},'Vị trí quay lại & Cấu hình Trích Xuất'),E('span',{id:'tx-dirty-note',class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa lưu':'Đã đồng bộ')));
@@ -1666,7 +1825,7 @@ function renderTrichXuat(force=false){
       await send('stop',[detail.account_id]);
       toast('Đã dừng Auto Trích Xuất TT');
     })},'Dừng Auto'),
-    E('button',{id:'tx-retry-capsule',disabled:!canRetryTravel(detail),onClick:()=>perform(()=>send('retry_travel',[detail.account_id]))},'Thử lại Capsule'),
+    E('button',{id:'tx-retry-capsule',disabled:!canRetryTravel(detail),onClick:()=>command('retry_travel',[detail.account_id])},'Thử lại Capsule'),
     E('p',{id:'tx-status-text',class:'subtle-note m-0'}),
     E('p',{id:'tx-item-status-text',class:'subtle-note m-0'}));
 
@@ -1824,8 +1983,8 @@ function renderFarmQuai(force=false){
   if(!detail){
     S.fqDomAcc=null;
     const pick=selectOptions(S.accounts.map(a=>[a.id,`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'})`]),S.selected||S.accounts[0].id);
-    pick.addEventListener('change',()=>perform(()=>selectAccount(pick.value)));
-    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
+    listen(pick,'change',()=>perform(()=>selectAccount(pick.value),'select'));
+    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value),'select')},'Tải dữ liệu acc'))));
     return;
   }
   ensureDraft(detail);
@@ -1839,15 +1998,15 @@ function renderFarmQuai(force=false){
   S.fqLogSig='';
   S.fqSkillSig=(detail.skills||[]).map(s=>`${s.template_id}:${s.cool_down}`).join(';');
 
-  const accSelect=E('select',{id:'fq-account-select','aria-label':'Chọn tài khoản Auto Farm Quái',onChange:e=>perform(()=>selectAccount(e.target.value))},
+  const accSelect=E('select',{id:'fq-account-select','aria-label':'Chọn tài khoản Auto Farm Quái',onChange:e=>perform(()=>selectAccount(e.target.value),'select')},
     ...S.accounts.map(a=>E('option',{value:a.id,selected:a.id===detail.account_id},`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'} · Diệt: ${fmt(a.farm_quai_killed||0)})`)));
   const topBar=E('div',{class:'sanboss-top'},
     E('div',{class:'sanboss-account-bar'},E('strong',{},'Tài khoản:'),accSelect,E('div',{id:'fq-live-header',class:'sanboss-live-meta'})),
     E('div',{class:'action-row m-0'},
-      E('button',{class:'accent-text',onClick:()=>perform(()=>send('connect',[detail.account_id]))},'Kết nối'),
-      E('button',{onClick:()=>perform(()=>send('disconnect',[detail.account_id]))},'Ngắt'),
-      E('button',{onClick:()=>perform(()=>send('revive',[detail.account_id]))},'Hồi sinh'),
-      E('button',{onClick:()=>perform(()=>send('return_home',[detail.account_id]))},'Về nhà')));
+      E('button',{class:'accent-text',onClick:()=>command('connect',[detail.account_id])},'Kết nối'),
+      E('button',{onClick:()=>command('disconnect',[detail.account_id])},'Ngắt'),
+      E('button',{onClick:()=>command('revive',[detail.account_id])},'Hồi sinh'),
+      E('button',{onClick:()=>command('return_home',[detail.account_id])},'Về nhà')));
 
   const configCol=E('div',{id:'fq-config-col',class:'sanboss-col sanboss-config-col'},
     E('div',{class:'sanboss-col-head'},E('h3',{},'Cấu hình Auto Farm Quái & Quay lại Map'),E('span',{id:'fq-dirty-note',class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa lưu':'Đã đồng bộ')));
@@ -2173,8 +2332,8 @@ function renderRongThan(force=false){
   if(!detail){
     S.rtDomAcc=null;
     const pick=selectOptions(S.accounts.map(a=>[a.id,`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'})`]),S.selected||S.accounts[0].id);
-    pick.addEventListener('change',()=>perform(()=>selectAccount(pick.value)));
-    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value))},'Tải dữ liệu acc'))));
+    listen(pick,'change',()=>perform(()=>selectAccount(pick.value),'select'));
+    root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value),'select')},'Tải dữ liệu acc'))));
     return;
   }
   ensureDraft(detail);
@@ -2190,13 +2349,13 @@ function renderRongThan(force=false){
   S.rtHeaderSig='';
   S.rtBallsSig='';
 
-  const accSelect=E('select',{id:'rt-account-select','aria-label':'Chọn tài khoản Gọi Rồng Thần',onChange:e=>perform(()=>selectAccount(e.target.value))},
+  const accSelect=E('select',{id:'rt-account-select','aria-label':'Chọn tài khoản Gọi Rồng Thần',onChange:e=>perform(()=>selectAccount(e.target.value),'select')},
     ...S.accounts.map(a=>E('option',{value:a.id,selected:a.id===detail.account_id},`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'} · Thành công: ${fmt(a.rong_than_done||0)})`)));
   const topBar=E('div',{class:'sanboss-top'},
     E('div',{class:'sanboss-account-bar'},E('strong',{},'Tài khoản:'),accSelect,E('div',{id:'rt-live-header',class:'sanboss-live-meta'})),
     E('div',{class:'action-row m-0'},
-      E('button',{class:'accent-text',onClick:()=>perform(()=>send('connect',[detail.account_id]))},'Kết nối'),
-      E('button',{onClick:()=>perform(()=>send('disconnect',[detail.account_id]))},'Ngắt')));
+      E('button',{class:'accent-text',onClick:()=>command('connect',[detail.account_id])},'Kết nối'),
+      E('button',{onClick:()=>command('disconnect',[detail.account_id])},'Ngắt')));
 
   const configCol=E('div',{id:'rt-config-col',class:'sanboss-col sanboss-config-col'},
     E('div',{class:'sanboss-col-head'},E('h3',{},'Cấu hình Gọi Rồng Thần'),E('span',{id:'rt-dirty-note',class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa lưu':'Đã đồng bộ')));
@@ -2376,4 +2535,10 @@ document.addEventListener('keydown',event=>{
     $('search').blur();
   }
 });
-try{S.schema=await fetch('./schema.json').then(response=>{if(!response.ok)throw new Error('Không tải được cấu hình giao diện');return response.json();});const user=await api('session',{silent:true});S.csrf=user.csrf;$('owner-name').textContent=user.username;await enter();}catch(error){showLogin();if(!S.schema.length)$('login-error').textContent=error.message;}
+const initialSession=session;
+try{
+  await loadSchema();initialSession.signal.throwIfAborted();
+  const user=await api('session');initialSession.signal.throwIfAborted();
+  S.csrf=user.csrf;$('owner-name').textContent=user.username;
+  await enter(initialSession);
+}catch(error){if(!initialSession.signal.aborted){showLogin();if(!S.schema.length)$('login-error').textContent=error.message;}}

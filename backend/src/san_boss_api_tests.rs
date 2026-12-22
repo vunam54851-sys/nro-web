@@ -13,6 +13,10 @@ async fn san_boss_bootstrap_settings_and_validation() {
     assert!(supported.iter().any(|v| v == "AutoSanBoss"));
     assert_eq!(boot["defaults"]["auto_san_boss"]["use_detector_normal"], true);
     assert_eq!(boot["defaults"]["auto_san_boss"]["boss_damage_timeout_sec"], 5);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["auto_attack_ak"], false);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["attack_after_pk_delay_ms"], 0);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["pause_on_early_attack_penalty"], true);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["early_attack_penalty_wait_ms"], 5100);
     assert_eq!(boot["defaults"]["auto_san_boss"]["fast_hunt_mode"], true);
     assert_eq!(boot["defaults"]["auto_san_boss"]["auto_linh_hoi_phap_tac"], false);
     assert_eq!(boot["defaults"]["auto_san_boss"]["linh_hoi_discard_types_count"], 3);
@@ -34,6 +38,9 @@ async fn san_boss_bootstrap_settings_and_validation() {
     cfg.auto_san_boss.home_rescan_delay_ms = 1200;
     cfg.auto_san_boss.eat_pean_percent = 65;
     cfg.auto_san_boss.tan_sat_nguoi = true;
+    cfg.auto_san_boss.attack_after_pk_delay_ms = 250;
+    cfg.auto_san_boss.pause_on_early_attack_penalty = true;
+    cfg.auto_san_boss.early_attack_penalty_wait_ms = 5300;
     cfg.auto_san_boss.fast_hunt_mode = false;
     cfg.auto_san_boss.selected_bosses_normal = vec!["Fide Đại Đế".into()];
     cfg.auto_san_boss.selected_bosses_vip = vec!["Xen Bọ Hung".into()];
@@ -81,7 +88,16 @@ async fn san_boss_bootstrap_settings_and_validation() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(world_json["accounts"][0]["san_boss_killed"], 0);
+    assert_eq!(world_json["accounts"][0]["san_boss_ks"], 0);
     assert_eq!(world_json["accounts"][0]["san_boss_skipped"], 0);
+    assert_eq!(
+        world_json["detail"]["settings"]["auto_san_boss"]["attack_after_pk_delay_ms"],
+        250
+    );
+    assert_eq!(
+        world_json["detail"]["settings"]["auto_san_boss"]["early_attack_penalty_wait_ms"],
+        5300
+    );
     assert_eq!(
         world_json["detail"]["settings"]["auto_san_boss"]["selected_bosses_normal"],
         json!(["Fide Đại Đế"])
@@ -111,6 +127,18 @@ async fn san_boss_bootstrap_settings_and_validation() {
     let mut bad_lead = ToolSettings::default();
     bad_lead.auto_san_boss.boss_teleport_lead_ms = 20_000;
     assert!(validate_settings(&bad_lead).is_err());
+
+    let mut bad_pk_delay = ToolSettings::default();
+    bad_pk_delay.auto_san_boss.attack_after_pk_delay_ms = 6_000;
+    assert!(validate_settings(&bad_pk_delay).is_err());
+
+    let mut bad_penalty_low = ToolSettings::default();
+    bad_penalty_low.auto_san_boss.early_attack_penalty_wait_ms = 100;
+    assert!(validate_settings(&bad_penalty_low).is_err());
+
+    let mut bad_penalty_high = ToolSettings::default();
+    bad_penalty_high.auto_san_boss.early_attack_penalty_wait_ms = 40_000;
+    assert!(validate_settings(&bad_penalty_high).is_err());
 
     let mut bad_rescan = ToolSettings::default();
     bad_rescan.auto_san_boss.home_rescan_delay_ms = 50;

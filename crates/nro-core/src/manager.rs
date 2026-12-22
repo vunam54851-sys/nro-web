@@ -25,7 +25,7 @@ pub enum AccountCommand {
     },
     StartAuto(AutoKind),
     StartAutoTracked { kind: AutoKind, generation: u64 },
-    RestoreAutoTracked { kind: AutoKind, review: bool, generation: u64 },
+    RestoreAutoTracked { kind: AutoKind, generation: u64 },
     RetryTravel,
     StopAuto(String),
     ScanBossList {

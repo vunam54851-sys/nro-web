@@ -81,6 +81,13 @@ pub enum AutoEvent<'a> {
     MapCharAdded { char_id: i32 },
     CharTypePkChanged { char_id: i32, type_pk: i8 },
     MapCharGone { char_id: i32 },
+    CharDamaged {
+        attacker_id: i32,
+        target_char_id: i32,
+        damage: i64,
+        is_die: bool,
+    },
+    ChatMap { char_id: i32, text: &'a str },
     MapItemAdded { item_map_id: i16 },
     DragonEffect(&'a DragonEffectEvent),
     Menu(&'a NpcMenuPacket),
@@ -164,6 +171,13 @@ pub struct AutoRunner {
 }
 
 const AUTO_RESUME_DELAY_MS: u64 = 1500;
+
+/// Display-only data requested at snapshot cadence, not on every action tick.
+pub enum AutoDisplayTelemetry {
+    SanBoss(crate::SanBossTelemetry),
+    FarmQuai(crate::FarmQuaiTelemetry),
+    RongThan(crate::RongThanTelemetry),
+}
 
 impl AutoRunner {
     pub fn new(kind: AutoKind, settings: &ToolSettings) -> Option<Self> {
@@ -253,6 +267,15 @@ impl AutoRunner {
             AutoEngine::FarmQuai(runner) => runner.sync_config(&settings.auto_farm_quai),
             AutoEngine::RongThan(runner) => runner.sync_config(&settings.auto_rong_than),
             _ => {}
+        }
+    }
+
+    pub fn display_telemetry(&self, now: u64, ctx: &AutoContext<'_>) -> Option<AutoDisplayTelemetry> {
+        match &self.engine {
+            AutoEngine::SanBoss(r) => Some(AutoDisplayTelemetry::SanBoss(r.telemetry(now, ctx.bag))),
+            AutoEngine::FarmQuai(r) => Some(AutoDisplayTelemetry::FarmQuai(r.telemetry(now, ctx))),
+            AutoEngine::RongThan(r) => Some(AutoDisplayTelemetry::RongThan(r.telemetry())),
+            _ => None,
         }
     }
 

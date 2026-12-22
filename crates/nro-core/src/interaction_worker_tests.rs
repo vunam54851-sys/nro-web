@@ -485,43 +485,36 @@ fn fresh_positive_hp_clears_old_dead_flag_before_auto_resumes() {
 }
 
 #[test]
-fn tracked_restore_never_replays_purchase_or_configured_item_timers() {
+fn tracked_restore_starts_fresh_purchase_and_item_timer_runners() {
     let (mut snap, mut config, mut endpoint) = setup();
     let mut active = AutoKind::None;
     let mut runner = None;
+    snap.settings.auto_farm_quai.item_auto_enabled = true;
     for (generation, kind) in [(7, AutoKind::AutoMuaNhieu), (8, AutoKind::AutoFarmQuai)] {
-        snap.settings.auto_farm_quai.item_auto_enabled = true;
-        assert!(handle_online_command(
-            AccountCommand::RestoreAutoTracked { kind, review: false, generation },
+        handle_online_command(
+            AccountCommand::RestoreAutoTracked { kind, generation },
             &mut snap, &mut config, &mut endpoint, &mut active, &mut runner,
-        ).is_empty());
+        );
         assert_eq!(snap.auto_restart_generation, generation);
         assert_eq!(snap.auto_restart_record, Some(kind));
-        assert_eq!(snap.active_auto_kind(), AutoKind::None);
-        assert!(matches!(&snap.auto_status, AutoRunStatus::Stopped { reason, .. } if reason.contains("Chờ đối soát")));
-        assert!(run_auto_tick(1000, &mut snap, &mut active, &mut runner).is_empty());
+        assert_eq!(snap.active_auto_kind(), kind);
+        assert!(runner.is_some());
     }
 }
 
 #[test]
-fn tracked_farm_restore_reconnects_offline_and_honors_saved_review() {
+fn tracked_purchase_restore_reconnects_even_when_auto_connect_is_off() {
     let (mut snap, mut config, mut endpoint) = setup();
     snap.connection = ConnectionStatus::Offline;
     let (mut active, mut runner, mut connect, mut retries) = (AutoKind::None, None, false, 3);
     let store = RongThanStore::default();
     handle_offline_command_with_store(
-        AccountCommand::RestoreAutoTracked { kind: AutoKind::AutoFarmQuai, review: true, generation: 7 },
-        &mut snap, &mut config, &mut endpoint, &mut active, &mut runner, &mut connect, &mut retries, &store,
-    );
-    assert!(!connect);
-    assert!(runner.is_none());
-    handle_offline_command_with_store(
-        AccountCommand::RestoreAutoTracked { kind: AutoKind::AutoFarmQuai, review: false, generation: 8 },
+        AccountCommand::RestoreAutoTracked { kind: AutoKind::AutoMuaNhieu, generation: 8 },
         &mut snap, &mut config, &mut endpoint, &mut active, &mut runner, &mut connect, &mut retries, &store,
     );
     assert!(connect);
     assert_eq!(retries, 0);
-    assert_eq!(active, AutoKind::AutoFarmQuai);
+    assert_eq!(active, AutoKind::AutoMuaNhieu);
     assert!(runner.is_some());
     assert_eq!(snap.auto_restart_generation, 8);
 }

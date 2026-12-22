@@ -7,20 +7,24 @@ use axum::{
         ws::{Message as WsMessage, WebSocketUpgrade},
         DefaultBodyLimit, Path, Query, Request, State,
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
 use nro_autos::{AutoKind, ToolSettings};
 use nro_core::{
     AccBootstrapConfig, AccBootstrapCoordinator, AccountCommand, AccountConfig, AccountManager,
-    AutoRestartPolicy, PresetConfig, ServerEndpoint, TradeCoordinator, TradeQueueConfig,
+    PresetConfig, ServerEndpoint, TradeCoordinator, TradeQueueConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::sync::{Mutex, Semaphore};
 
 #[derive(Clone)]
@@ -80,18 +84,15 @@ impl World {
         self.trade.reserves_account(id) || self.bootstrap.reserves_account(id)
     }
 
-    fn dispatch_tracked_auto(&mut self, id: &str, kind: AutoKind, review: Option<bool>) {
+    fn dispatch_tracked_auto(&mut self, id: &str, kind: AutoKind, restoring: bool) {
         self.auto_restart_generation += 1;
         let generation = self.auto_restart_generation;
         self.auto_restart_dispatched
             .insert(id.to_owned(), generation);
-        let command = match review {
-            Some(review) => AccountCommand::RestoreAutoTracked {
-                kind,
-                review,
-                generation,
-            },
-            None => AccountCommand::StartAutoTracked { kind, generation },
+        let command = if restoring {
+            AccountCommand::RestoreAutoTracked { kind, generation }
+        } else {
+            AccountCommand::StartAutoTracked { kind, generation }
         };
         self.manager.send(id, command);
     }
@@ -107,7 +108,13 @@ impl World {
             }
             let Some(snapshot) = self.manager.snapshot(id) else {
                 // Do not orphan a valid intent if a worker is temporarily absent.
-                if self.stored.auto_restart_policy(id, intent.kind).is_none() {
+                if !self
+                    .stored
+                    .accounts
+                    .accounts
+                    .iter()
+                    .any(|account| account.id == *id)
+                {
                     finished.push(id.clone());
                 }
                 continue;
@@ -119,15 +126,11 @@ impl World {
                     finished.push(id.clone());
                 }
             } else {
-                let review = intent.policy == AutoRestartPolicy::Review
-                    || snapshot.restart_policy(intent.kind) == AutoRestartPolicy::Review
-                    || self.stored.auto_restart_policy(id, intent.kind)
-                        != Some(AutoRestartPolicy::Resume);
-                restore.push((id.clone(), intent.kind, review));
+                restore.push((id.clone(), intent.kind));
             }
         }
-        for (id, kind, review) in restore {
-            self.dispatch_tracked_auto(&id, kind, Some(review));
+        for (id, kind) in restore {
+            self.dispatch_tracked_auto(&id, kind, true);
         }
         finished
     }
@@ -358,13 +361,15 @@ async fn protect(State(state): State<AppState>, mut req: Request, next: Next) ->
     );
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    if path.starts_with("/api/") || path == "/config.js" || !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert("content-security-policy", HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: wss: ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"));
+    h.append(header::VARY, HeaderValue::from_static("Origin"));
     if allowed {
         if let Some(origin) = origin {
             h.insert("access-control-allow-origin", origin);
         }
-        h.insert("vary", HeaderValue::from_static("Origin"));
         h.insert(
             "access-control-allow-credentials",
             HeaderValue::from_static("true"),
@@ -381,29 +386,105 @@ async fn protect(State(state): State<AppState>, mut req: Request, next: Next) ->
     response
 }
 
+struct StaticAsset {
+    content_type: &'static str,
+    body: &'static str,
+    etag: OnceLock<HeaderValue>,
+}
+
+impl StaticAsset {
+    const fn new(content_type: &'static str, body: &'static str) -> Self {
+        Self {
+            content_type,
+            body,
+            etag: OnceLock::new(),
+        }
+    }
+
+    fn response(&self, request_headers: HeaderMap) -> Response {
+        let etag = self.etag.get_or_init(|| {
+            // FNV-1a is a content version, not a security digest. The weak tag
+            // can be shared between identity and compressed copies at the proxy.
+            let version = self
+                .body
+                .as_bytes()
+                .iter()
+                .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+                });
+            HeaderValue::from_str(&format!("W/\"{version:016x}\""))
+                .expect("quoted hexadecimal ETag")
+        });
+        let mut response = if etag_matches(&request_headers, etag) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            ([(header::CONTENT_TYPE, self.content_type)], self.body).into_response()
+        };
+        response.headers_mut().insert(header::ETAG, etag.clone());
+        // The TLS proxy negotiates encoding even though Axum serves identity.
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response
+    }
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let tag = etag
+        .as_bytes()
+        .strip_prefix(b"W/")
+        .unwrap_or(etag.as_bytes());
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        let value = value.as_bytes().trim_ascii();
+        if value == b"*" {
+            return true;
+        }
+        // The comma separator may also occur inside a quoted opaque tag.
+        let mut quoted = false;
+        value
+            .split(|byte| {
+                if *byte == b'"' {
+                    quoted = !quoted;
+                }
+                *byte == b',' && !quoted
+            })
+            .any(|condition| {
+                let condition = condition.trim_ascii();
+                condition.strip_prefix(b"W/").unwrap_or(condition) == tag
+            })
+    })
+}
+
 pub fn router(state: AppState) -> Router {
+    static INDEX: StaticAsset = StaticAsset::new(
+        "text/html; charset=utf-8",
+        include_str!("../../frontend/index.html"),
+    );
+    static APP: StaticAsset = StaticAsset::new(
+        "text/javascript; charset=utf-8",
+        include_str!("../../frontend/app.mjs"),
+    );
+    static MODEL: StaticAsset = StaticAsset::new(
+        "text/javascript; charset=utf-8",
+        include_str!("../../frontend/model.mjs"),
+    );
+    static STYLES: StaticAsset = StaticAsset::new(
+        "text/css; charset=utf-8",
+        include_str!("../../frontend/styles.css"),
+    );
+    static SCHEMA: StaticAsset = StaticAsset::new(
+        "application/json",
+        include_str!("../../frontend/schema.json"),
+    );
     Router::new()
-        .route(
-            "/",
-            get(|| async { Html(include_str!("../../frontend/index.html")) }),
-        )
-        .route(
-            "/app.mjs",
-            get(|| async {
-                (
-                    [("content-type", "text/javascript; charset=utf-8")],
-                    include_str!("../../frontend/app.mjs"),
-                )
-            }),
-        )
+        .route("/", get(|headers| async { INDEX.response(headers) }))
+        .route("/app.mjs", get(|headers| async { APP.response(headers) }))
         .route(
             "/model.mjs",
-            get(|| async {
-                (
-                    [("content-type", "text/javascript; charset=utf-8")],
-                    include_str!("../../frontend/model.mjs"),
-                )
-            }),
+            get(|headers| async { MODEL.response(headers) }),
         )
         .route(
             "/config.js",
@@ -416,21 +497,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/styles.css",
-            get(|| async {
-                (
-                    [("content-type", "text/css; charset=utf-8")],
-                    include_str!("../../frontend/styles.css"),
-                )
-            }),
+            get(|headers| async { STYLES.response(headers) }),
         )
         .route(
             "/schema.json",
-            get(|| async {
-                (
-                    [("content-type", "application/json")],
-                    include_str!("../../frontend/schema.json"),
-                )
-            }),
+            get(|headers| async { SCHEMA.response(headers) }),
         )
         .route("/healthz", get(|| async { Json(json!({"ok": true})) }))
         .route("/api/login", post(login))
@@ -590,7 +661,7 @@ fn public_world(world: &World, selected: Option<&str>) -> Value {
         .map(|a| a.password.as_str())
         .collect();
     let rows: Vec<Value> = world.manager.snapshots().iter().map(|snap| {
-        let mut value = json!({"id":snap.account_id,"server":snap.server,"username":snap.username,"name":snap.display_name(),"connection":snap.connection,"connection_label":snap.connection.label(),"online":snap.connection.is_online(),"auto_status":snap.auto_status,"hp":snap.hp,"hp_full":snap.hp_full,"mp":snap.mp,"mp_full":snap.mp_full,"is_dead":snap.is_dead,"map":snap.map_zone_label(),"bag_used":snap.bag.used_slots(),"bag_total":snap.bag.total_slots(),"ruby":snap.bag.ruong_hong_ngoc_count(),"coupon":snap.bag.phieu_giam_gia_count(),"san_boss_killed":snap.san_boss_stats.killed_count,"san_boss_skipped":snap.san_boss_stats.skipped_count,"san_boss_target":snap.san_boss_stats.active_boss_name,"trich_xuat_done":snap.trich_xuat_stats.extracts_done,"trich_xuat_items":snap.trich_xuat_stats.items_used,"farm_quai_killed":snap.farm_quai_stats.killed_count,"farm_quai_kpm":snap.farm_quai_stats.kills_per_min_x10,"rong_than_done":snap.rong_than_stats.success_count,"rong_than_cooldown":snap.rong_than_stats.cooldown_remaining_secs,"rong_than_login_in":snap.rong_than_stats.login_in_secs});
+        let mut value = json!({"id":snap.account_id,"server":snap.server,"username":snap.username,"name":snap.display_name(),"connection":snap.connection,"connection_label":snap.connection.label(),"online":snap.connection.is_online(),"auto_status":snap.auto_status,"hp":snap.hp,"hp_full":snap.hp_full,"mp":snap.mp,"mp_full":snap.mp_full,"is_dead":snap.is_dead,"map":snap.map_zone_label(),"bag_used":snap.bag.used_slots(),"bag_total":snap.bag.total_slots(),"ruby":snap.bag.ruong_hong_ngoc_count(),"coupon":snap.bag.phieu_giam_gia_count(),"san_boss_killed":snap.san_boss_stats.killed_count,"san_boss_ks":snap.san_boss_stats.ks_count,"san_boss_skipped":snap.san_boss_stats.skipped_count,"san_boss_target":snap.san_boss_stats.active_boss_name,"trich_xuat_done":snap.trich_xuat_stats.extracts_done,"trich_xuat_items":snap.trich_xuat_stats.items_used,"farm_quai_killed":snap.farm_quai_stats.killed_count,"farm_quai_kpm":snap.farm_quai_stats.kills_per_min_x10,"rong_than_done":snap.rong_than_stats.success_count,"rong_than_cooldown":snap.rong_than_stats.cooldown_remaining_secs,"rong_than_login_in":snap.rong_than_stats.login_in_secs});
         clean(&mut value, &passwords);
         value
     }).collect();
@@ -927,6 +998,16 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     if !(0..=15_000).contains(&sb.boss_teleport_lead_ms) {
         return Err(bad("Invalid setting: auto_san_boss.boss_teleport_lead_ms"));
     }
+    if !(0..=5_000).contains(&sb.attack_after_pk_delay_ms) {
+        return Err(bad(
+            "Invalid setting: auto_san_boss.attack_after_pk_delay_ms",
+        ));
+    }
+    if !(500..=30_000).contains(&sb.early_attack_penalty_wait_ms) {
+        return Err(bad(
+            "Invalid setting: auto_san_boss.early_attack_penalty_wait_ms",
+        ));
+    }
     if !(200..=60_000).contains(&sb.home_rescan_delay_ms) {
         return Err(bad("Invalid setting: auto_san_boss.home_rescan_delay_ms"));
     }
@@ -1122,7 +1203,6 @@ async fn edit_account(
         .find(|a| a.id == id)
         .unwrap() = account.clone();
     let stopped = identity_changed && next.auto_restart_intents.remove(&id).is_some();
-    next.promote_auto_restart_policies();
     save(&state, &next).await?;
     if stopped {
         world.auto_restart_dispatched.remove(&id);
@@ -1194,7 +1274,6 @@ async fn settings(
             account.overrides = Some(input.settings.clone());
         }
     }
-    next.promote_auto_restart_policies();
     save(&state, &next).await?;
     world.manager.broadcast(
         &input.ids,
@@ -1250,7 +1329,6 @@ async fn preset(
             updated_ids.push(account.id.clone());
         }
     }
-    next.promote_auto_restart_policies();
     save(&state, &next).await?;
     let store = next.core();
     for account in &next.accounts.accounts {
@@ -1317,7 +1395,6 @@ async fn apply_preset(
             account.overrides = None;
         }
     }
-    next.promote_auto_restart_policies();
     save(&state, &next).await?;
     world.manager.broadcast(
         &input.ids,
@@ -1556,14 +1633,13 @@ async fn durable_auto_command(
     let mut next = world.stored.clone();
     if let AccountCommand::StartAuto(kind) = cmd {
         for id in &ids {
-            let policy = next.auto_restart_policy(id, kind).ok_or_else(missing)?;
             next.auto_restart_intents
-                .insert(id.clone(), AutoRestartIntent { kind, policy });
+                .insert(id.clone(), AutoRestartIntent { kind });
         }
         save(state, &next).await?;
         world.stored = next;
         for id in &ids {
-            world.dispatch_tracked_auto(id, kind, None);
+            world.dispatch_tracked_auto(id, kind, false);
         }
     } else {
         for id in &ids {

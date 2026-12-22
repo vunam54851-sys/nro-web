@@ -165,6 +165,15 @@ fn dead_entry(index: usize, rank: i32, name: &str) -> TopBossEntry {
     }
 }
 
+fn boss_stats(runner: &AutoRunner, now: u64, w: &BossWorld) -> crate::SanBossTelemetry {
+    let Some(crate::automation::AutoDisplayTelemetry::SanBoss(stats)) =
+        runner.display_telemetry(now, &w.ctx())
+    else {
+        panic!("missing boss telemetry");
+    };
+    stats
+}
+
 #[test]
 fn separate_boss_lists_for_normal_and_vip_detectors() {
     let mut settings = ToolSettings::default();
@@ -264,7 +273,8 @@ fn fight_skill_selection_kill_loot_and_stats() {
         player_id: -1,
     });
     let out = runner.tick(1700, &w.ctx(), &settings);
-    assert_eq!(out.san_boss_stats.as_ref().unwrap().killed_count, 1);
+    assert_eq!(boss_stats(&runner, 1700, &w).killed_count, 1);
+    assert!(out.san_boss_stats.is_none());
     assert!(!out.logs.is_empty());
 
     // Picks item 55 immediately without waiting full drop grace
@@ -285,10 +295,8 @@ fn fight_skill_selection_kill_loot_and_stats() {
         &settings,
     );
     runner.tick(2250, &w.ctx(), &settings);
-    let out = runner.tick(2510, &w.ctx(), &settings);
-    assert!(out
-        .san_boss_stats
-        .unwrap()
+    runner.tick(2510, &w.ctx(), &settings);
+    assert!(boss_stats(&runner, 2510, &w)
         .state_label
         .contains("Chuyển boss"));
 }
@@ -330,8 +338,8 @@ fn timeout_skips_boss_and_eat_pean_and_go_home() {
     });
     runner.tick(1200, &w.ctx(), &settings); // WaitArrive -> FightBoss
     runner.tick(1350, &w.ctx(), &settings); // Attacks -> damage_started_at = 1350
-    let out = runner.tick(6350, &w.ctx(), &settings); // >= 5s -> skipped!
-    let stats = out.san_boss_stats.unwrap();
+    runner.tick(6350, &w.ctx(), &settings); // >= 5s -> skipped!
+    let stats = boss_stats(&runner, 6350, &w);
     assert_eq!(stats.skipped_count, 1);
     assert_eq!(stats.active_skip_count, 1);
 
@@ -398,7 +406,10 @@ fn legacy_tool_settings_json_without_san_boss_lists_deserializes() {
     assert_eq!(parsed.auto_disconnect_minutes, 300);
     assert!(!parsed.disconnect_on_hao_tai);
     assert!(!parsed.auto_san_boss.skip_hao_tai);
-    assert!(parsed.auto_san_boss.auto_attack_ak);
+    assert!(!parsed.auto_san_boss.auto_attack_ak);
+    assert_eq!(parsed.auto_san_boss.attack_after_pk_delay_ms, 0);
+    assert!(parsed.auto_san_boss.pause_on_early_attack_penalty);
+    assert_eq!(parsed.auto_san_boss.early_attack_penalty_wait_ms, 5100);
     assert!(parsed.auto_san_boss.fast_hunt_mode);
     assert_eq!(parsed.auto_san_boss.boss_teleport_lead_ms, 1000);
 }
@@ -496,11 +507,11 @@ fn fifteen_second_queue_orders_soonest_and_blocks_teleport_until_ready() {
     // Lúc t=15500 (còn 1.5s > 1s): vẫn CHƯA được coi là sẵn sàng để bay sớm
     let before_lead = runner.tick(15_500, &w.ctx(), &settings);
     assert!(before_lead.packets.is_empty());
-    assert!(!before_lead.san_boss_stats.unwrap().boss_queue[0].ready);
+    assert!(!boss_stats(&runner, 15_500, &w).boss_queue[0].ready);
 
     // Lúc t=16000 (còn <= 1s tới mốc 17000 của Boss B, trong khi Boss A còn 3s) -> mở lại máy dò ngay trong cùng tick!
     let wake_trigger = runner.tick(16_000, &w.ctx(), &settings);
-    assert!(wake_trigger.san_boss_stats.unwrap().boss_queue[0].ready);
+    assert!(boss_stats(&runner, 16_000, &w).boss_queue[0].ready);
     assert_eq!(wake_trigger.packets.len(), 1);
     assert_eq!(wake_trigger.packets[0].cmd, -43);
     let ready_out = runner.on_event(16_050, &w.ctx(), AutoEvent::TopList(&live_early), &settings);
@@ -551,27 +562,27 @@ fn auto_attack_ak_pre_attacks_during_last_second_and_respects_toggle() {
     let arrive_out = runner.tick(1200, &w.ctx(), &settings);
     assert!(arrive_out.packets.iter().any(|p| p.cmd == -60));
     assert_eq!(
-        arrive_out.san_boss_stats.as_ref().unwrap().damage_elapsed_ms,
+        boss_stats(&runner, 1200, &w).damage_elapsed_ms,
         0
     );
 
     // Tick tiếp theo vẫn spam đánh khi type_pk == 0 mà không làm hao timeout quá dame
     let spam_out = runner.tick(1400, &w.ctx(), &settings);
     assert!(spam_out.packets.iter().any(|p| p.cmd == -60));
-    assert_eq!(spam_out.san_boss_stats.as_ref().unwrap().damage_elapsed_ms, 0);
+    assert_eq!(boss_stats(&runner, 1400, &w).damage_elapsed_ms, 0);
 
     // Khi server bật type_pk = 5 và boss tụt máu -> tính thời gian dame & kết thúc khi boss chết
     w.map_chars[0].type_pk = 5;
     w.map_chars[0].hp = 900_000;
     let dmg_out = runner.tick(1600, &w.ctx(), &settings);
     assert!(dmg_out.packets.iter().any(|p| p.cmd == -60));
-    let elapsed_out = runner.tick(1900, &w.ctx(), &settings);
-    assert!(elapsed_out.san_boss_stats.unwrap().damage_elapsed_ms > 0);
+    runner.tick(1900, &w.ctx(), &settings);
+    assert!(boss_stats(&runner, 1900, &w).damage_elapsed_ms > 0);
     w.map_chars.clear();
-    let kill_out = runner.tick(2000, &w.ctx(), &settings);
-    assert_eq!(kill_out.san_boss_stats.unwrap().killed_count, 1);
+    runner.tick(2000, &w.ctx(), &settings);
+    assert_eq!(boss_stats(&runner, 2000, &w).killed_count, 1);
 
-    // Trường hợp 2: tắt auto_attack_ak = false -> boss type_pk = 0 chưa đánh sớm
+    // Trường hợp 2: tắt auto_attack_ak = false -> boss type_pk = 0 áp sát & chọn skill sẵn nhưng KHÔNG gửi đòn đánh (-60)
     let mut off_settings = settings.clone();
     off_settings.auto_san_boss.auto_attack_ak = false;
     let mut off_runner = AutoRunner::new(AutoKind::AutoSanBoss, &off_settings).unwrap();
@@ -593,9 +604,10 @@ fn auto_attack_ak_pre_attacks_during_last_second_and_respects_toggle() {
         is_invisible: false,
     });
     let wait_out = off_runner.tick(1200, &w2.ctx(), &off_settings);
-    assert!(wait_out.packets.is_empty());
+    assert!(wait_out.packets.iter().all(|p| p.cmd != -60));
+    assert!(wait_out.packets.iter().any(|p| p.cmd == 34));
     let still_wait = off_runner.tick(1400, &w2.ctx(), &off_settings);
-    assert!(still_wait.packets.is_empty());
+    assert!(still_wait.packets.iter().all(|p| p.cmd != -60));
 
     // Khi type_pk đổi thành 5 -> bắt đầu vào đánh NGAY lập tức ở tick chuyển sang FightBoss
     w2.map_chars[0].type_pk = 5;
@@ -632,10 +644,10 @@ fn skip_hao_tai_ignores_hao_tai_even_inside_same_map_and_respects_custom_lead_ms
         AutoEvent::Info("BOSS Boss Thường vừa xuất hiện tại Map 1"),
         &settings,
     );
-    let before = runner.tick(14_400, &w.ctx(), &settings);
-    assert!(!before.san_boss_stats.unwrap().boss_queue[0].ready);
-    let at_lead = runner.tick(14_500, &w.ctx(), &settings);
-    assert!(at_lead.san_boss_stats.unwrap().boss_queue[0].ready);
+    runner.tick(14_400, &w.ctx(), &settings);
+    assert!(!boss_stats(&runner, 14_400, &w).boss_queue[0].ready);
+    runner.tick(14_500, &w.ctx(), &settings);
+    assert!(boss_stats(&runner, 14_500, &w).boss_queue[0].ready);
 
     // Bay tới Boss Thường, nhưng khi tới map chỉ có Hao Tài 5 đứng cạnh -> TUYỆT ĐỐI không được đánh Hao Tài 5
     runner.tick(14_520, &w.ctx(), &settings);
@@ -863,8 +875,8 @@ fn phap_tac_waits_for_loot_then_travels_and_loops_until_sets_exhausted() {
     // Server trừ 1 bộ 18/18 -> vẫn còn 1 bộ nữa!
     consume_one_phap_tac_set(&mut w.bag);
     assert_eq!(count_phap_tac_types(&w.bag), 18);
-    let after_c1 = runner.tick(2200, &w.ctx(), &settings);
-    assert_eq!(after_c1.san_boss_stats.as_ref().unwrap().phap_tac_done_count, 1);
+    runner.tick(2200, &w.ctx(), &settings);
+    assert_eq!(boss_stats(&runner, 2200, &w).phap_tac_done_count, 1);
 
     // Sau settle 350ms, tự động lặp lại mở NPC 15 cho bộ thứ 2 (dù đạt 100%)
     runner.tick(2600, &w.ctx(), &settings);
@@ -891,7 +903,7 @@ fn phap_tac_waits_for_loot_then_travels_and_loops_until_sets_exhausted() {
     runner.tick(3400, &w.ctx(), &settings);
     let back_to_boss = runner.tick(3500, &w.ctx(), &settings);
     assert!(back_to_boss.packets.iter().any(|p| p.cmd == -43)); // Dùng lại máy dò boss
-    let stats = back_to_boss.san_boss_stats.unwrap();
+    let stats = boss_stats(&runner, 3500, &w);
     assert_eq!(stats.phap_tac_done_count, 2);
     assert_eq!(stats.phap_tac_progress_pct, Some(100));
     assert_eq!(stats.phap_tac_types_owned, 0);
@@ -1505,20 +1517,16 @@ fn fast_mode_picks_immediately_on_drop_and_keeps_500ms_grace_for_delayed_drops_w
 
     // Boss dies at t=1200 with NO drops yet -> enters LootItems and MUST wait full 500ms grace!
     w.map_chars.clear();
-    let enter_loot = runner.tick(1200, &w.ctx(), &settings);
-    assert_eq!(enter_loot.san_boss_stats.unwrap().killed_count, 1);
+    runner.tick(1200, &w.ctx(), &settings);
+    assert_eq!(boss_stats(&runner, 1200, &w).killed_count, 1);
 
     // At 1450 (250ms) and 1650 (450ms): MUST stay in LootItems waiting for delayed drops!
-    let at_250 = runner.tick(1450, &w.ctx(), &settings);
-    assert!(at_250
-        .san_boss_stats
-        .unwrap()
+    runner.tick(1450, &w.ctx(), &settings);
+    assert!(boss_stats(&runner, 1450, &w)
         .state_label
         .contains("nhặt đồ"));
-    let at_450 = runner.tick(1650, &w.ctx(), &settings);
-    assert!(at_450
-        .san_boss_stats
-        .unwrap()
+    runner.tick(1650, &w.ctx(), &settings);
+    assert!(boss_stats(&runner, 1650, &w)
         .state_label
         .contains("nhặt đồ"));
 
@@ -1550,10 +1558,8 @@ fn fast_mode_picks_immediately_on_drop_and_keeps_500ms_grace_for_delayed_drops_w
     );
     let after_reject = runner.tick(1700, &w.ctx(), &settings);
     assert!(after_reject.packets.is_empty());
-    let done = runner.tick(1960, &w.ctx(), &settings);
-    assert!(done
-        .san_boss_stats
-        .unwrap()
+    runner.tick(1960, &w.ctx(), &settings);
+    assert!(boss_stats(&runner, 1960, &w)
         .state_label
         .to_lowercase()
         .contains("chuyển boss"));
@@ -1826,4 +1832,353 @@ fn event_driven_map_char_added_and_gone_transition_immediately() {
     let stats = gone_out.san_boss_stats.unwrap();
     assert_eq!(stats.killed_count, 1);
     assert!(stats.state_label.to_lowercase().contains("chuyển boss"));
+}
+
+#[test]
+fn pre_position_moves_and_waits_attack_after_pk_delay_before_firing() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Chi Ton".into()],
+        selected_skill_ids: vec![0],
+        auto_attack_ak: false,
+        attack_after_pk_delay_ms: 200,
+        boss_damage_timeout_sec: 2,
+        auto_pick: false,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+
+    runner.tick(1000, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Chi Ton")]);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+
+    // Boss ở xa & đang bảo hộ (type_pk = 0)
+    w.map_id = 40;
+    w.zone_id = 3;
+    w.x = 100;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -950,
+        clan_id: -1,
+        name: "Chi Ton".into(),
+        hp: 500_000,
+        hp_full: 500_000,
+        x: 350,
+        y: 200,
+        type_pk: 0,
+        is_dead: false,
+        is_invisible: false,
+    });
+    let pos_out = runner.tick(1100, &w.ctx(), &settings);
+    assert!(pos_out.packets.iter().any(|p| p.cmd == -7), "phải di chuyển áp sát sẵn");
+    assert!(pos_out.packets.iter().any(|p| p.cmd == 34), "phải chọn skill sẵn");
+    assert!(pos_out.packets.iter().all(|p| p.cmd != -60), "không được bắn sớm");
+
+    // Đứng chờ quá boss_damage_timeout_sec (2s) khi type_pk = 0 -> KHÔNG được skip oan
+    w.x = 340;
+    let wait_long = runner.tick(5000, &w.ctx(), &settings);
+    assert!(wait_long.packets.iter().all(|p| p.cmd != -60));
+    assert_eq!(boss_stats(&runner, 5000, &w).skipped_count, 0);
+    assert_eq!(boss_stats(&runner, 5000, &w).damage_elapsed_ms, 0);
+
+    // Boss mở PK tại t=5200 -> với delay 200ms, tại +100ms chưa bắn, tại +200ms bắn ngay!
+    w.map_chars[0].type_pk = 5;
+    let pk_ev = runner.on_event(
+        5200,
+        &w.ctx(),
+        AutoEvent::CharTypePkChanged {
+            char_id: -950,
+            type_pk: 5,
+        },
+        &settings,
+    );
+    assert!(pk_ev.packets.iter().all(|p| p.cmd != -60));
+
+    let early_tick = runner.tick(5300, &w.ctx(), &settings);
+    assert!(early_tick.packets.iter().all(|p| p.cmd != -60));
+
+    let fire_tick = runner.tick(5400, &w.ctx(), &settings);
+    assert!(fire_tick.packets.iter().any(|p| p.cmd == -60));
+}
+
+#[test]
+fn early_attack_penalty_pauses_configured_ms_and_excludes_from_damage_timeout() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Phat".into()],
+        selected_skill_ids: vec![0],
+        boss_damage_timeout_sec: 4,
+        pause_on_early_attack_penalty: true,
+        early_attack_penalty_wait_ms: 5100,
+        auto_pick: false,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+
+    runner.tick(1000, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Boss Phat")]);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    w.map_id = 41;
+    w.zone_id = 1;
+    w.map_chars.push(MapCharEntry {
+        char_id: -960,
+        clan_id: -1,
+        name: "Boss Phat".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // Bắt đầu đánh tại t=1100
+    let start_out = runner.tick(1100, &w.ctx(), &settings);
+    assert!(start_out.packets.iter().any(|p| p.cmd == -60));
+
+    // Tại t=2100 (đã đánh được 1000ms), nhận -25 phạt đánh sớm
+    runner.on_event(
+        2100,
+        &w.ctx(),
+        AutoEvent::Info("Đánh boss quá sớm! Ngừng đánh 5 giây rồi đánh lại"),
+        &settings,
+    );
+
+    // Trong suốt 5100ms (tới t=7199): KHÔNG bắn, thời gian dame đứng yên ở 1000ms, KHÔNG skip dù >4s thực
+    for t in [2500u64, 4500, 6500, 7199] {
+        let out = runner.tick(t, &w.ctx(), &settings);
+        assert!(out.packets.iter().all(|p| p.cmd != -60), "t={t} không được đánh");
+        let st = boss_stats(&runner, t, &w);
+        assert_eq!(st.damage_elapsed_ms, 1000, "t={t} damage_elapsed_ms phải đóng băng ở 1000ms");
+        assert_eq!(st.skipped_count, 0, "t={t} không được skip khi đang chờ phạt");
+    }
+
+    // Đúng t=7200 (2100 + 5100): bắn lại ngay và damage_elapsed_ms tiếp tục từ 1000ms
+    let resume_out = runner.tick(7200, &w.ctx(), &settings);
+    assert!(resume_out.packets.iter().any(|p| p.cmd == -60));
+    assert_eq!(boss_stats(&runner, 7200, &w).damage_elapsed_ms, 1000);
+    assert_eq!(boss_stats(&runner, 7200, &w).skipped_count, 0);
+
+    // Kiểm tra bắt qua gói cmd 44 ChatMap
+    runner.on_event(
+        7500,
+        &w.ctx(),
+        AutoEvent::ChatMap {
+            char_id: 1234,
+            text: "Đánh boss quá sớm! Ngừng đánh 5 giây rồi đánh lại",
+        },
+        &settings,
+    );
+    let paused_chat = runner.tick(7600, &w.ctx(), &settings);
+    assert!(paused_chat.packets.iter().all(|p| p.cmd != -60));
+
+    // Khi tắt checkbox pause_on_early_attack_penalty -> không ngừng đánh
+    let mut off_settings = settings.clone();
+    off_settings.auto_san_boss.pause_on_early_attack_penalty = false;
+    let mut off_runner = AutoRunner::new(AutoKind::AutoSanBoss, &off_settings).unwrap();
+    let mut w2 = BossWorld::new();
+    w2.skills[0].cool_down = 100;
+    off_runner.tick(1000, &w2.ctx(), &off_settings);
+    off_runner.on_event(1050, &w2.ctx(), AutoEvent::TopList(&top), &off_settings);
+    w2.map_id = 41;
+    w2.zone_id = 1;
+    w2.map_chars.push(MapCharEntry {
+        char_id: -961,
+        clan_id: -1,
+        name: "Boss Phat".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    off_runner.tick(1100, &w2.ctx(), &off_settings);
+    off_runner.on_event(
+        1150,
+        &w2.ctx(),
+        AutoEvent::Info("Đánh boss quá sớm! Ngừng đánh 5 giây rồi đánh lại"),
+        &off_settings,
+    );
+    let still_attack = off_runner.tick(1300, &w2.ctx(), &off_settings);
+    assert!(still_attack.packets.iter().any(|p| p.cmd == -60));
+}
+
+#[test]
+fn kill_attribution_separates_own_kills_from_ks_and_skips_loot_on_confirmed_ks() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss A".into(), "Boss B".into(), "Boss C".into()],
+        selected_skill_ids: vec![0],
+        auto_pick: true,
+        verify_loot_pickup: true,
+        delay_switch_boss_ms: 50,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+
+    // 1. Boss A bị người khác kết liễu (-60 attacker_id = 9999) -> ks_count = 1, bỏ qua LootItems
+    runner.tick(1000, &w.ctx(), &settings);
+    let top_a = boss_top(
+        "Boss",
+        vec![
+            alive_entry(0, 1, "Boss A"),
+            alive_entry(1, 2, "Boss B"),
+            alive_entry(2, 3, "Boss C"),
+        ],
+    );
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top_a), &settings);
+    w.map_id = 50;
+    w.zone_id = 1;
+    w.map_chars.push(MapCharEntry {
+        char_id: -970,
+        clan_id: -1,
+        name: "Boss A".into(),
+        hp: 1000,
+        hp_full: 1000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    runner.tick(1100, &w.ctx(), &settings);
+    w.map_chars.clear();
+    runner.on_event(
+        1150,
+        &w.ctx(),
+        AutoEvent::CharDamaged {
+            attacker_id: 9999,
+            target_char_id: -970,
+            damage: 1000,
+            is_die: true,
+        },
+        &settings,
+    );
+    let ks_out = runner.on_event(
+        1150,
+        &w.ctx(),
+        AutoEvent::MapCharGone { char_id: -970 },
+        &settings,
+    );
+    let st_a = ks_out.san_boss_stats.unwrap();
+    assert_eq!(st_a.killed_count, 0);
+    assert_eq!(st_a.ks_count, 1);
+    assert!(st_a.state_label.to_lowercase().contains("bị ks"));
+
+    // 2. Boss B do mình hạ (-60 attacker_id = my_char_id) -> killed_count = 1, vào LootItems nhặt đồ
+    runner.tick(1250, &w.ctx(), &settings); // DelayNextBoss -> ScanBoss
+    runner.tick(1260, &w.ctx(), &settings); // ScanBoss -> WaitBossList
+    let top_b = boss_top(
+        "Boss",
+        vec![alive_entry(0, 2, "Boss B"), alive_entry(1, 3, "Boss C")],
+    );
+    runner.on_event(1300, &w.ctx(), AutoEvent::TopList(&top_b), &settings);
+    w.map_id = 51;
+    w.zone_id = 2;
+    w.map_chars.push(MapCharEntry {
+        char_id: -971,
+        clan_id: -1,
+        name: "Boss B".into(),
+        hp: 1000,
+        hp_full: 1000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    runner.tick(1350, &w.ctx(), &settings);
+    w.map_chars.clear();
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 77,
+        template_id: 557,
+        x: 112,
+        y: 200,
+        player_id: 1234,
+    });
+    runner.on_event(
+        1400,
+        &w.ctx(),
+        AutoEvent::CharDamaged {
+            attacker_id: 1234,
+            target_char_id: -971,
+            damage: 1000,
+            is_die: true,
+        },
+        &settings,
+    );
+    let own_out = runner.on_event(
+        1400,
+        &w.ctx(),
+        AutoEvent::MapCharGone { char_id: -971 },
+        &settings,
+    );
+    let st_b = own_out.san_boss_stats.unwrap();
+    assert_eq!(st_b.killed_count, 1);
+    assert_eq!(st_b.ks_count, 1);
+    assert!(st_b.state_label.to_lowercase().contains("nhặt đồ"));
+    // Hoàn tất nhặt đồ Boss B
+    w.item_maps.clear();
+    runner.tick(2000, &w.ctx(), &settings);
+    runner.tick(2300, &w.ctx(), &settings);
+
+    // 3. Boss C mơ hồ (-6 về không kèm -60), sau đó server báo "Không thể nhặt vật phẩm của người khác" -> chuyển sang KS
+    runner.tick(2400, &w.ctx(), &settings); // DelayNextBoss -> ScanBoss
+    runner.tick(2410, &w.ctx(), &settings); // ScanBoss -> WaitBossList
+    let top_c = boss_top("Boss", vec![alive_entry(0, 3, "Boss C")]);
+    runner.on_event(2450, &w.ctx(), AutoEvent::TopList(&top_c), &settings);
+    w.map_id = 52;
+    w.zone_id = 1;
+    w.map_chars.push(MapCharEntry {
+        char_id: -972,
+        clan_id: -1,
+        name: "Boss C".into(),
+        hp: 1000,
+        hp_full: 1000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    runner.tick(2500, &w.ctx(), &settings);
+    w.map_chars.clear();
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 88,
+        template_id: 557,
+        x: 112,
+        y: 200,
+        player_id: -1,
+    });
+    runner.on_event(
+        2550,
+        &w.ctx(),
+        AutoEvent::MapCharGone { char_id: -972 },
+        &settings,
+    );
+    assert_eq!(boss_stats(&runner, 2550, &w).killed_count, 2);
+    // Thử nhặt item 88 rồi bị từ chối "người khác"
+    let pick_c = runner.tick(2600, &w.ctx(), &settings);
+    assert!(pick_c.packets.iter().any(|p| p.cmd == -20));
+    runner.on_event(
+        2650,
+        &w.ctx(),
+        AutoEvent::Info("Không thể nhặt vật phẩm của người khác"),
+        &settings,
+    );
+    let st_c = boss_stats(&runner, 2650, &w);
+    assert_eq!(st_c.killed_count, 1);
+    assert_eq!(st_c.ks_count, 2);
 }

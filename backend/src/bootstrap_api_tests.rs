@@ -126,7 +126,13 @@ async fn trade_two_way_and_bootstrap_configs_persist_in_vault_and_enforce_mutual
 async fn trade_restores_pending_checkpoint_and_requires_durable_stop() {
     let (state, dir) = setup().await;
     let (setup_token, setup_csrf) = identity(&state).await;
-    assert_eq!(call(&state, Method::POST, "/api/accounts", Some((&setup_token, &setup_csrf)), Some(account("anchor")), "https://frontend.example").await.0, StatusCode::OK);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_eq!(call(&state, Method::PUT, "/api/servers/MOCK", Some((&setup_token, &setup_csrf)),
+        Some(json!({"host":"127.0.0.1","port":port})), "https://frontend.example").await.0, StatusCode::OK);
+    let mut anchor = account("anchor");
+    anchor["server"] = json!("MOCK");
+    assert_eq!(call(&state, Method::POST, "/api/accounts", Some((&setup_token, &setup_csrf)), Some(anchor), "https://frontend.example").await.0, StatusCode::OK);
     let mut stored = state.vault.load().unwrap();
     // Simulate a crash after recording intent but before confirming the second turn.
     let checkpoint = json!({

@@ -178,6 +178,7 @@ fn full_summon_and_khi_van_wish_flow_across_panels_a_and_b() {
     bag[0].as_mut().unwrap().quantity = 2;
     let out6 = runner.tick(1_500, &ctx(&bag, 7, &[]));
     assert!(!out6.stopped);
+    assert_eq!(out6.rong_than_stats.as_ref().unwrap().success_count, 1);
     let completed = out6.dragon_wish_completed.expect("wish should complete");
     assert_eq!(completed.success_count, 1);
     assert_eq!(completed.wish_label, "+20 Khí Vận");
@@ -420,7 +421,8 @@ fn spam_keeps_firing_every_100ms_without_server_info_and_honors_menu_timeout() {
     runner.prepare_dragon_sleep();
     let s1 = runner.tick(1_000, &ctx(&bag, 7, &[]));
     assert_eq!(s1.packets.len(), 1);
-    assert_eq!(s1.rong_than_stats.as_ref().unwrap().spam_count, 1);
+    assert!(s1.rong_than_stats.is_none());
+    assert_eq!(runner.telemetry().spam_count, 1);
 
     let summon_menu = NpcMenuPacket {
         npc_id: 5,
@@ -440,7 +442,8 @@ fn spam_keeps_firing_every_100ms_without_server_info_and_honors_menu_timeout() {
     assert_eq!(s2.packets.len(), 2);
     assert_eq!(s2.packets[0].cmd, -43);
     assert_eq!(s2.packets[1], nro_protocol::build_confirm_menu(5, 1));
-    assert_eq!(s2.rong_than_stats.as_ref().unwrap().spam_count, 2);
+    assert!(s2.rong_than_stats.is_none());
+    assert_eq!(runner.telemetry().spam_count, 2);
 
     // Server echoes summon_menu from the pipelined NR 1s -> suppressed (no duplicate confirm_menu!)
     let echo_suppressed = runner.on_event(1_115, &ctx(&bag, 7, &[]), AutoEvent::Menu(&summon_menu));

@@ -60,7 +60,6 @@ pub(super) async fn import_accounts(
         for id in &replaced {
             next.auto_restart_intents.remove(id);
         }
-        next.promote_auto_restart_policies();
         save(&state, &next).await?;
         for id in &replaced {
             world.auto_restart_dispatched.remove(id);
