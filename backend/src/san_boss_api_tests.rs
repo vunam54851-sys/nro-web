@@ -13,6 +13,7 @@ async fn san_boss_bootstrap_settings_and_validation() {
     assert!(supported.iter().any(|v| v == "AutoSanBoss"));
     assert_eq!(boot["defaults"]["auto_san_boss"]["use_detector_normal"], true);
     assert_eq!(boot["defaults"]["auto_san_boss"]["boss_damage_timeout_sec"], 5);
+    assert_eq!(boot["defaults"]["auto_san_boss"]["fight_until_boss_dead"], false);
     assert_eq!(boot["defaults"]["auto_san_boss"]["auto_attack_ak"], false);
     assert_eq!(boot["defaults"]["auto_san_boss"]["attack_after_pk_delay_ms"], 0);
     assert_eq!(boot["defaults"]["auto_san_boss"]["pause_on_early_attack_penalty"], true);
@@ -34,7 +35,8 @@ async fn san_boss_bootstrap_settings_and_validation() {
     cfg.auto_san_boss.use_detector_normal = true;
     cfg.auto_san_boss.use_detector_vip = true;
     cfg.auto_san_boss.delay_switch_boss_ms = 800;
-    cfg.auto_san_boss.boss_damage_timeout_sec = 9;
+    cfg.auto_san_boss.boss_damage_timeout_sec = 99_999;
+    cfg.auto_san_boss.fight_until_boss_dead = true;
     cfg.auto_san_boss.home_rescan_delay_ms = 1200;
     cfg.auto_san_boss.eat_pean_percent = 65;
     cfg.auto_san_boss.tan_sat_nguoi = true;
@@ -65,6 +67,8 @@ async fn san_boss_bootstrap_settings_and_validation() {
     assert_eq!(saved.auto_san_boss.selected_bosses_normal, vec!["Fide Đại Đế"]);
     assert_eq!(saved.auto_san_boss.selected_bosses_vip, vec!["Xen Bọ Hung"]);
     assert_eq!(saved.auto_san_boss.selected_skill_ids, vec![0, 4]);
+    assert_eq!(saved.auto_san_boss.boss_damage_timeout_sec, 99_999);
+    assert!(saved.auto_san_boss.fight_until_boss_dead);
     assert!(!saved.auto_san_boss.fast_hunt_mode);
 
     let mut world_json = Value::Null;
@@ -90,6 +94,14 @@ async fn san_boss_bootstrap_settings_and_validation() {
     assert_eq!(world_json["accounts"][0]["san_boss_killed"], 0);
     assert_eq!(world_json["accounts"][0]["san_boss_ks"], 0);
     assert_eq!(world_json["accounts"][0]["san_boss_skipped"], 0);
+    assert_eq!(
+        world_json["detail"]["settings"]["auto_san_boss"]["boss_damage_timeout_sec"],
+        99_999
+    );
+    assert_eq!(
+        world_json["detail"]["settings"]["auto_san_boss"]["fight_until_boss_dead"],
+        true
+    );
     assert_eq!(
         world_json["detail"]["settings"]["auto_san_boss"]["attack_after_pk_delay_ms"],
         250
@@ -123,6 +135,10 @@ async fn san_boss_bootstrap_settings_and_validation() {
     let mut bad_timeout = ToolSettings::default();
     bad_timeout.auto_san_boss.boss_damage_timeout_sec = 0;
     assert!(validate_settings(&bad_timeout).is_err());
+
+    let mut bad_timeout_high = ToolSettings::default();
+    bad_timeout_high.auto_san_boss.boss_damage_timeout_sec = 1_000_000;
+    assert!(validate_settings(&bad_timeout_high).is_err());
 
     let mut bad_lead = ToolSettings::default();
     bad_lead.auto_san_boss.boss_teleport_lead_ms = 20_000;

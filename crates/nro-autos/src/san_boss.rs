@@ -45,6 +45,7 @@ const PHAP_TAC_MAX_RUBY_ROUNDS: u8 = 3;
 const WAIT_BOSS_LIST_TIMEOUT_MS: u64 = 3000;
 const WAIT_ARRIVE_TIMEOUT_MS: u64 = 4500;
 const FIGHT_NO_DAMAGE_EXTRA_MS: u64 = 8000;
+const MAX_BOSS_DAMAGE_TIMEOUT_SEC: i32 = 999_999;
 const PRE_PK_WAIT_TIMEOUT_MS: u64 = 22_000;
 const LOOT_DROP_GRACE_MS: u64 = 500;
 const LOOT_MOVE_SETTLE_MS: u64 = 70;
@@ -463,7 +464,10 @@ impl SanBossRunner {
             active_skip_count,
             active_boss_name: self.active_boss_name.clone(),
             damage_elapsed_ms,
-            damage_timeout_sec: self.cfg.boss_damage_timeout_sec.clamp(1, 120),
+            damage_timeout_sec: self
+                .cfg
+                .boss_damage_timeout_sec
+                .clamp(1, MAX_BOSS_DAMAGE_TIMEOUT_SEC),
             state_label: self.status_text.clone(),
             boss_queue: boss_queue.into_iter().map(|(_, e)| e).collect(),
             phap_tac_types_owned,
@@ -920,42 +924,48 @@ impl SanBossRunner {
                 self.force_close_range = true;
             }
 
-            let timeout_ms = (self.cfg.boss_damage_timeout_sec.clamp(1, 120) as u64) * 1000;
-            if let Some(started) = self.damage_started_at {
-                if now.saturating_sub(started) >= timeout_ms {
+            if !self.cfg.fight_until_boss_dead {
+                let timeout_ms = (self
+                    .cfg
+                    .boss_damage_timeout_sec
+                    .clamp(1, MAX_BOSS_DAMAGE_TIMEOUT_SEC) as u64)
+                    * 1000;
+                if let Some(started) = self.damage_started_at {
+                    if now.saturating_sub(started) >= timeout_ms {
+                        self.skipped_count += 1;
+                        if !self.active_boss_key.is_empty() {
+                            self.skip_cooldown_until
+                                .insert(self.active_boss_key.clone(), now + SKIP_BOSS_COOLDOWN_MS);
+                        }
+                        self.push_log(format!(
+                            "Bỏ qua {bname} (quá {}s chưa hạ, Tổng bỏ qua: {}).",
+                            self.cfg.boss_damage_timeout_sec, self.skipped_count
+                        ));
+                        self.state = SanBossState::DelayNextBoss;
+                        self.state_entered_at = now;
+                        self.status_text = format!(
+                            "Quá {}s -> Chuyển boss khác",
+                            self.cfg.boss_damage_timeout_sec
+                        );
+                        return self.output(now, std::mem::take(packets));
+                    }
+                } else if now.saturating_sub(self.state_entered_at)
+                    >= timeout_ms + FIGHT_NO_DAMAGE_EXTRA_MS
+                {
                     self.skipped_count += 1;
                     if !self.active_boss_key.is_empty() {
                         self.skip_cooldown_until
                             .insert(self.active_boss_key.clone(), now + SKIP_BOSS_COOLDOWN_MS);
                     }
                     self.push_log(format!(
-                        "Bỏ qua {bname} (quá {}s chưa hạ, Tổng bỏ qua: {}).",
-                        self.cfg.boss_damage_timeout_sec, self.skipped_count
+                        "Bỏ qua {} (không thể gây dame, Tổng bỏ qua: {}).",
+                        self.active_boss_name, self.skipped_count
                     ));
                     self.state = SanBossState::DelayNextBoss;
                     self.state_entered_at = now;
-                    self.status_text = format!(
-                        "Quá {}s -> Chuyển boss khác",
-                        self.cfg.boss_damage_timeout_sec
-                    );
+                    self.status_text = "Không thể gây dame -> Chuyển boss".to_string();
                     return self.output(now, std::mem::take(packets));
                 }
-            } else if now.saturating_sub(self.state_entered_at)
-                >= timeout_ms + FIGHT_NO_DAMAGE_EXTRA_MS
-            {
-                self.skipped_count += 1;
-                if !self.active_boss_key.is_empty() {
-                    self.skip_cooldown_until
-                        .insert(self.active_boss_key.clone(), now + SKIP_BOSS_COOLDOWN_MS);
-                }
-                self.push_log(format!(
-                    "Bỏ qua {} (không thể gây dame, Tổng bỏ qua: {}).",
-                    self.active_boss_name, self.skipped_count
-                ));
-                self.state = SanBossState::DelayNextBoss;
-                self.state_entered_at = now;
-                self.status_text = "Không thể gây dame -> Chuyển boss".to_string();
-                return self.output(now, std::mem::take(packets));
             }
 
             let attacked = if !self.cfg.fast_hunt_mode {
@@ -982,10 +992,14 @@ impl SanBossRunner {
             }
             if let Some(started) = self.damage_started_at {
                 let sec = now.saturating_sub(started) as f64 / 1000.0;
-                self.status_text = format!(
-                    "Đánh {bname} ({sec:.1}/{}s)",
-                    self.cfg.boss_damage_timeout_sec
-                );
+                if self.cfg.fight_until_boss_dead {
+                    self.status_text = format!("Đánh {bname} ({sec:.1}s · tới chết)");
+                } else {
+                    self.status_text = format!(
+                        "Đánh {bname} ({sec:.1}/{}s)",
+                        self.cfg.boss_damage_timeout_sec
+                    );
+                }
             } else if boss.type_pk != 5 {
                 self.status_text = format!("AK đánh sớm {bname} (chờ nhận dame)...");
             } else {

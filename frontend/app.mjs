@@ -1260,10 +1260,10 @@ function updateSanBossLiveSections(detail,cfg){
   const killedNum=Number(stats.killed_count||0),ksNum=Number(stats.ks_count||0),totalEnc=killedNum+ksNum;
   const killedEl=$('sb-killed');if(killedEl)killedEl.textContent=`Đã hạ (của mình): ${fmt(killedNum)}${totalEnc>0?` (${Math.round(killedNum*100/totalEnc)}%)`:''}`;
   const ksEl=$('sb-ks');if(ksEl)ksEl.textContent=fmt(ksNum);
-  const skippedEl=$('sb-skipped');if(skippedEl)skippedEl.textContent=`${fmt(stats.skipped_count)} (>${cfg.boss_damage_timeout_sec}s)`;
+  const skippedEl=$('sb-skipped');if(skippedEl)skippedEl.textContent=cfg.fight_until_boss_dead?`${fmt(stats.skipped_count)} (tắt bỏ qua)`:`${fmt(stats.skipped_count)} (>${cfg.boss_damage_timeout_sec}s)`;
   const activeSkipEl=$('sb-active-skip');if(activeSkipEl)activeSkipEl.textContent=fmt(stats.active_skip_count);
   const targetEl=$('sb-target');if(targetEl)targetEl.textContent=stats.active_boss_name||'Chưa có';
-  const dmgEl=$('sb-damage-time');if(dmgEl)dmgEl.textContent=stats.damage_elapsed_ms>0?`${(stats.damage_elapsed_ms/1000).toFixed(1)}s / ${cfg.boss_damage_timeout_sec}s`:'—';
+  const dmgEl=$('sb-damage-time');if(dmgEl)dmgEl.textContent=stats.damage_elapsed_ms>0?(cfg.fight_until_boss_dead?`${(stats.damage_elapsed_ms/1000).toFixed(1)}s (tới chết)`:`${(stats.damage_elapsed_ms/1000).toFixed(1)}s / ${cfg.boss_damage_timeout_sec}s`):'—';
   const cntN=bagItemCount(detail,ITEM_BOSS_DETECTOR_NORMAL),cntV=bagItemCount(detail,ITEM_BOSS_DETECTOR_VIP);
   const detN=$('sb-det-normal'),detV=$('sb-det-vip');
   if(detN)detN.textContent=cntN>0?`Có (${fmt(cntN)})`:'Hết';
@@ -1360,6 +1360,7 @@ function renderSanBoss(force=false){
     input.addEventListener('input',sync);input.addEventListener('change',sync);
     return E('label',{class:'field'},E('span',{},label),input);
   };
+  if(cfg.fight_until_boss_dead===undefined)cfg.fight_until_boss_dead=false;
   if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=false;
   if(cfg.attack_after_pk_delay_ms===undefined)cfg.attack_after_pk_delay_ms=0;
   if(cfg.pause_on_early_attack_penalty===undefined)cfg.pause_on_early_attack_penalty=true;
@@ -1370,17 +1371,31 @@ function renderSanBoss(force=false){
   if(cfg.linh_hoi_discard_types_count===undefined)cfg.linh_hoi_discard_types_count=3;
   if(cfg.linh_hoi_min_keep_per_item===undefined)cfg.linh_hoi_min_keep_per_item=2;
   if(cfg.linh_hoi_ruby_box_use_qty===undefined)cfg.linh_hoi_ruby_box_use_qty=25000;
+  const timeoutField=sbNum('boss_damage_timeout_sec','Quá dame (giây)',1,999999);
+  const timeoutInput=timeoutField.querySelector('input');
+  timeoutInput.disabled=Boolean(cfg.fight_until_boss_dead);
+  const fightUntilDeadCheck=E('input',{type:'checkbox',checked:Boolean(cfg.fight_until_boss_dead),onChange:e=>{
+    cfg.fight_until_boss_dead=e.target.checked;
+    if(e.target.checked && !timeoutInput.checkValidity()){
+      timeoutInput.value=cfg.boss_damage_timeout_sec;
+      timeoutInput.setCustomValidity('');
+    }
+    timeoutInput.disabled=e.target.checked;
+    markSanBossDirty();
+    updateSanBossLiveSections(detail,cfg);
+  }});
   configCol.append(
     E('div',{class:'sanboss-check-grid'},sbBool('use_detector_normal','Dùng máy dò Boss thường (1296)'),sbBool('use_detector_vip','Dùng máy dò Boss VIP (1728)')),
     E('div',{class:'sanboss-num-grid'},
       sbNum('delay_switch_boss_ms','Delay đổi boss (ms)',50,30000),
-      sbNum('boss_damage_timeout_sec','Quá dame (giây)',1,120),
+      timeoutField,
       sbNum('boss_teleport_lead_ms','Bay trước hết 15s (ms)',0,15000),
       sbNum('attack_after_pk_delay_ms','Delay sau mở PK (ms)',0,5000),
       sbNum('early_attack_penalty_wait_ms','Chờ phạt đánh sớm (ms)',500,30000),
       sbNum('home_rescan_delay_ms','Quét lại tại nhà (ms)',200,60000),
       sbNum('eat_pean_percent','Ăn đậu HP/KI (%)',5,95)),
     E('div',{class:'sanboss-check-grid'},
+      E('label',{class:'field checkbox'},fightUntilDeadCheck,E('span',{},'Đánh đến khi boss chết mới chuyển')),
       sbBool('auto_attack_ak','Đánh sớm trước khi mở PK (AK cũ)'),
       sbBool('pause_on_early_attack_penalty','Tự ngừng đánh khi bị báo đánh sớm'),
       sbBool('fast_hunt_mode','Cơ chế săn boss mới (tối ưu tốc độ)'),

@@ -990,7 +990,7 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     if !(50..=30_000).contains(&sb.delay_switch_boss_ms) {
         return Err(bad("Invalid setting: auto_san_boss.delay_switch_boss_ms"));
     }
-    if !(1..=120).contains(&sb.boss_damage_timeout_sec) {
+    if !(1..=999_999).contains(&sb.boss_damage_timeout_sec) {
         return Err(bad(
             "Invalid setting: auto_san_boss.boss_damage_timeout_sec",
         ));

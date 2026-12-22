@@ -2182,3 +2182,124 @@ fn kill_attribution_separates_own_kills_from_ks_and_skips_loot_on_confirmed_ks()
     assert_eq!(st_c.killed_count, 1);
     assert_eq!(st_c.ks_count, 2);
 }
+
+#[test]
+fn fight_until_boss_dead_and_large_damage_timeout_do_not_skip_prematurely() {
+    // Case A: fight_until_boss_dead = true, boss_damage_timeout_sec = 2
+    let mut settings_a = ToolSettings::default();
+    settings_a.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Ben".into()],
+        selected_skill_ids: vec![0],
+        boss_damage_timeout_sec: 2,
+        fight_until_boss_dead: true,
+        auto_pick: false,
+        ..Default::default()
+    };
+    let mut runner_a = AutoRunner::new(AutoKind::AutoSanBoss, &settings_a).unwrap();
+    let mut w_a = BossWorld::new();
+    w_a.skills[0].cool_down = 100;
+
+    runner_a.tick(1000, &w_a.ctx(), &settings_a);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Boss Ben")]);
+    runner_a.on_event(1050, &w_a.ctx(), AutoEvent::TopList(&top), &settings_a);
+    w_a.map_id = 41;
+    w_a.zone_id = 1;
+    w_a.map_chars.push(MapCharEntry {
+        char_id: -980,
+        clan_id: -1,
+        name: "Boss Ben".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // Chưa gây dame, chờ quá 600s -> KHÔNG skip
+    let first_no_dmg = runner_a.tick(1100, &w_a.ctx(), &settings_a);
+    assert!(first_no_dmg.packets.iter().any(|p| p.cmd == -60));
+    let late_out = runner_a.tick(650_000, &w_a.ctx(), &settings_a);
+    assert!(late_out.packets.iter().any(|p| p.cmd == -60));
+    let st_late = boss_stats(&runner_a, 650_000, &w_a);
+    assert_eq!(st_late.skipped_count, 0);
+    assert!(
+        st_late.state_label.contains("tới chết"),
+        "expected tới chết in state_label, got {}",
+        st_late.state_label
+    );
+
+    // Đã hạ boss bằng đòn của mình -> killed_count == 1
+    w_a.map_chars.clear();
+    runner_a.on_event(
+        650_100,
+        &w_a.ctx(),
+        AutoEvent::CharDamaged {
+            attacker_id: 1234,
+            target_char_id: -980,
+            damage: 1_000_000,
+            is_die: true,
+        },
+        &settings_a,
+    );
+    let dead_out = runner_a.on_event(
+        650_100,
+        &w_a.ctx(),
+        AutoEvent::MapCharGone { char_id: -980 },
+        &settings_a,
+    );
+    let st_dead = dead_out.san_boss_stats.unwrap();
+    assert_eq!(st_dead.killed_count, 1);
+    assert_eq!(st_dead.skipped_count, 0);
+
+    // Case B: fight_until_boss_dead = false, boss_damage_timeout_sec = 99_999
+    let mut settings_b = ToolSettings::default();
+    settings_b.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Lon".into()],
+        selected_skill_ids: vec![0],
+        boss_damage_timeout_sec: 99_999,
+        fight_until_boss_dead: false,
+        auto_pick: false,
+        ..Default::default()
+    };
+    let mut runner_b = AutoRunner::new(AutoKind::AutoSanBoss, &settings_b).unwrap();
+    let mut w_b = BossWorld::new();
+    w_b.skills[0].cool_down = 100;
+
+    runner_b.tick(1000, &w_b.ctx(), &settings_b);
+    let top_b = boss_top("Boss", vec![alive_entry(0, 1, "Boss Lon")]);
+    runner_b.on_event(1050, &w_b.ctx(), AutoEvent::TopList(&top_b), &settings_b);
+    w_b.map_id = 41;
+    w_b.zone_id = 1;
+    w_b.map_chars.push(MapCharEntry {
+        char_id: -981,
+        clan_id: -1,
+        name: "Boss Lon".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    let start_b = runner_b.tick(1100, &w_b.ctx(), &settings_b);
+    assert!(start_b.packets.iter().any(|p| p.cmd == -60));
+    assert_eq!(boss_stats(&runner_b, 1100, &w_b).damage_timeout_sec, 99_999);
+
+    // Ở mốc 200s (vượt giới hạn 120s cũ) -> KHÔNG được skip
+    let mid_b = runner_b.tick(201_100, &w_b.ctx(), &settings_b);
+    assert!(mid_b.packets.iter().any(|p| p.cmd == -60));
+    assert_eq!(boss_stats(&runner_b, 201_100, &w_b).skipped_count, 0);
+
+    // Khi đủ 99_999s -> skip đúng hẹn
+    runner_b.tick(1100 + 99_999_000, &w_b.ctx(), &settings_b);
+    assert_eq!(
+        boss_stats(&runner_b, 1100 + 99_999_000, &w_b).skipped_count,
+        1
+    );
+}
