@@ -1361,6 +1361,7 @@ function renderSanBoss(force=false){
     return E('label',{class:'field'},E('span',{},label),input);
   };
   if(cfg.fight_until_boss_dead===undefined)cfg.fight_until_boss_dead=false;
+  if(cfg.pick_while_fighting===undefined)cfg.pick_while_fighting=false;
   if(cfg.auto_attack_ak===undefined)cfg.auto_attack_ak=false;
   if(cfg.attack_after_pk_delay_ms===undefined)cfg.attack_after_pk_delay_ms=0;
   if(cfg.pause_on_early_attack_penalty===undefined)cfg.pause_on_early_attack_penalty=true;
@@ -1400,6 +1401,7 @@ function renderSanBoss(force=false){
       sbBool('pause_on_early_attack_penalty','Tự ngừng đánh khi bị báo đánh sớm'),
       sbBool('fast_hunt_mode','Cơ chế săn boss mới (tối ưu tốc độ)'),
       sbBool('auto_pick','Nhặt đồ boss rơi'),
+      sbBool('pick_while_fighting','Vừa đánh vừa nhặt đồ (nhặt nhanh)'),
       sbBool('verify_loot_pickup','Xác minh nhặt sạch đồ'),
       sbBool('auto_eat_pean','Ăn đậu & thu hoạch đậu'),
       sbBool('tan_sat_nguoi','Tàn sát người trong map'),

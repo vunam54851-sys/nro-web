@@ -3,7 +3,7 @@
 //! chọn skill thủ công hoặc tự động, ăn đậu, nhặt đồ có xác minh, tàn sát người,
 //! tự về nhà khi hết boss, phát hiện kẹt để `AutoRecovery` reconnect.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use nro_protocol::{
     build_attack_players, build_capsule_select, build_char_move, build_confirm_menu,
@@ -53,6 +53,10 @@ const LOOT_ACK_TIMEOUT_MS: u64 = 400;
 const LOOT_FINAL_VERIFY_MS: u64 = 250;
 const LOOT_TOTAL_TIMEOUT_MS: u64 = 15_000;
 const MAX_PICK_ATTEMPTS: u8 = 8;
+const COMBAT_PICK_RANGE: i32 = 40;
+const COMBAT_PICK_ITEM_RETRY_MS: u64 = 250;
+const MAX_COMBAT_PICK_ATTEMPTS: u8 = 4;
+const COMBAT_PICK_BURST_CAP: usize = 3;
 const SKIP_BOSS_COOLDOWN_MS: u64 = 45_000;
 const ARRIVE_SKIP_COOLDOWN_MS: u64 = 15_000;
 const MAX_CAPSULE_RETRIES: u8 = 3;
@@ -176,6 +180,9 @@ pub struct SanBossRunner {
     loot_clear_verified_since: Option<u64>,
     last_pick_at: u64,
     rejected_loot_ids: HashSet<i16>,
+    combat_pick_attempts: HashMap<i16, (u8, u64)>,
+    combat_rejected_loot_ids: HashSet<i16>,
+    combat_pick_recent_queue: VecDeque<i16>,
 
     phap_tac_xmap: XmapNavigator,
     phap_tac_progress_pct: Option<u8>,
@@ -264,6 +271,9 @@ impl SanBossRunner {
             loot_clear_verified_since: None,
             last_pick_at: 0,
             rejected_loot_ids: HashSet::new(),
+            combat_pick_attempts: HashMap::new(),
+            combat_rejected_loot_ids: HashSet::new(),
+            combat_pick_recent_queue: VecDeque::new(),
             phap_tac_xmap: XmapNavigator::new(PHAP_TAC_MAP_ID),
             phap_tac_progress_pct: None,
             phap_tac_done_count: 0,
@@ -362,6 +372,9 @@ impl SanBossRunner {
     pub fn on_map_changed(&mut self) {
         self.has_map_changed_since_tp = true;
         self.selected_skill_template = None;
+        self.combat_pick_attempts.clear();
+        self.combat_rejected_loot_ids.clear();
+        self.combat_pick_recent_queue.clear();
     }
 
     pub fn on_map_id_changed(&mut self, new_map_id: u8) {
@@ -382,6 +395,9 @@ impl SanBossRunner {
         self.tentative_kill_counted_as_me = false;
         self.loot_picked_any_by_me = false;
         self.loot_other_owner_rejected = false;
+        self.combat_pick_attempts.clear();
+        self.combat_rejected_loot_ids.clear();
+        self.combat_pick_recent_queue.clear();
     }
 
     fn clear_active_target(&mut self) {
@@ -796,6 +812,7 @@ impl SanBossRunner {
                 } else {
                     self.status_text = format!("Đang đánh: {name}");
                 }
+                self.try_fast_pick_while_fighting(now, ctx, Some(&boss), packets);
                 self.push_log(format!("Đã tới map {} khu {} — đánh {name}.", ctx.map_id, ctx.zone_id));
                 return self.output(now, std::mem::take(packets));
             }
@@ -861,6 +878,7 @@ impl SanBossRunner {
                     ));
                 } else {
                     self.pre_pk_position(now, ctx, &boss, packets);
+                    self.try_fast_pick_while_fighting(now, ctx, Some(&boss), packets);
                     let rem_sec = until.saturating_sub(now) as f64 / 1000.0;
                     self.status_text = format!("Ngừng đánh phạt sớm (còn {rem_sec:.1}s): {bname}");
                     return self.output(now, std::mem::take(packets));
@@ -887,6 +905,7 @@ impl SanBossRunner {
                         return self.output(now, std::mem::take(packets));
                     }
                     self.pre_pk_position(now, ctx, &boss, packets);
+                    self.try_fast_pick_while_fighting(now, ctx, Some(&boss), packets);
                     self.status_text = format!("Chờ mở PK (đã áp sát): {bname}...");
                     return self.output(now, std::mem::take(packets));
                 }
@@ -901,6 +920,7 @@ impl SanBossRunner {
                         let elapsed = now.saturating_sub(unlocked);
                         if elapsed < pk_delay {
                             self.pre_pk_position(now, ctx, &boss, packets);
+                            self.try_fast_pick_while_fighting(now, ctx, Some(&boss), packets);
                             self.status_text = format!(
                                 "Chờ sau mở PK ({}ms): {bname}...",
                                 pk_delay - elapsed
@@ -990,6 +1010,7 @@ impl SanBossRunner {
                     }
                 }
             }
+            self.try_fast_pick_while_fighting(now, ctx, Some(&boss), packets);
             if let Some(started) = self.damage_started_at {
                 let sec = now.saturating_sub(started) as f64 / 1000.0;
                 if self.cfg.fight_until_boss_dead {
@@ -1320,6 +1341,91 @@ impl SanBossRunner {
         }
     }
 
+    fn try_fast_pick_while_fighting(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        boss: Option<&MapCharEntry>,
+        packets: &mut Vec<Message>,
+    ) -> usize {
+        if !self.cfg.pick_while_fighting || ctx.item_maps.is_empty() {
+            return 0;
+        }
+        let (mut cur_x, mut cur_y) = effective_pos_after_packets(ctx.x, ctx.y, packets);
+        let mut candidates: Vec<&MapItemEntry> = ctx
+            .item_maps
+            .iter()
+            .filter(|item| {
+                if item.player_id > 0 && item.player_id != ctx.char_id {
+                    return false;
+                }
+                if self.combat_rejected_loot_ids.contains(&item.item_map_id) {
+                    return false;
+                }
+                if let Some(&(attempts, last_at)) = self.combat_pick_attempts.get(&item.item_map_id)
+                {
+                    if attempts >= MAX_COMBAT_PICK_ATTEMPTS
+                        || now.saturating_sub(last_at) < COMBAT_PICK_ITEM_RETRY_MS
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        candidates.sort_by_key(|item| {
+            let dist = (item.x as i32 - cur_x as i32).abs() + (item.y as i32 - cur_y as i32).abs();
+            (dist, item.item_map_id)
+        });
+        let mut picked = 0usize;
+        let mut moved_for_loot = false;
+        for item in candidates.into_iter().take(COMBAT_PICK_BURST_CAP) {
+            if (cur_x as i32 - item.x as i32).abs() > COMBAT_PICK_RANGE
+                || (cur_y as i32 - item.y as i32).abs() > COMBAT_PICK_RANGE
+            {
+                packets.push(build_char_move(
+                    item.x,
+                    item.y,
+                    item.y < cur_y.saturating_sub(24),
+                ));
+                cur_x = item.x;
+                cur_y = item.y;
+                moved_for_loot = true;
+                self.last_move_at = now;
+            }
+            packets.push(build_pick_item(item.item_map_id));
+            let entry = self
+                .combat_pick_attempts
+                .entry(item.item_map_id)
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
+            self.combat_pick_recent_queue.push_back(item.item_map_id);
+            if self.combat_pick_recent_queue.len() > 16 {
+                self.combat_pick_recent_queue.pop_front();
+            }
+            picked += 1;
+        }
+        if moved_for_loot {
+            if let Some(b) = boss {
+                if (cur_x as i32 - b.x as i32).abs() > COMBAT_PICK_RANGE
+                    || (cur_y as i32 - b.y as i32).abs() > COMBAT_PICK_RANGE
+                {
+                    packets.push(build_char_move(
+                        b.x,
+                        b.y,
+                        b.y < cur_y.saturating_sub(24),
+                    ));
+                    self.last_move_at = now;
+                }
+            }
+        }
+        picked
+    }
+
     fn tick_loot_items(
         &mut self,
         now: u64,
@@ -1643,6 +1749,21 @@ impl SanBossRunner {
                 self.tick_fight_boss(now, ctx, &mut packets)
             }
             AutoEvent::MapItemAdded { .. }
+                if self.cfg.pick_while_fighting && self.state == SanBossState::FightBoss =>
+            {
+                let mut packets = Vec::new();
+                let boss = find_target_boss_in_map(
+                    ctx,
+                    self.active_boss_char_id,
+                    &self.active_boss_name,
+                    true,
+                    self.cfg.skip_hao_tai,
+                )
+                .cloned();
+                self.try_fast_pick_while_fighting(now, ctx, boss.as_ref(), &mut packets);
+                self.output(now, packets)
+            }
+            AutoEvent::MapItemAdded { .. }
                 if self.cfg.fast_hunt_mode && self.state == SanBossState::LootItems =>
             {
                 let mut packets = Vec::new();
@@ -1889,6 +2010,9 @@ impl SanBossRunner {
         item_map_id: i16,
         by_me: bool,
     ) -> AutoTickOutput {
+        self.combat_pick_attempts.remove(&item_map_id);
+        self.combat_rejected_loot_ids.remove(&item_map_id);
+        self.combat_pick_recent_queue.retain(|&id| id != item_map_id);
         if by_me && self.state == SanBossState::LootItems {
             self.loot_picked_any_by_me = true;
         }
@@ -2000,6 +2124,23 @@ impl SanBossRunner {
             self.state = SanBossState::DelayNextBoss;
             self.state_entered_at = now;
             self.status_text = "Không thể tới boss -> Đổi boss...".to_string();
+        } else if self.state == SanBossState::FightBoss
+            && self.cfg.pick_while_fighting
+            && is_pick_rejected_info(&lower)
+        {
+            if !lower.contains("hành trang") && !lower.contains("hanh trang") {
+                let target_idx = self
+                    .combat_pick_recent_queue
+                    .iter()
+                    .position(|id| ctx.item_maps.iter().any(|it| it.item_map_id == *id));
+                let rejected_id = match target_idx {
+                    Some(idx) => self.combat_pick_recent_queue.remove(idx),
+                    None => self.combat_pick_recent_queue.pop_front(),
+                };
+                if let Some(id) = rejected_id {
+                    self.combat_rejected_loot_ids.insert(id);
+                }
+            }
         } else if self.state == SanBossState::LootItems
             && self.cfg.verify_loot_pickup
             && is_pick_rejected_info(&lower)
@@ -2942,6 +3083,18 @@ pub fn server_info_mentions_hao_tai_spawn(text: &str) -> bool {
     }
     let f = fold_vietnamese_ascii(text);
     f.contains("xuat hien") && f.contains("hao tai")
+}
+
+fn effective_pos_after_packets(x: i16, y: i16, packets: &[Message]) -> (i16, i16) {
+    for pkt in packets.iter().rev() {
+        if pkt.cmd == -7 {
+            let mut r = pkt.reader();
+            if let (Ok(_), Ok(nx), Ok(ny)) = (r.read_i8(), r.read_i16(), r.read_i16()) {
+                return (nx, ny);
+            }
+        }
+    }
+    (x, y)
 }
 
 fn queue_key(is_vip: bool, norm_name: &str) -> String {

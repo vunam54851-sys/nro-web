@@ -2613,7 +2613,8 @@ fn dispatch_san_boss_event(
     let always_dispatch = matches!(
         event,
         AutoEvent::CharDamaged { .. } | AutoEvent::ChatMap { .. }
-    );
+    ) || (matches!(event, AutoEvent::MapItemAdded { .. })
+        && snap.settings.auto_san_boss.pick_while_fighting);
     if *active_auto != AutoKind::AutoSanBoss
         || (!always_dispatch && !snap.settings.auto_san_boss.fast_hunt_mode)
         || !session_ready(snap)

@@ -2303,3 +2303,195 @@ fn fight_until_boss_dead_and_large_damage_timeout_do_not_skip_prematurely() {
         1
     );
 }
+
+#[test]
+fn pick_while_fighting_instantly_loots_bursts_returns_to_boss_and_ignores_others() {
+    let read_move = |m: &nro_protocol::Message| -> (i16, i16) {
+        assert_eq!(m.cmd, -7);
+        let mut r = m.reader();
+        let _fly = r.read_i8().unwrap();
+        (r.read_i16().unwrap(), r.read_i16().unwrap())
+    };
+    let read_pick = |m: &nro_protocol::Message| -> i16 {
+        assert_eq!(m.cmd, -20);
+        m.reader().read_i16().unwrap()
+    };
+
+    // 1. Khi pick_while_fighting = false -> KHÔNG gửi -20 trong lúc đánh boss (kể cả MapItemAdded)
+    let mut off_settings = ToolSettings::default();
+    off_settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Loot".into()],
+        selected_skill_ids: vec![0],
+        auto_pick: true,
+        pick_while_fighting: false,
+        ..Default::default()
+    };
+    let mut off_runner = AutoRunner::new(AutoKind::AutoSanBoss, &off_settings).unwrap();
+    let mut w_off = BossWorld::new();
+    w_off.skills[0].cool_down = 100;
+    off_runner.tick(1000, &w_off.ctx(), &off_settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Boss Loot")]);
+    off_runner.on_event(1050, &w_off.ctx(), AutoEvent::TopList(&top), &off_settings);
+    w_off.map_id = 41;
+    w_off.zone_id = 1;
+    w_off.x = 110;
+    w_off.y = 200;
+    w_off.map_chars.push(MapCharEntry {
+        char_id: -990,
+        clan_id: -1,
+        name: "Boss Loot".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    w_off.item_maps.push(MapItemEntry {
+        item_map_id: 11,
+        template_id: 557,
+        x: 112,
+        y: 200,
+        player_id: -1,
+    });
+    let off_tick = off_runner.tick(1100, &w_off.ctx(), &off_settings);
+    assert!(off_tick.packets.iter().any(|p| p.cmd == -60));
+    assert!(off_tick.packets.iter().all(|p| p.cmd != -20));
+    let off_ev = off_runner.on_event(
+        1110,
+        &w_off.ctx(),
+        AutoEvent::MapItemAdded { item_map_id: 11 },
+        &off_settings,
+    );
+    assert!(off_ev.packets.iter().all(|p| p.cmd != -20));
+
+    // 2. Khi pick_while_fighting = true
+    let mut settings = off_settings.clone();
+    settings.auto_san_boss.pick_while_fighting = true;
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+    runner.tick(1000, &w.ctx(), &settings);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    w.map_id = 41;
+    w.zone_id = 1;
+    w.x = 110;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -990,
+        clan_id: -1,
+        name: "Boss Loot".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    // 2a. Tick đánh boss gửi cả -60 và burst -20 cho đồ tự do (-1) + đồ của mình (1234), bỏ qua đồ người khác (9999)
+    w.item_maps = vec![
+        MapItemEntry {
+            item_map_id: 21,
+            template_id: 557,
+            x: 115,
+            y: 200,
+            player_id: -1,
+        },
+        MapItemEntry {
+            item_map_id: 22,
+            template_id: 558,
+            x: 120,
+            y: 200,
+            player_id: 1234,
+        },
+        MapItemEntry {
+            item_map_id: 23,
+            template_id: 559,
+            x: 112,
+            y: 200,
+            player_id: 9999,
+        },
+    ];
+    let combat_out = runner.tick(1100, &w.ctx(), &settings);
+    assert!(combat_out.packets.iter().any(|p| p.cmd == -60));
+    let picked_ids: Vec<i16> = combat_out
+        .packets
+        .iter()
+        .filter(|p| p.cmd == -20)
+        .map(read_pick)
+        .collect();
+    assert_eq!(picked_ids, vec![21, 22]);
+
+    // 2b. MapItemAdded đồ ở xa (350, 200) -> gửi ngay [move(350,200), pick(30), move(110,200)]
+    w.item_maps.clear();
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 30,
+        template_id: 560,
+        x: 350,
+        y: 200,
+        player_id: -1,
+    });
+    let far_out = runner.on_event(
+        1150,
+        &w.ctx(),
+        AutoEvent::MapItemAdded { item_map_id: 30 },
+        &settings,
+    );
+    assert_eq!(far_out.packets.len(), 3);
+    assert_eq!(read_move(&far_out.packets[0]), (350, 200));
+    assert_eq!(read_pick(&far_out.packets[1]), 30);
+    assert_eq!(read_move(&far_out.packets[2]), (110, 200));
+
+    // 2c. Server từ chối "người khác" -> blacklist item 30 trong FightBoss, KHÔNG tăng ks_count, KHÔNG nhặt lại
+    runner.on_event(
+        1200,
+        &w.ctx(),
+        AutoEvent::Info("Không thể nhặt vật phẩm của người khác"),
+        &settings,
+    );
+    let retry_out = runner.tick(1600, &w.ctx(), &settings);
+    assert!(retry_out.packets.iter().all(|p| p.cmd != -20));
+    assert_eq!(boss_stats(&runner, 1600, &w).ks_count, 0);
+
+    // 2d. Khi đang chờ mở PK (type_pk = 0, auto_attack_ak = false) vẫn nhặt nhanh ngay mà KHÔNG gửi -60
+    let mut pre_runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w_pre = BossWorld::new();
+    w_pre.skills[0].cool_down = 100;
+    pre_runner.tick(1000, &w_pre.ctx(), &settings);
+    pre_runner.on_event(1050, &w_pre.ctx(), AutoEvent::TopList(&top), &settings);
+    w_pre.map_id = 41;
+    w_pre.zone_id = 1;
+    w_pre.x = 110;
+    w_pre.y = 200;
+    w_pre.map_chars.push(MapCharEntry {
+        char_id: -990,
+        clan_id: -1,
+        name: "Boss Loot".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 0,
+        is_dead: false,
+        is_invisible: false,
+    });
+    w_pre.item_maps.push(MapItemEntry {
+        item_map_id: 41,
+        template_id: 561,
+        x: 118,
+        y: 200,
+        player_id: -1,
+    });
+    let pre_out = pre_runner.tick(1100, &w_pre.ctx(), &settings);
+    assert!(pre_out.packets.iter().all(|p| p.cmd != -60));
+    let pre_picks: Vec<i16> = pre_out
+        .packets
+        .iter()
+        .filter(|p| p.cmd == -20)
+        .map(read_pick)
+        .collect();
+    assert_eq!(pre_picks, vec![41]);
+}
