@@ -1311,3 +1311,31 @@ async fn invalid_handshake_fails_without_sending_login() {
         .is_err());
     task.await.unwrap();
 }
+
+#[test]
+fn parse_duration_ms_defaults_clamps_and_rejects_invalid() {
+    assert_eq!(
+        parse_duration_ms(None, 5, 5, 200),
+        Duration::from_millis(5)
+    );
+    assert_eq!(
+        parse_duration_ms(Some(" 25 "), 5, 5, 200),
+        Duration::from_millis(25)
+    );
+    assert_eq!(
+        parse_duration_ms(Some("1"), 5, 5, 200),
+        Duration::from_millis(5)
+    );
+    assert_eq!(
+        parse_duration_ms(Some("999"), 5, 5, 200),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        parse_duration_ms(Some("abc"), 100, 100, 2000),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        parse_duration_ms(Some("500"), 100, 100, 2000),
+        Duration::from_millis(500)
+    );
+}

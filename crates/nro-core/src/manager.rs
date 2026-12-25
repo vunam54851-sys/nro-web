@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use nro_autos::{AutoKind, ToolSettings};
+use nro_autos::{AutoKind, BossSyncBus, ToolSettings};
 use tokio::sync::{mpsc, watch};
 
 use crate::config_store::{AccountConfig, AppConfigStore, ServerEndpoint};
 use crate::state::AccountSnapshot;
-use crate::worker::spawn_account_worker_with_data_dir;
+use crate::worker::spawn_account_worker_with_data_dir_and_bus;
 
 #[derive(Debug, Clone)]
 pub enum AccountCommand {
@@ -83,6 +84,7 @@ struct WorkerHandle {
 pub struct AccountManager {
     workers: BTreeMap<String, WorkerHandle>,
     data_dir: Option<PathBuf>,
+    boss_sync_bus: Arc<BossSyncBus>,
 }
 
 impl AccountManager {
@@ -98,6 +100,7 @@ impl AccountManager {
         let mut mgr = Self {
             workers: BTreeMap::new(),
             data_dir,
+            boss_sync_bus: Arc::new(BossSyncBus::new()),
         };
         for acc in &store.accounts_file.accounts {
             mgr.add_account(acc.clone(), store);
@@ -121,13 +124,14 @@ impl AccountManager {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = watch::channel(initial_snap);
 
-        let task = spawn_account_worker_with_data_dir(
+        let task = spawn_account_worker_with_data_dir_and_bus(
             acc.clone(),
             endpoint,
             settings,
             cmd_rx,
             state_tx,
             self.data_dir.clone(),
+            self.boss_sync_bus.clone(),
         );
 
         self.remove_account(&acc.id);
@@ -171,6 +175,16 @@ impl AccountManager {
         self.workers
             .get(account_id)
             .map(|h| h.state_rx.borrow().clone())
+    }
+
+    pub fn with_snapshot<R>(
+        &self,
+        account_id: &str,
+        f: impl FnOnce(&AccountSnapshot) -> R,
+    ) -> Option<R> {
+        self.workers
+            .get(account_id)
+            .map(|h| f(&h.state_rx.borrow()))
     }
 
     #[cfg(test)]

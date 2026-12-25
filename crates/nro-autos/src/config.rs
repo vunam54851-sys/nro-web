@@ -31,6 +31,8 @@ pub struct ToolSettings {
     pub auto_phan_ra: AutoPhanRaConfig,
     pub auto_do_kiep: AutoDoKiepConfig,
     pub auto_san_boss: AutoSanBossConfig,
+    pub auto_san_qua_noel: AutoSanBossConfig,
+    pub auto_san_van_khi: AutoSanBossConfig,
     pub auto_trich_xuat: AutoTrichXuatConfig,
     pub auto_farm_quai: AutoFarmQuaiConfig,
     pub auto_rong_than: AutoRongThanConfig,
@@ -62,6 +64,8 @@ impl Default for ToolSettings {
             auto_phan_ra: AutoPhanRaConfig::default(),
             auto_do_kiep: AutoDoKiepConfig::default(),
             auto_san_boss: AutoSanBossConfig::default(),
+            auto_san_qua_noel: AutoSanBossConfig::default_noel(),
+            auto_san_van_khi: AutoSanBossConfig::default_van_khi(),
             auto_trich_xuat: AutoTrichXuatConfig::default(),
             auto_farm_quai: AutoFarmQuaiConfig::default(),
             auto_rong_than: AutoRongThanConfig::default(),
@@ -72,6 +76,14 @@ impl Default for ToolSettings {
 }
 
 impl ToolSettings {
+    pub fn san_boss_config_for(&self, kind: crate::AutoKind) -> &AutoSanBossConfig {
+        match kind {
+            crate::AutoKind::AutoSanQuaNoel => &self.auto_san_qua_noel,
+            crate::AutoKind::AutoSanVanKhi => &self.auto_san_van_khi,
+            _ => &self.auto_san_boss,
+        }
+    }
+
     /// Edit only pacing, leaving quantities, budgets, routes and stop conditions
     /// intact. Existing valid settings that are faster already stay faster.
     pub fn apply_fast_auto_delays(&mut self) {
@@ -522,6 +534,14 @@ pub struct AutoSanBossConfig {
     pub selected_bosses_normal: Vec<String>,
     pub selected_bosses_vip: Vec<String>,
     pub selected_skill_ids: Vec<i8>,
+    pub noel_auto_pick_all: bool,
+    pub noel_item_ids: Vec<i16>,
+    pub follow_only_no_attack: bool,
+    pub detector_reroll: bool,
+    pub reroll_check_delay_ms: i32,
+    pub max_reroll_attempts: i32,
+    pub multi_acc_role: i32,
+    pub multi_acc_group: i32,
 }
 
 impl Default for AutoSanBossConfig {
@@ -557,6 +577,39 @@ impl Default for AutoSanBossConfig {
             selected_bosses_normal: Vec::new(),
             selected_bosses_vip: Vec::new(),
             selected_skill_ids: Vec::new(),
+            noel_auto_pick_all: true,
+            noel_item_ids: Vec::new(),
+            follow_only_no_attack: false,
+            detector_reroll: true,
+            reroll_check_delay_ms: 400,
+            max_reroll_attempts: 25,
+            multi_acc_role: 0,
+            multi_acc_group: 1,
+        }
+    }
+}
+
+impl AutoSanBossConfig {
+    pub fn default_noel() -> Self {
+        Self {
+            fight_until_boss_dead: true,
+            auto_pick: true,
+            pick_while_fighting: true,
+            noel_auto_pick_all: true,
+            noel_item_ids: Vec::new(),
+            follow_only_no_attack: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn default_van_khi() -> Self {
+        Self {
+            follow_only_no_attack: true,
+            auto_pick: true,
+            pick_while_fighting: true,
+            noel_auto_pick_all: true,
+            noel_item_ids: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -590,6 +643,11 @@ pub struct SanBossTelemetry {
     pub phap_tac_progress_pct: Option<u8>,
     pub phap_tac_done_count: u32,
     pub phap_tac_state_label: String,
+    pub picked_item_count: u32,
+    pub reroll_attempt_count: u32,
+    pub total_reroll_count: u32,
+    pub reported_boss_count: u32,
+    pub last_synced_hint: String,
 }
 
 /// Một dòng vật phẩm trong Auto Dùng Nhiều Item của `AutoTrichXuat`.

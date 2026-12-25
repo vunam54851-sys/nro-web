@@ -18,9 +18,24 @@ fn paths() -> (PathBuf, PathBuf) {
     )
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run().await {
+fn configured_worker_threads() -> usize {
+    std::env::var("NRO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(2)
+}
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(configured_worker_threads())
+        .build()
+        .unwrap_or_else(|error| {
+            eprintln!("NroWeb: Không khởi tạo được runtime: {error}");
+            std::process::exit(1);
+        });
+    if let Err(error) = runtime.block_on(run()) {
         eprintln!("NroWeb: {error}");
         std::process::exit(1);
     }

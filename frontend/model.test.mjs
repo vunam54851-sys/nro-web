@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,bagItemCount,countPhapTacTypes,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
+import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,visibleAccounts,totals,nextId,cleanSelection,parseField,manualAllowed,getPath,setPath,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,computeDistributeNeeded,bootstrapStepBadge,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isNumericField,isSanBossActive,isSanQuaNoelActive,isSanVanKhiActive,parseNoelItemIds,toggleNoelItemId,bagItemCount,countPhapTacTypes,isBossAlive,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
 const rows=[{id:'acc_01',name:'Alpha',username:'a',server:'PROJ1',online:true,ruby:10,coupon:2,auto_status:{Running:{step:'Dùng'}}},{id:'acc_03',name:'Beta',username:'b',server:'PROJ2',online:false,ruby:3,coupon:4,auto_status:{Paused:{reason:'Chờ'}}}];
 test('account filters, totals and selection reflect real snapshots',()=>{assert.equal(visibleAccounts(rows,'running','').length,1);assert.equal(visibleAccounts(rows,'offline','proj2')[0].id,'acc_03');assert.deepEqual(totals(rows),{online:1,running:1,paused:1,ruby:13,coupon:6});assert.equal(nextId(rows),'acc_02');assert.deepEqual([...cleanSelection(new Set(['acc_01','gone']),rows)],['acc_01']);});
 test('manual interaction is blocked for running and paused autos',()=>{assert.equal(manualAllowed({connection:'Online',auto_status:{Running:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Paused:{}}}),false);assert.equal(manualAllowed({connection:'Online',auto_status:{Stopped:{}}}),true);assert.equal(manualAllowed({connection:'Offline',auto_status:'Idle'}),false);});
@@ -205,4 +205,30 @@ test('presetSummary formats san boss, trich xuat, farm quai, rong than and auto 
   assert.equal(summary.includes('Farm Quái: Map Hang · 2 item'),true);
   assert.equal(summary.includes('Rồng Thần: Làng Aru (+20 Khí Vận (Panel B))'),true);
   assert.equal(summary.includes('1.5h + Hao Tài'),true);
+});
+test('noel and van khi helpers handle active state, item id parsing/toggling, and Hao Tai mutual exclusion',()=>{
+  assert.equal(AUTO_NAMES.AutoSanQuaNoel,'Săn Quà Noel');
+  assert.equal(AUTO_NAMES.AutoSanVanKhi,'Săn Vận Khí');
+  assert.equal(isSanQuaNoelActive({Running:{kind:'AutoSanQuaNoel',step:'Nhặt'}}),true);
+  assert.equal(isSanQuaNoelActive({Paused:{kind:'AutoSanQuaNoel',reason:'Chờ'}}),true);
+  assert.equal(isSanQuaNoelActive({Running:{kind:'AutoSanBoss',step:'Săn'}}),false);
+  assert.equal(isSanVanKhiActive({Running:{kind:'AutoSanVanKhi',step:'Theo'}}),true);
+  assert.equal(isSanVanKhiActive({Running:{kind:'AutoSanQuaNoel',step:'Săn'}}),false);
+  assert.deepEqual(parseNoelItemIds('1900, 1901 1900; 1902'),[1900,1901,1902]);
+  assert.deepEqual(parseNoelItemIds(''),[]);
+  assert.throws(()=>parseNoelItemIds('-5'));
+  assert.throws(()=>parseNoelItemIds('abc'));
+  assert.deepEqual(toggleNoelItemId([1900,1901],1901,false),[1900]);
+  assert.deepEqual(toggleNoelItemId([1900],1902,true),[1900,1902]);
+  const s={
+    disconnect_on_hao_tai:false,
+    auto_san_boss:{skip_hao_tai:true},
+    auto_san_qua_noel:{skip_hao_tai:true},
+    auto_san_van_khi:{skip_hao_tai:true},
+  };
+  toggleDisconnectOnHaoTai(s,true);
+  assert.equal(s.disconnect_on_hao_tai,true);
+  assert.equal(s.auto_san_boss.skip_hao_tai,false);
+  assert.equal(s.auto_san_qua_noel.skip_hao_tai,false);
+  assert.equal(s.auto_san_van_khi.skip_hao_tai,false);
 });

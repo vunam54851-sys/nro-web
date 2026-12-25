@@ -922,6 +922,41 @@ fn validate_settings_rejects_invalid_farm_quai_values() {
     assert!(validate_settings(&cfg2).is_err());
 }
 
+#[test]
+fn parse_env_duration_ms_defaults_clamps_and_ignores_invalid() {
+    assert_eq!(
+        parse_env_duration_ms(None, 50, 50, 1000),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        parse_env_duration_ms(Some(" 250 "), 50, 50, 1000),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        parse_env_duration_ms(Some("10"), 50, 50, 1000),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        parse_env_duration_ms(Some("5000"), 200, 200, 2000),
+        Duration::from_millis(2000)
+    );
+    assert_eq!(
+        parse_env_duration_ms(Some("bad"), 200, 200, 2000),
+        Duration::from_millis(200)
+    );
+}
+
+#[test]
+fn reconcile_auto_intents_reads_snapshot_without_cloning_full_state() {
+    let store = nro_core::AppConfigStore {
+        config_dir: PathBuf::from("unused"),
+        accounts_file: Default::default(),
+        presets_file: Default::default(),
+    };
+    let manager = AccountManager::from_store(&store);
+    assert!(manager.with_snapshot("missing", |s| s.char_id).is_none());
+}
+
 #[path = "transfer_api_tests.rs"]
 mod transfer;
 

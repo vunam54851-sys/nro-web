@@ -4,18 +4,21 @@
 //! tự về nhà khi hết boss, phát hiện kẹt để `AutoRecovery` reconnect.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use nro_protocol::{
     build_attack_players, build_capsule_select, build_char_move, build_confirm_menu,
-    build_magic_tree, build_pick_item, build_select_skill, build_send_thach_dau, build_send_top,
-    build_use_item, is_pean_item_id, BagItem, CapsuleDestination, ItemActionRequest, MapCharEntry,
-    MapItemEntry, Message, NpcMenuPacket, NpcSayPacket, SkillInfo, TopBossEntry, TopListPacket,
-    ITEM_ID_BOSS_DETECTOR_NORMAL, ITEM_ID_BOSS_DETECTOR_VIP, ITEM_ID_CAPSULE_NORMAL,
-    ITEM_ID_CAPSULE_VIP, ITEM_ID_RUONG_HONG_NGOC,
+    build_magic_tree, build_pick_item, build_request_change_zone, build_select_skill,
+    build_send_thach_dau, build_send_top, build_use_item, is_pean_item_id, BagItem,
+    CapsuleDestination, ItemActionRequest, MapCharEntry, MapItemEntry, Message, NpcMenuPacket,
+    NpcSayPacket, SkillInfo, TopBossEntry, TopListPacket, ITEM_ID_BOSS_DETECTOR_NORMAL,
+    ITEM_ID_BOSS_DETECTOR_VIP, ITEM_ID_CAPSULE_NORMAL, ITEM_ID_CAPSULE_VIP,
+    ITEM_ID_RUONG_HONG_NGOC,
 };
 
 use crate::{
     automation::{normalized, stopped, AutoContext, AutoEvent},
+    boss_sync::BossSyncBus,
     trich_xuat::strip_color_tags,
     xmap::{pick_capsule_packet, XmapNavigator},
     AutoKind, AutoRunStatus, AutoSanBossConfig, AutoTickOutput, BossQueueEntry, SanBossTelemetry,
@@ -74,6 +77,14 @@ const CLASSIC_DETECTOR_SWITCH_PACING_MS: u64 = 350;
 const CLASSIC_SKILL_COOLDOWN_BUFFER_MS: u64 = 25;
 const STAY_IN_MAP_FOR_UPCOMING_BOSS_MS: u64 = 15_000;
 const RANGED_NO_DAMAGE_FALLBACK_MS: u64 = 1_000;
+const SYNC_ALIVE_TTL_MS: u64 = 25_000;
+const SYNC_DEAD_TTL_MS: u64 = 12_000;
+const SCOUT_FRESH_SKIP_MS: u64 = 15_000;
+const SCOUT_REPORTED_COOLDOWN_MS: u64 = 20_000;
+const ZONE_CHANGE_COOLDOWN_MS: u64 = 10_200;
+const SYNC_POLL_INTERVAL_MS: u64 = 150;
+const SYNC_REPUBLISH_INTERVAL_MS: u64 = 1_000;
+const SYNC_JUMP_TIMEOUT_MS: u64 = 2_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SanBossState {
@@ -121,6 +132,7 @@ struct TrackedBoss {
 
 #[derive(Debug, Clone)]
 pub struct SanBossRunner {
+    kind: AutoKind,
     cfg: AutoSanBossConfig,
     state: SanBossState,
     state_entered_at: u64,
@@ -128,6 +140,8 @@ pub struct SanBossRunner {
     killed_count: u32,
     ks_count: u32,
     skipped_count: u32,
+    picked_item_count: u32,
+    noel_loot_paused_at: Option<u64>,
     skip_cooldown_until: HashMap<String, u64>,
     tracked_bosses: HashMap<String, TrackedBoss>,
     initial_scan_done_normal: bool,
@@ -162,6 +176,21 @@ pub struct SanBossRunner {
     map_before_teleport: u8,
     zone_before_teleport: i8,
     has_map_changed_since_tp: bool,
+    map_loaded_at: Option<u64>,
+
+    sync_bus: Arc<BossSyncBus>,
+    active_detector_item_id: Option<i16>,
+    reroll_requested: bool,
+    reroll_attempt_count: u32,
+    total_reroll_count: u32,
+    waiting_sync_zone_jump: bool,
+    sync_jump_target_zone: i8,
+    sync_jump_sent_at: u64,
+    zone_change_ready_at: u64,
+    last_sync_poll_at: u64,
+    last_sync_publish_at: u64,
+    reported_boss_count: u32,
+    last_synced_hint: String,
 
     last_attack_at: u64,
     last_move_at: u64,
@@ -215,7 +244,13 @@ pub struct SanBossRunner {
 
 impl SanBossRunner {
     pub fn new(cfg: AutoSanBossConfig) -> Self {
+        Self::new_with_kind(AutoKind::AutoSanBoss, cfg)
+    }
+
+    pub fn new_with_kind(kind: AutoKind, cfg: AutoSanBossConfig) -> Self {
+        let label = kind.display_name();
         Self {
+            kind,
             cfg,
             state: SanBossState::ScanBoss,
             state_entered_at: 0,
@@ -223,6 +258,8 @@ impl SanBossRunner {
             killed_count: 0,
             ks_count: 0,
             skipped_count: 0,
+            picked_item_count: 0,
+            noel_loot_paused_at: None,
             skip_cooldown_until: HashMap::new(),
             tracked_bosses: HashMap::new(),
             initial_scan_done_normal: false,
@@ -256,6 +293,20 @@ impl SanBossRunner {
             map_before_teleport: 0,
             zone_before_teleport: -1,
             has_map_changed_since_tp: false,
+            map_loaded_at: None,
+            sync_bus: Arc::new(BossSyncBus::new()),
+            active_detector_item_id: None,
+            reroll_requested: false,
+            reroll_attempt_count: 0,
+            total_reroll_count: 0,
+            waiting_sync_zone_jump: false,
+            sync_jump_target_zone: -1,
+            sync_jump_sent_at: 0,
+            zone_change_ready_at: 0,
+            last_sync_poll_at: 0,
+            last_sync_publish_at: 0,
+            reported_boss_count: 0,
+            last_synced_hint: String::new(),
             last_attack_at: 0,
             last_move_at: 0,
             last_pean_at: 0,
@@ -298,9 +349,35 @@ impl SanBossRunner {
             phap_tac_ruby_last_use_at: 0,
             phap_tac_ruby_no_progress: 0,
             phap_tac_ruby_rounds_since_success: 0,
-            status_text: "Khởi động Auto Săn Boss...".to_string(),
-            pending_logs: vec!["Bắt đầu Auto Săn Boss.".to_string()],
+            status_text: format!("Khởi động {label}..."),
+            pending_logs: vec![format!("Bắt đầu {label}.")],
         }
+    }
+
+    pub fn kind(&self) -> AutoKind {
+        self.kind
+    }
+
+    fn is_noel_mode(&self) -> bool {
+        self.kind == AutoKind::AutoSanQuaNoel
+    }
+
+    fn is_van_khi_follow_only(&self) -> bool {
+        self.kind == AutoKind::AutoSanVanKhi && self.cfg.follow_only_no_attack
+    }
+
+    fn is_mid_fight_priority_loot_active(&self) -> bool {
+        self.cfg.auto_pick && (self.is_noel_mode() || self.is_van_khi_follow_only())
+    }
+
+    fn matches_priority_item_filter(&self, item: &MapItemEntry) -> bool {
+        if self.is_noel_mode()
+            && !self.cfg.noel_auto_pick_all
+            && !self.cfg.noel_item_ids.is_empty()
+        {
+            return self.cfg.noel_item_ids.contains(&item.template_id);
+        }
+        true
     }
 
     pub fn sync_config(&mut self, cfg: &AutoSanBossConfig) {
@@ -334,10 +411,21 @@ impl SanBossRunner {
         });
     }
 
+    pub fn set_sync_bus(&mut self, bus: Arc<BossSyncBus>) {
+        if !Arc::ptr_eq(&self.sync_bus, &bus) {
+            self.sync_bus = bus;
+        }
+    }
+
     pub fn reset_stats(&mut self) {
         self.killed_count = 0;
         self.ks_count = 0;
         self.skipped_count = 0;
+        self.picked_item_count = 0;
+        self.reroll_attempt_count = 0;
+        self.total_reroll_count = 0;
+        self.reported_boss_count = 0;
+        self.last_synced_hint.clear();
         self.skip_cooldown_until.clear();
         self.phap_tac_done_count = 0;
         self.phap_tac_suspended = false;
@@ -371,10 +459,12 @@ impl SanBossRunner {
 
     pub fn on_map_changed(&mut self) {
         self.has_map_changed_since_tp = true;
+        self.map_loaded_at = None;
         self.selected_skill_template = None;
         self.combat_pick_attempts.clear();
         self.combat_rejected_loot_ids.clear();
         self.combat_pick_recent_queue.clear();
+        self.noel_loot_paused_at = None;
     }
 
     pub fn on_map_id_changed(&mut self, new_map_id: u8) {
@@ -398,6 +488,7 @@ impl SanBossRunner {
         self.combat_pick_attempts.clear();
         self.combat_rejected_loot_ids.clear();
         self.combat_pick_recent_queue.clear();
+        self.noel_loot_paused_at = None;
     }
 
     fn clear_active_target(&mut self) {
@@ -410,6 +501,12 @@ impl SanBossRunner {
         self.ranged_attack_started_at = None;
         self.force_close_range = false;
         self.has_map_changed_since_tp = false;
+        self.map_loaded_at = None;
+        self.reroll_requested = false;
+        self.reroll_attempt_count = 0;
+        self.waiting_sync_zone_jump = false;
+        self.sync_jump_target_zone = -1;
+        self.active_detector_item_id = None;
         self.reset_fight_trackers();
     }
 
@@ -421,6 +518,7 @@ impl SanBossRunner {
         self.loot_clear_verified_since = None;
         self.last_pick_at = 0;
         self.rejected_loot_ids.clear();
+        self.noel_loot_paused_at = None;
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {
@@ -490,19 +588,31 @@ impl SanBossRunner {
             phap_tac_progress_pct: self.phap_tac_progress_pct,
             phap_tac_done_count: self.phap_tac_done_count,
             phap_tac_state_label: self.phap_tac_state_label(phap_tac_types_owned),
+            picked_item_count: self.picked_item_count,
+            reroll_attempt_count: self.reroll_attempt_count,
+            total_reroll_count: self.total_reroll_count,
+            reported_boss_count: self.reported_boss_count,
+            last_synced_hint: self.last_synced_hint.clone(),
         }
     }
 
     fn output(&mut self, _now: u64, packets: Vec<Message>) -> AutoTickOutput {
         let logs = std::mem::take(&mut self.pending_logs);
-        let progress = format!(
-            "Hạ: {} | KS: {} | Bỏ qua: {}",
-            self.killed_count, self.ks_count, self.skipped_count
-        );
+        let progress = if self.is_noel_mode() || self.kind == AutoKind::AutoSanVanKhi {
+            format!(
+                "Nhặt: {} | Hạ: {} | Bỏ qua: {}",
+                self.picked_item_count, self.killed_count, self.skipped_count
+            )
+        } else {
+            format!(
+                "Hạ: {} | KS: {} | Bỏ qua: {}",
+                self.killed_count, self.ks_count, self.skipped_count
+            )
+        };
         AutoTickOutput {
             packets,
             status: AutoRunStatus::Running {
-                kind: AutoKind::AutoSanBoss,
+                kind: self.kind,
                 step: self.status_text.clone(),
                 progress,
             },
@@ -514,7 +624,7 @@ impl SanBossRunner {
     }
 
     fn stop_with_logs(&mut self, _now: u64, reason: impl Into<String>) -> AutoTickOutput {
-        let mut out = stopped(AutoKind::AutoSanBoss, reason);
+        let mut out = stopped(self.kind, reason);
         out.logs = std::mem::take(&mut self.pending_logs);
         out
     }
@@ -677,6 +787,24 @@ impl SanBossRunner {
         if self.next_scan_ready_at > 0 && now < self.next_scan_ready_at {
             return self.output(now, packets.drain(..).collect());
         }
+        if self.reroll_requested {
+            if let Some(det_id) = self.active_detector_item_id {
+                if let Some(slot) = find_bag_slot(ctx.bag, det_id) {
+                    packets.push(build_use_item(0, 1, slot as i8, -1));
+                    self.state = SanBossState::WaitBossList;
+                    self.state_entered_at = now;
+                    let max_attempts = self.cfg.max_reroll_attempts.clamp(1, 100);
+                    self.status_text = format!(
+                        "Dò lại khu ({}/{}): {}",
+                        self.reroll_attempt_count, max_attempts, self.active_boss_name
+                    );
+                    return self.output(now, std::mem::take(packets));
+                }
+            }
+            self.reroll_requested = false;
+            self.reroll_attempt_count = 0;
+            self.active_detector_item_id = None;
+        }
         if !self.cfg.use_detector_normal && !self.cfg.use_detector_vip {
             return self.stop_with_logs(now, "Chưa bật máy dò Boss nào (1296 hoặc 1728)");
         }
@@ -760,6 +888,9 @@ impl SanBossRunner {
         let changed = self.has_map_changed_since_tp
             || ctx.map_id != self.map_before_teleport
             || ctx.zone_id != self.zone_before_teleport;
+        if changed && self.map_loaded_at.is_none() {
+            self.map_loaded_at = Some(now);
+        }
         if let Some(boss) = find_target_boss_in_map(
             ctx,
             self.active_boss_char_id,
@@ -775,6 +906,51 @@ impl SanBossRunner {
                 500
             };
             if changed || now.saturating_sub(self.state_entered_at) >= settle_ms {
+                self.reroll_requested = false;
+                self.reroll_attempt_count = 0;
+                self.waiting_sync_zone_jump = false;
+                self.sync_jump_target_zone = -1;
+                let name = if boss.name.is_empty() {
+                    self.active_boss_name.clone()
+                } else {
+                    boss.name.clone()
+                };
+                if self.cfg.multi_acc_role > 0 && !self.active_boss_key.is_empty() {
+                    self.sync_bus.publish_alive(
+                        self.cfg.multi_acc_group,
+                        &self.active_boss_key,
+                        &name,
+                        ctx.map_id,
+                        ctx.zone_id,
+                        boss.hp,
+                        now,
+                        ctx.char_id,
+                    );
+                    self.last_sync_publish_at = now;
+                    self.last_synced_hint = format!("Team: M{} K{}", ctx.map_id, ctx.zone_id);
+                }
+                // Chế độ Trinh sát (1): báo tọa độ xong đi dò boss khác ngay, không đánh
+                if self.cfg.multi_acc_role == 1 {
+                    self.reported_boss_count = self.reported_boss_count.saturating_add(1);
+                    if !self.active_boss_key.is_empty() {
+                        self.skip_cooldown_until
+                            .insert(self.active_boss_key.clone(), now + SCOUT_REPORTED_COOLDOWN_MS);
+                    }
+                    self.push_log(format!(
+                        "Trinh sát báo: {name} [Map {} Khu {}]",
+                        ctx.map_id, ctx.zone_id
+                    ));
+                    self.clear_active_target();
+                    self.build_scan_queue(ctx.bag);
+                    self.state = SanBossState::ScanBoss;
+                    self.state_entered_at = now;
+                    self.next_scan_ready_at = now + 200;
+                    self.status_text = format!(
+                        "Đã báo {name} [M{} K{}]",
+                        ctx.map_id, ctx.zone_id
+                    );
+                    return self.output(now, std::mem::take(packets));
+                }
                 self.active_boss_char_id = boss.char_id;
                 self.active_boss_initial_hp = boss.hp;
                 self.boss_seen_in_map = true;
@@ -785,11 +961,38 @@ impl SanBossRunner {
                 self.reset_loot_trackers();
                 self.state = SanBossState::FightBoss;
                 self.state_entered_at = now;
-                let name = if boss.name.is_empty() {
-                    self.active_boss_name.clone()
-                } else {
-                    boss.name.clone()
-                };
+                if self.is_van_khi_follow_only() {
+                    if !self.is_mid_fight_priority_loot_active()
+                        || !self.try_priority_loot_mid_fight(now, ctx, packets)
+                    {
+                        if (ctx.x as i32 - boss.x as i32).abs() > 36
+                            || (ctx.y as i32 - boss.y as i32).abs() > 36
+                        {
+                            packets.push(build_char_move(
+                                boss.x,
+                                boss.y,
+                                boss.y < ctx.y.saturating_sub(24),
+                            ));
+                            self.last_move_at = now;
+                        }
+                        self.status_text = format!("Đang bám theo: {name} (không đánh)");
+                    }
+                    self.push_log(format!(
+                        "Đã tới map {} khu {} — bám theo {name} (không đánh).",
+                        ctx.map_id, ctx.zone_id
+                    ));
+                    return self.output(now, std::mem::take(packets));
+                }
+                if self.is_noel_mode()
+                    && self.cfg.auto_pick
+                    && self.try_priority_loot_mid_fight(now, ctx, packets)
+                {
+                    self.push_log(format!(
+                        "Đã tới map {} khu {} — ưu tiên nhặt quà trước khi đánh {name}.",
+                        ctx.map_id, ctx.zone_id
+                    ));
+                    return self.output(now, std::mem::take(packets));
+                }
                 if boss.type_pk != 5 {
                     self.boss_was_pre_pk = true;
                     if self.cfg.auto_attack_ak {
@@ -817,11 +1020,112 @@ impl SanBossRunner {
                 return self.output(now, std::mem::take(packets));
             }
         }
+        // Đa acc (Săn chính / Đồng đội): poll tọa độ Boss từ Trinh sát / Đồng đội
+        if matches!(self.cfg.multi_acc_role, 2 | 3)
+            && !self.active_boss_key.is_empty()
+            && now >= self.last_sync_poll_at.saturating_add(SYNC_POLL_INTERVAL_MS)
+        {
+            self.last_sync_poll_at = now;
+            if let Some(entry) = self.sync_bus.find_entry(
+                self.cfg.multi_acc_group,
+                &self.active_boss_key,
+                now,
+                SYNC_ALIVE_TTL_MS,
+                SYNC_DEAD_TTL_MS,
+            ) {
+                if !entry.alive && now.saturating_sub(entry.updated_at_ms) <= 5_000 {
+                    self.reroll_requested = false;
+                    self.reroll_attempt_count = 0;
+                    self.waiting_sync_zone_jump = false;
+                    self.sync_jump_target_zone = -1;
+                    self.skip_cooldown_until
+                        .insert(self.active_boss_key.clone(), now + ARRIVE_SKIP_COOLDOWN_MS);
+                    self.state = SanBossState::DelayNextBoss;
+                    self.state_entered_at = now;
+                    self.status_text = "Team báo boss đã hạ -> Đổi boss...".to_string();
+                    return self.output(now, std::mem::take(packets));
+                }
+                if entry.alive && entry.map_id == ctx.map_id && entry.zone_id != ctx.zone_id {
+                    self.last_synced_hint =
+                        format!("Team: M{} K{}", entry.map_id, entry.zone_id);
+                    if !self.waiting_sync_zone_jump && now >= self.zone_change_ready_at {
+                        packets.push(build_request_change_zone(entry.zone_id, -1));
+                        self.zone_change_ready_at = now.saturating_add(ZONE_CHANGE_COOLDOWN_MS);
+                        self.waiting_sync_zone_jump = true;
+                        self.sync_jump_target_zone = entry.zone_id;
+                        self.sync_jump_sent_at = now;
+                        self.has_map_changed_since_tp = false;
+                        self.map_before_teleport = ctx.map_id;
+                        self.zone_before_teleport = ctx.zone_id;
+                        self.map_loaded_at = None;
+                        self.reroll_requested = false;
+                        self.status_text =
+                            format!("Team báo Khu {} -> Nhảy khu!", entry.zone_id);
+                        return self.output(now, std::mem::take(packets));
+                    }
+                }
+            }
+        }
+
+        let reroll_delay = self.cfg.reroll_check_delay_ms.clamp(50, 3_000) as u64;
+        if self.waiting_sync_zone_jump {
+            if (changed && self.map_loaded_at.is_some_and(|t| now.saturating_sub(t) >= reroll_delay))
+                || now.saturating_sub(self.sync_jump_sent_at) >= SYNC_JUMP_TIMEOUT_MS
+            {
+                self.waiting_sync_zone_jump = false;
+                self.sync_jump_target_zone = -1;
+            } else {
+                return self.output(now, std::mem::take(packets));
+            }
+        }
+
+        // Spam máy dò liên tục (dò lại khu ngẫu nhiên khi chưa thấy boss)
+        let max_attempts = self.cfg.max_reroll_attempts.clamp(1, 100) as u32;
+        if self.cfg.detector_reroll
+            && changed
+            && self.active_detector_item_id.is_some()
+            && self
+                .map_loaded_at
+                .is_some_and(|t| now.saturating_sub(t) >= reroll_delay)
+        {
+            if self.reroll_attempt_count < max_attempts {
+                self.reroll_attempt_count = self.reroll_attempt_count.saturating_add(1);
+                self.total_reroll_count = self.total_reroll_count.saturating_add(1);
+                self.reroll_requested = true;
+                self.state = SanBossState::ScanBoss;
+                self.state_entered_at = now;
+                self.next_scan_ready_at = 0;
+                self.status_text = format!(
+                    "Dò lại khu ({}/{}): {}",
+                    self.reroll_attempt_count, max_attempts, self.active_boss_name
+                );
+                return self.output(now, std::mem::take(packets));
+            }
+            if !self.active_boss_key.is_empty() {
+                self.skip_cooldown_until
+                    .insert(self.active_boss_key.clone(), now + ARRIVE_SKIP_COOLDOWN_MS);
+            }
+            self.push_log(format!(
+                "Hết lượt dò lại ({max_attempts}) cho {} -> Đổi boss khác.",
+                self.active_boss_name
+            ));
+            self.reroll_requested = false;
+            self.reroll_attempt_count = 0;
+            self.state = SanBossState::DelayNextBoss;
+            self.state_entered_at = now;
+            self.status_text = "Hết lượt dò lại -> Đổi boss...".to_string();
+            return self.output(now, std::mem::take(packets));
+        }
+
         if now.saturating_sub(self.state_entered_at) >= WAIT_ARRIVE_TIMEOUT_MS {
             if !self.active_boss_key.is_empty() {
                 self.skip_cooldown_until
                     .insert(self.active_boss_key.clone(), now + ARRIVE_SKIP_COOLDOWN_MS);
             }
+            self.reroll_requested = false;
+            self.reroll_attempt_count = 0;
+            self.waiting_sync_zone_jump = false;
+            self.sync_jump_target_zone = -1;
             self.push_log(format!(
                 "Không thấy boss {} tại map -> Đổi boss khác.",
                 self.active_boss_name
@@ -862,6 +1166,22 @@ impl SanBossRunner {
             } else {
                 boss.name.clone()
             };
+            if self.cfg.multi_acc_role > 0
+                && !self.active_boss_key.is_empty()
+                && now >= self.last_sync_publish_at.saturating_add(SYNC_REPUBLISH_INTERVAL_MS)
+            {
+                self.sync_bus.publish_alive(
+                    self.cfg.multi_acc_group,
+                    &self.active_boss_key,
+                    &bname,
+                    ctx.map_id,
+                    ctx.zone_id,
+                    boss.hp,
+                    now,
+                    ctx.char_id,
+                );
+                self.last_sync_publish_at = now;
+            }
 
             if let Some(until) = self.early_penalty_until {
                 if now >= until {
@@ -877,12 +1197,45 @@ impl SanBossRunner {
                         "Hết thời gian chờ phạt đánh sớm -> Đánh tiếp {bname}."
                     ));
                 } else {
+                    if self.is_mid_fight_priority_loot_active()
+                        && self.try_priority_loot_mid_fight(now, ctx, packets)
+                    {
+                        return self.output(now, std::mem::take(packets));
+                    }
                     self.pre_pk_position(now, ctx, &boss, packets);
                     self.try_fast_pick_while_fighting(now, ctx, Some(&boss), packets);
                     let rem_sec = until.saturating_sub(now) as f64 / 1000.0;
                     self.status_text = format!("Ngừng đánh phạt sớm (còn {rem_sec:.1}s): {bname}");
                     return self.output(now, std::mem::take(packets));
                 }
+            }
+
+            if self.is_mid_fight_priority_loot_active() {
+                if self.try_priority_loot_mid_fight(now, ctx, packets) {
+                    return self.output(now, std::mem::take(packets));
+                }
+                if let Some(paused_at) = self.noel_loot_paused_at.take() {
+                    let dur = now.saturating_sub(paused_at);
+                    self.damage_started_at = self.damage_started_at.map(|s| s.saturating_add(dur));
+                    self.state_entered_at = self.state_entered_at.saturating_add(dur);
+                    self.last_attack_at = 0;
+                }
+            }
+
+            if self.is_van_khi_follow_only() {
+                if ((ctx.x as i32 - boss.x as i32).abs() > 36
+                    || (ctx.y as i32 - boss.y as i32).abs() > 36)
+                    && now.saturating_sub(self.last_move_at) >= self.move_pacing_ms()
+                {
+                    packets.push(build_char_move(
+                        boss.x,
+                        boss.y,
+                        boss.y < ctx.y.saturating_sub(24),
+                    ));
+                    self.last_move_at = now;
+                }
+                self.status_text = format!("Đang bám theo: {bname} (không đánh)");
+                return self.output(now, std::mem::take(packets));
             }
 
             if boss.type_pk != 5 {
@@ -1032,6 +1385,7 @@ impl SanBossRunner {
         // Boss đã chết hoặc rời map
         self.early_penalty_started_at = None;
         self.early_penalty_until = None;
+        self.noel_loot_paused_at = None;
         let skip_loot_due_to_ks = if self.boss_seen_in_map {
             self.boss_seen_in_map = false;
             self.last_boss_death_at = now;
@@ -1043,7 +1397,24 @@ impl SanBossRunner {
                 self.last_alive_normal.remove(&norm);
                 self.last_alive_vip.remove(&norm);
             }
-            if self.boss_killed_by_me {
+            if self.cfg.multi_acc_role > 0 && !self.active_boss_key.is_empty() {
+                self.sync_bus.publish_dead(
+                    self.cfg.multi_acc_group,
+                    &self.active_boss_key,
+                    &self.active_boss_name,
+                    ctx.map_id,
+                    ctx.zone_id,
+                    now,
+                    ctx.char_id,
+                );
+            }
+            if self.is_van_khi_follow_only() {
+                self.push_log(format!(
+                    "Boss {} đã hạ/rời map (chế độ chỉ tele theo) -> Kiểm tra nhặt đồ & chuyển boss.",
+                    self.active_boss_name
+                ));
+                false
+            } else if self.boss_killed_by_me {
                 self.killed_count += 1;
                 self.tentative_kill_counted_as_me = false;
                 self.push_log(format!(
@@ -1341,6 +1712,85 @@ impl SanBossRunner {
         }
     }
 
+    fn try_priority_loot_mid_fight(
+        &mut self,
+        now: u64,
+        ctx: &AutoContext<'_>,
+        packets: &mut Vec<Message>,
+    ) -> bool {
+        if !self.is_mid_fight_priority_loot_active() || ctx.item_maps.is_empty() {
+            return false;
+        }
+        let (mut cur_x, mut cur_y) = effective_pos_after_packets(ctx.x, ctx.y, packets);
+        let mut candidates: Vec<&MapItemEntry> = ctx
+            .item_maps
+            .iter()
+            .filter(|item| {
+                if item.player_id > 0 && item.player_id != ctx.char_id {
+                    return false;
+                }
+                if self.combat_rejected_loot_ids.contains(&item.item_map_id) {
+                    return false;
+                }
+                if !self.matches_priority_item_filter(item) {
+                    return false;
+                }
+                if let Some(&(attempts, last_at)) = self.combat_pick_attempts.get(&item.item_map_id)
+                {
+                    if attempts >= MAX_COMBAT_PICK_ATTEMPTS
+                        || now.saturating_sub(last_at) < COMBAT_PICK_ITEM_RETRY_MS
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        if self.early_penalty_until.is_none() && self.noel_loot_paused_at.is_none() {
+            self.noel_loot_paused_at = Some(now);
+        }
+        let total = candidates.len();
+        candidates.sort_by_key(|item| {
+            let dist = (item.x as i32 - cur_x as i32).abs() + (item.y as i32 - cur_y as i32).abs();
+            (dist, item.item_map_id)
+        });
+        for item in candidates.into_iter().take(COMBAT_PICK_BURST_CAP) {
+            if (cur_x as i32 - item.x as i32).abs() > COMBAT_PICK_RANGE
+                || (cur_y as i32 - item.y as i32).abs() > COMBAT_PICK_RANGE
+            {
+                packets.push(build_char_move(
+                    item.x,
+                    item.y,
+                    item.y < cur_y.saturating_sub(24),
+                ));
+                cur_x = item.x;
+                cur_y = item.y;
+                self.last_move_at = now;
+            }
+            packets.push(build_pick_item(item.item_map_id));
+            let entry = self
+                .combat_pick_attempts
+                .entry(item.item_map_id)
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
+            self.combat_pick_recent_queue.push_back(item.item_map_id);
+            if self.combat_pick_recent_queue.len() > 16 {
+                self.combat_pick_recent_queue.pop_front();
+            }
+        }
+        let item_label = if self.is_noel_mode() {
+            "quà Noel"
+        } else {
+            "đồ"
+        };
+        self.status_text = format!("Ưu tiên nhặt {item_label} (còn {total})...");
+        true
+    }
+
     fn try_fast_pick_while_fighting(
         &mut self,
         now: u64,
@@ -1348,7 +1798,10 @@ impl SanBossRunner {
         boss: Option<&MapCharEntry>,
         packets: &mut Vec<Message>,
     ) -> usize {
-        if !self.cfg.pick_while_fighting || ctx.item_maps.is_empty() {
+        if !self.cfg.pick_while_fighting
+            || self.is_mid_fight_priority_loot_active()
+            || ctx.item_maps.is_empty()
+        {
             return 0;
         }
         let (mut cur_x, mut cur_y) = effective_pos_after_packets(ctx.x, ctx.y, packets);
@@ -1360,6 +1813,9 @@ impl SanBossRunner {
                     return false;
                 }
                 if self.combat_rejected_loot_ids.contains(&item.item_map_id) {
+                    return false;
+                }
+                if !self.matches_priority_item_filter(item) {
                     return false;
                 }
                 if let Some(&(attempts, last_at)) = self.combat_pick_attempts.get(&item.item_map_id)
@@ -1516,6 +1972,9 @@ impl SanBossRunner {
             }
             if self.pick_attempts.get(&item.item_map_id).copied().unwrap_or(0) >= MAX_PICK_ATTEMPTS
             {
+                continue;
+            }
+            if !self.matches_priority_item_filter(item) {
                 continue;
             }
             let dist = (item.x as i32 - ctx.x as i32).abs() + (item.y as i32 - ctx.y as i32).abs();
@@ -1749,18 +2208,23 @@ impl SanBossRunner {
                 self.tick_fight_boss(now, ctx, &mut packets)
             }
             AutoEvent::MapItemAdded { .. }
-                if self.cfg.pick_while_fighting && self.state == SanBossState::FightBoss =>
+                if self.state == SanBossState::FightBoss
+                    && (self.cfg.pick_while_fighting || self.is_mid_fight_priority_loot_active()) =>
             {
                 let mut packets = Vec::new();
-                let boss = find_target_boss_in_map(
-                    ctx,
-                    self.active_boss_char_id,
-                    &self.active_boss_name,
-                    true,
-                    self.cfg.skip_hao_tai,
-                )
-                .cloned();
-                self.try_fast_pick_while_fighting(now, ctx, boss.as_ref(), &mut packets);
+                if self.is_mid_fight_priority_loot_active() {
+                    self.try_priority_loot_mid_fight(now, ctx, &mut packets);
+                } else {
+                    let boss = find_target_boss_in_map(
+                        ctx,
+                        self.active_boss_char_id,
+                        &self.active_boss_name,
+                        true,
+                        self.cfg.skip_hao_tai,
+                    )
+                    .cloned();
+                    self.try_fast_pick_while_fighting(now, ctx, boss.as_ref(), &mut packets);
+                }
                 self.output(now, packets)
             }
             AutoEvent::MapItemAdded { .. }
@@ -1881,16 +2345,115 @@ impl SanBossRunner {
         }
 
         let lead_ms = self.teleport_lead_ms();
-        if let Some(entry) = select_next_ready_boss(
-            &top.entries,
-            &selected_set,
-            &self.skip_cooldown_until,
-            &self.tracked_bosses,
-            is_vip,
-            self.cfg.skip_hao_tai,
-            lead_ms,
-            now,
-        ) {
+        let mut kept_reroll_target = false;
+        let mut chosen_entry: Option<&TopBossEntry> = None;
+        if self.reroll_requested && !self.active_boss_key.is_empty() {
+            let found = top.entries.iter().find(|entry| {
+                entry.is_alive()
+                    && !(self.cfg.skip_hao_tai && is_hao_tai_boss_name(&entry.name))
+                    && boss_favorite_key(entry) == self.active_boss_key
+            });
+            if let Some(entry) = found {
+                let qkey = queue_key(is_vip, &normalized(&entry.name));
+                let ready = self
+                    .tracked_bosses
+                    .get(&qkey)
+                    .is_some_and(|t| is_ready_to_teleport(t.ready_at_ms, now, lead_ms));
+                if ready {
+                    chosen_entry = Some(entry);
+                    kept_reroll_target = true;
+                } else {
+                    self.reroll_requested = false;
+                    self.reroll_attempt_count = 0;
+                }
+            } else {
+                if self.cfg.multi_acc_role > 0 {
+                    self.sync_bus.publish_dead(
+                        self.cfg.multi_acc_group,
+                        &self.active_boss_key,
+                        &self.active_boss_name,
+                        ctx.map_id,
+                        ctx.zone_id,
+                        now,
+                        ctx.char_id,
+                    );
+                }
+                self.push_log(format!(
+                    "Boss {} đã biến mất/chết -> Tự chuyển boss khác.",
+                    self.active_boss_name
+                ));
+                self.reroll_requested = false;
+                self.reroll_attempt_count = 0;
+            }
+        }
+        if chosen_entry.is_none() && matches!(self.cfg.multi_acc_role, 2 | 3) {
+            let mut best_hint: Option<String> = None;
+            let team_pick = top.entries.iter().find(|entry| {
+                if !entry.is_alive()
+                    || (self.cfg.skip_hao_tai && is_hao_tai_boss_name(&entry.name))
+                {
+                    return false;
+                }
+                let norm = normalized(&entry.name);
+                if !selected_set.contains(&norm) {
+                    return false;
+                }
+                let skip_key = boss_favorite_key(entry);
+                if self
+                    .skip_cooldown_until
+                    .get(&skip_key)
+                    .is_some_and(|&until| until > now)
+                {
+                    return false;
+                }
+                let qkey = queue_key(is_vip, &norm);
+                let ready = self
+                    .tracked_bosses
+                    .get(&qkey)
+                    .is_some_and(|t| is_ready_to_teleport(t.ready_at_ms, now, lead_ms));
+                if !ready {
+                    return false;
+                }
+                if let Some(synced) = self.sync_bus.find_entry(
+                    self.cfg.multi_acc_group,
+                    &skip_key,
+                    now,
+                    SYNC_ALIVE_TTL_MS,
+                    SYNC_DEAD_TTL_MS,
+                ) {
+                    if synced.alive {
+                        best_hint = Some(format!("Team: M{} K{}", synced.map_id, synced.zone_id));
+                        return true;
+                    }
+                }
+                false
+            });
+            if let Some(entry) = team_pick {
+                if let Some(h) = best_hint {
+                    self.last_synced_hint = h;
+                }
+                chosen_entry = Some(entry);
+            }
+        }
+        if chosen_entry.is_none() {
+            let scout_bus = if self.cfg.multi_acc_role == 1 {
+                Some((&*self.sync_bus, self.cfg.multi_acc_group))
+            } else {
+                None
+            };
+            chosen_entry = select_next_ready_boss_for_role(
+                &top.entries,
+                &selected_set,
+                &self.skip_cooldown_until,
+                &self.tracked_bosses,
+                is_vip,
+                self.cfg.skip_hao_tai,
+                lead_ms,
+                now,
+                scout_bus,
+            );
+        }
+        if let Some(entry) = chosen_entry {
             self.active_boss_name = entry.name.clone();
             self.active_boss_key = boss_favorite_key(entry);
             self.active_boss_char_id = 0;
@@ -1901,6 +2464,18 @@ impl SanBossRunner {
             self.map_before_teleport = ctx.map_id;
             self.zone_before_teleport = ctx.zone_id;
             self.has_map_changed_since_tp = false;
+            self.map_loaded_at = None;
+            self.waiting_sync_zone_jump = false;
+            self.sync_jump_target_zone = -1;
+            self.active_detector_item_id = Some(if is_vip {
+                ITEM_ID_BOSS_DETECTOR_VIP
+            } else {
+                ITEM_ID_BOSS_DETECTOR_NORMAL
+            });
+            self.reroll_requested = false;
+            if !kept_reroll_target {
+                self.reroll_attempt_count = 0;
+            }
             self.scan_retry_count = 0;
 
             let pkt = if top.type_top != 0 {
@@ -1911,14 +2486,25 @@ impl SanBossRunner {
 
             self.state = SanBossState::WaitArriveBoss;
             self.state_entered_at = now;
-            self.status_text = format!("Đang bay tới: {}", self.active_boss_name);
-            self.push_log(format!(
-                "Chọn {} [{}] -> Đang bay tới...",
-                self.active_boss_name,
-                if is_vip { "VIP 1728" } else { "Thường 1296" }
-            ));
+            let max_attempts = self.cfg.max_reroll_attempts.clamp(1, 100);
+            if kept_reroll_target {
+                self.status_text = format!(
+                    "Dò lại ({}/{max_attempts}): {}",
+                    self.reroll_attempt_count, self.active_boss_name
+                );
+            } else {
+                self.status_text = format!("Đang bay tới: {}", self.active_boss_name);
+                self.push_log(format!(
+                    "Chọn {} [{}] -> Đang bay tới...",
+                    self.active_boss_name,
+                    if is_vip { "VIP 1728" } else { "Thường 1296" }
+                ));
+            }
             return self.output(now, vec![pkt]);
         }
+
+        self.reroll_requested = false;
+        self.reroll_attempt_count = 0;
 
         let earliest_wait = self
             .tracked_bosses
@@ -2013,6 +2599,9 @@ impl SanBossRunner {
         self.combat_pick_attempts.remove(&item_map_id);
         self.combat_rejected_loot_ids.remove(&item_map_id);
         self.combat_pick_recent_queue.retain(|&id| id != item_map_id);
+        if by_me && matches!(self.state, SanBossState::FightBoss | SanBossState::LootItems) {
+            self.picked_item_count = self.picked_item_count.saturating_add(1);
+        }
         if by_me && self.state == SanBossState::LootItems {
             self.loot_picked_any_by_me = true;
         }
@@ -2107,7 +2696,68 @@ impl SanBossRunner {
             }
         }
         let lower = text.to_lowercase();
-        if self.state == SanBossState::WaitArriveBoss
+        if self.state == SanBossState::WaitArriveBoss && self.waiting_sync_zone_jump {
+            let is_zone_deny = lower.contains("không thể đổi")
+                || lower.contains("khong the doi")
+                || lower.contains("vui lòng đợi")
+                || lower.contains("vui long doi")
+                || lower.contains("chờ ")
+                || lower.contains("cho ")
+                || lower.contains("giây")
+                || lower.contains("giay")
+                || lower.contains("lúc này")
+                || lower.contains("luc nay")
+                || lower.contains("khu vực đã đầy")
+                || lower.contains("khu vuc da day")
+                || lower.contains("đã đầy")
+                || lower.contains("da day");
+            if is_zone_deny {
+                let is_full = lower.contains("đã đầy") || lower.contains("da day");
+                let cd_ms = if is_full {
+                    2_000
+                } else {
+                    BossSyncBus::parse_zone_cooldown_ms(&lower, ZONE_CHANGE_COOLDOWN_MS)
+                };
+                if !is_full {
+                    self.zone_change_ready_at = now.saturating_add(cd_ms);
+                }
+                self.waiting_sync_zone_jump = false;
+                self.sync_jump_target_zone = -1;
+                let max_attempts = self.cfg.max_reroll_attempts.clamp(1, 100) as u32;
+                if self.cfg.detector_reroll
+                    && self.active_detector_item_id.is_some()
+                    && self.reroll_attempt_count < max_attempts
+                {
+                    self.reroll_attempt_count = self.reroll_attempt_count.saturating_add(1);
+                    self.total_reroll_count = self.total_reroll_count.saturating_add(1);
+                    self.reroll_requested = true;
+                    self.state = SanBossState::ScanBoss;
+                    self.state_entered_at = now;
+                    self.next_scan_ready_at = 0;
+                    self.status_text = if is_full {
+                        "Khu đầy -> Dò lại máy dò...".to_string()
+                    } else {
+                        format!("Khu chờ {}s -> Dò lại máy dò...", cd_ms / 1000)
+                    };
+                } else if self.cfg.detector_reroll && self.active_detector_item_id.is_none() {
+                    self.reroll_requested = false;
+                    self.state = SanBossState::ScanBoss;
+                    self.state_entered_at = now;
+                    self.next_scan_ready_at = 0;
+                    self.status_text = if is_full {
+                        "Khu đầy -> Mở máy dò...".to_string()
+                    } else {
+                        format!("Khu chờ {}s -> Mở máy dò...", cd_ms / 1000)
+                    };
+                } else {
+                    self.status_text = if is_full {
+                        "Khu đầy -> Chờ...".to_string()
+                    } else {
+                        format!("Đổi khu cooldown ({}s)...", cd_ms / 1000)
+                    };
+                }
+            }
+        } else if self.state == SanBossState::WaitArriveBoss
             && (lower.contains("không thể dịch chuyển")
                 || lower.contains("khong the dich chuyen")
                 || lower.contains("boss đã chết")
@@ -2116,19 +2766,37 @@ impl SanBossRunner {
                 || lower.contains("khu vực đã đầy")
                 || lower.contains("khu vuc da day"))
         {
+            if (lower.contains("boss đã chết") || lower.contains("boss da chet"))
+                && self.cfg.multi_acc_role > 0
+                && !self.active_boss_key.is_empty()
+            {
+                self.sync_bus.publish_dead(
+                    self.cfg.multi_acc_group,
+                    &self.active_boss_key,
+                    &self.active_boss_name,
+                    ctx.map_id,
+                    ctx.zone_id,
+                    now,
+                    ctx.char_id,
+                );
+            }
             if !self.active_boss_key.is_empty() {
                 self.skip_cooldown_until
                     .insert(self.active_boss_key.clone(), now + ARRIVE_SKIP_COOLDOWN_MS);
             }
+            self.reroll_requested = false;
+            self.reroll_attempt_count = 0;
             self.push_log(format!("Không thể tới {}: {text}", self.active_boss_name));
             self.state = SanBossState::DelayNextBoss;
             self.state_entered_at = now;
             self.status_text = "Không thể tới boss -> Đổi boss...".to_string();
         } else if self.state == SanBossState::FightBoss
-            && self.cfg.pick_while_fighting
+            && (self.cfg.pick_while_fighting || self.is_mid_fight_priority_loot_active())
             && is_pick_rejected_info(&lower)
         {
-            if !lower.contains("hành trang") && !lower.contains("hanh trang") {
+            let allow_reject = self.is_mid_fight_priority_loot_active()
+                || (!lower.contains("hành trang") && !lower.contains("hanh trang"));
+            if allow_reject {
                 let target_idx = self
                     .combat_pick_recent_queue
                     .iter()
@@ -3141,7 +3809,8 @@ fn is_ready_to_teleport(ready_at_ms: u64, now: u64, lead_ms: u64) -> bool {
     ready_at_ms.saturating_sub(now) <= lead_ms
 }
 
-fn select_next_ready_boss<'a>(
+#[allow(clippy::too_many_arguments)]
+fn select_next_ready_boss_for_role<'a>(
     entries: &'a [TopBossEntry],
     selected_names: &HashSet<String>,
     skip_cooldown_until: &HashMap<String, u64>,
@@ -3150,6 +3819,7 @@ fn select_next_ready_boss<'a>(
     skip_hao_tai: bool,
     lead_ms: u64,
     now: u64,
+    scout_bus: Option<(&BossSyncBus, i32)>,
 ) -> Option<&'a TopBossEntry> {
     if selected_names.is_empty() {
         return None;
@@ -3173,6 +3843,15 @@ fn select_next_ready_boss<'a>(
                 .is_some_and(|&until| until > now)
             {
                 return false;
+            }
+            if let Some((bus, group_id)) = scout_bus {
+                if let Some(synced) =
+                    bus.find_entry(group_id, &skip_key, now, SCOUT_FRESH_SKIP_MS, SYNC_DEAD_TTL_MS)
+                {
+                    if synced.alive {
+                        return false;
+                    }
+                }
             }
             let qkey = queue_key(is_vip, &norm_name);
             tracked_bosses
@@ -3227,6 +3906,37 @@ fn is_alive_boss_candidate(c: &MapCharEntry, allow_pre_pk: bool, skip_hao_tai: b
         && !(skip_hao_tai && is_hao_tai_boss_name(&c.name))
 }
 
+fn normalize_boss_match_name(s: &str) -> String {
+    fold_vietnamese_ascii(s)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Đối chiếu `AutoSanBoss.IsTargetBossNameMatch` bên Client:
+/// - `Some(true)`: khớp chính xác tên boss (sau khi bỏ dấu và chuẩn hóa khoảng trắng)
+/// - `Some(false)`: khớp một phần (khi tên mục tiêu >= 3 ký tự)
+/// - `None`: không khớp (tuyệt đối KHÔNG fallback sang boss khác trong map)
+fn is_target_boss_name_match(candidate_name: &str, target_name: &str) -> Option<bool> {
+    let norm_target = normalize_boss_match_name(target_name);
+    if norm_target.is_empty() {
+        return Some(true);
+    }
+    let norm_cand = normalize_boss_match_name(candidate_name);
+    if norm_cand.is_empty() {
+        return None;
+    }
+    if norm_cand == norm_target {
+        return Some(true);
+    }
+    if norm_target.len() >= 3
+        && (norm_cand.contains(&norm_target) || norm_target.contains(&norm_cand))
+    {
+        return Some(false);
+    }
+    None
+}
+
 fn find_target_boss_in_map<'a>(
     ctx: &'a AutoContext<'_>,
     active_boss_char_id: i32,
@@ -3234,16 +3944,22 @@ fn find_target_boss_in_map<'a>(
     allow_pre_pk: bool,
     skip_hao_tai: bool,
 ) -> Option<&'a MapCharEntry> {
+    let has_target_filter = !normalize_boss_match_name(active_boss_name).is_empty();
     if active_boss_char_id < 0 {
         if let Some(exact) = ctx.map_chars.iter().find(|c| {
-            c.char_id == active_boss_char_id && is_alive_boss_candidate(c, false, skip_hao_tai)
+            c.char_id == active_boss_char_id
+                && is_alive_boss_candidate(c, false, skip_hao_tai)
+                && (!has_target_filter
+                    || c.name.trim().is_empty()
+                    || is_target_boss_name_match(&c.name, active_boss_name).is_some())
         }) {
             return Some(exact);
         }
     }
-    let norm_target = normalized(active_boss_name);
-    let mut by_name: Option<&'a MapCharEntry> = None;
-    let mut best_name_dist = i32::MAX;
+    let mut by_exact_name: Option<&'a MapCharEntry> = None;
+    let mut best_exact_dist = i32::MAX;
+    let mut by_partial_name: Option<&'a MapCharEntry> = None;
+    let mut best_partial_dist = i32::MAX;
     let mut nearest_any: Option<&'a MapCharEntry> = None;
     let mut best_any_dist = i32::MAX;
 
@@ -3252,49 +3968,70 @@ fn find_target_boss_in_map<'a>(
             continue;
         }
         let dist = (c.x as i32 - ctx.x as i32).abs() + (c.y as i32 - ctx.y as i32).abs();
-        if !norm_target.is_empty() {
-            let norm_c = normalized(&c.name);
-            if norm_c == norm_target || norm_c.contains(&norm_target) || norm_target.contains(&norm_c)
-            {
-                if dist < best_name_dist {
-                    best_name_dist = dist;
-                    by_name = Some(c);
+        if has_target_filter {
+            match is_target_boss_name_match(&c.name, active_boss_name) {
+                Some(true) => {
+                    if dist < best_exact_dist {
+                        best_exact_dist = dist;
+                        by_exact_name = Some(c);
+                    }
                 }
-                continue;
+                Some(false) => {
+                    if dist < best_partial_dist {
+                        best_partial_dist = dist;
+                        by_partial_name = Some(c);
+                    }
+                }
+                None => {}
             }
+            continue;
         }
         if dist < best_any_dist {
             best_any_dist = dist;
             nearest_any = Some(c);
         }
     }
-    if let Some(found) = by_name.or(nearest_any) {
+    if has_target_filter {
+        if let Some(found) = by_exact_name.or(by_partial_name) {
+            return Some(found);
+        }
+    } else if let Some(found) = nearest_any {
         return Some(found);
     }
     if !allow_pre_pk {
         return None;
     }
-    let mut pre_pk_match: Option<&'a MapCharEntry> = None;
-    let mut best_pre_dist = i32::MAX;
+    let mut pre_pk_exact: Option<&'a MapCharEntry> = None;
+    let mut best_pre_exact_dist = i32::MAX;
+    let mut pre_pk_partial: Option<&'a MapCharEntry> = None;
+    let mut best_pre_partial_dist = i32::MAX;
     for c in ctx.map_chars {
         if !is_alive_boss_candidate(c, true, skip_hao_tai) {
             continue;
         }
-        let id_match = active_boss_char_id < 0 && c.char_id == active_boss_char_id;
-        let name_match = !norm_target.is_empty() && {
-            let norm_c = normalized(&c.name);
-            norm_c == norm_target || norm_c.contains(&norm_target) || norm_target.contains(&norm_c)
-        };
-        if !id_match && !name_match {
+        let name_match = is_target_boss_name_match(&c.name, active_boss_name);
+        let id_match = active_boss_char_id < 0
+            && c.char_id == active_boss_char_id
+            && (!has_target_filter || c.name.trim().is_empty() || name_match.is_some());
+        let is_exact = if id_match {
+            true
+        } else if let Some(exact) = name_match {
+            exact
+        } else {
             continue;
-        }
+        };
         let dist = (c.x as i32 - ctx.x as i32).abs() + (c.y as i32 - ctx.y as i32).abs();
-        if dist < best_pre_dist {
-            best_pre_dist = dist;
-            pre_pk_match = Some(c);
+        if is_exact {
+            if dist < best_pre_exact_dist {
+                best_pre_exact_dist = dist;
+                pre_pk_exact = Some(c);
+            }
+        } else if dist < best_pre_partial_dist {
+            best_pre_partial_dist = dist;
+            pre_pk_partial = Some(c);
         }
     }
-    pre_pk_match
+    pre_pk_exact.or(pre_pk_partial)
 }
 
 fn find_enemy_player_in_map<'a>(

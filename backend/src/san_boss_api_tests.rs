@@ -249,3 +249,124 @@ async fn san_boss_commands_are_accepted() {
         );
     }
 }
+
+#[tokio::test]
+async fn noel_and_van_khi_bootstrap_settings_validation_and_commands() {
+    let (state, _) = setup().await;
+    let (token, csrf) = identity(&state).await;
+    let ident = Some((token.as_str(), csrf.as_str()));
+    let origin = "https://frontend.example";
+
+    let (status, _, boot) = call(&state, Method::GET, "/api/bootstrap", ident, None, origin).await;
+    assert_eq!(status, StatusCode::OK);
+    let supported = boot["supported_autos"].as_array().unwrap();
+    assert!(supported.iter().any(|v| v == "AutoSanQuaNoel"));
+    assert!(supported.iter().any(|v| v == "AutoSanVanKhi"));
+    assert_eq!(boot["defaults"]["auto_san_qua_noel"]["fight_until_boss_dead"], true);
+    assert_eq!(boot["defaults"]["auto_san_qua_noel"]["auto_pick"], true);
+    assert_eq!(boot["defaults"]["auto_san_qua_noel"]["pick_while_fighting"], true);
+    assert_eq!(boot["defaults"]["auto_san_qua_noel"]["noel_auto_pick_all"], true);
+    assert_eq!(boot["defaults"]["auto_san_van_khi"]["follow_only_no_attack"], true);
+
+    assert_eq!(
+        call(&state, Method::POST, "/api/accounts", ident, Some(account("noel1")), origin)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let mut cfg = ToolSettings::default();
+    cfg.auto_san_boss.selected_bosses_normal = vec!["Boss Thường".into()];
+    cfg.auto_san_qua_noel.selected_bosses_normal = vec!["Boss Noel".into()];
+    cfg.auto_san_qua_noel.noel_auto_pick_all = false;
+    cfg.auto_san_qua_noel.noel_item_ids = vec![1900, 1901];
+    cfg.auto_san_van_khi.selected_bosses_normal = vec!["Boss Vận Khí".into()];
+    cfg.auto_san_van_khi.follow_only_no_attack = false;
+
+    assert_eq!(
+        call(
+            &state,
+            Method::PUT,
+            "/api/settings",
+            ident,
+            Some(json!({"ids":["noel1"],"settings":cfg})),
+            origin
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let stored = state.vault.load().unwrap();
+    let saved = stored.core().effective_settings(&stored.accounts.accounts[0]);
+    assert_eq!(saved.auto_san_boss.selected_bosses_normal, vec!["Boss Thường"]);
+    assert_eq!(saved.auto_san_qua_noel.selected_bosses_normal, vec!["Boss Noel"]);
+    assert!(!saved.auto_san_qua_noel.noel_auto_pick_all);
+    assert_eq!(saved.auto_san_qua_noel.noel_item_ids, vec![1900, 1901]);
+    assert_eq!(saved.auto_san_van_khi.selected_bosses_normal, vec!["Boss Vận Khí"]);
+    assert!(!saved.auto_san_van_khi.follow_only_no_attack);
+
+    let mut bad_noel_neg = ToolSettings::default();
+    bad_noel_neg.auto_san_qua_noel.noel_item_ids = vec![-1];
+    assert!(validate_settings(&bad_noel_neg).is_err());
+
+    let mut bad_noel_len = ToolSettings::default();
+    bad_noel_len.auto_san_qua_noel.noel_item_ids = (0..257).map(|i| i as i16).collect();
+    assert!(validate_settings(&bad_noel_len).is_err());
+
+    let mut conflict_noel = ToolSettings::default();
+    conflict_noel.disconnect_on_hao_tai = true;
+    conflict_noel.auto_san_qua_noel.skip_hao_tai = true;
+    assert!(validate_settings(&conflict_noel).is_err());
+
+    let mut conflict_vk = ToolSettings::default();
+    conflict_vk.disconnect_on_hao_tai = true;
+    conflict_vk.auto_san_van_khi.skip_hao_tai = true;
+    assert!(validate_settings(&conflict_vk).is_err());
+
+    // Reroll & multi-acc validation & roundtrip
+    let mut ok_reroll = ToolSettings::default();
+    ok_reroll.auto_san_boss.detector_reroll = true;
+    ok_reroll.auto_san_boss.reroll_check_delay_ms = 50;
+    ok_reroll.auto_san_boss.max_reroll_attempts = 100;
+    ok_reroll.auto_san_boss.multi_acc_role = 1;
+    ok_reroll.auto_san_boss.multi_acc_group = 9;
+    assert!(validate_settings(&ok_reroll).is_ok());
+
+    for bad_delay in [49, 3_001] {
+        let mut c = ToolSettings::default();
+        c.auto_san_boss.reroll_check_delay_ms = bad_delay;
+        assert!(validate_settings(&c).is_err());
+    }
+    for bad_attempts in [0, 101] {
+        let mut c = ToolSettings::default();
+        c.auto_san_qua_noel.max_reroll_attempts = bad_attempts;
+        assert!(validate_settings(&c).is_err());
+    }
+    for bad_role in [-1, 4] {
+        let mut c = ToolSettings::default();
+        c.auto_san_van_khi.multi_acc_role = bad_role;
+        assert!(validate_settings(&c).is_err());
+    }
+    for bad_group in [0, 10] {
+        let mut c = ToolSettings::default();
+        c.auto_san_boss.multi_acc_group = bad_group;
+        assert!(validate_settings(&c).is_err());
+    }
+
+    for kind in ["AutoSanQuaNoel", "AutoSanVanKhi"] {
+        assert_eq!(
+            call(
+                &state,
+                Method::POST,
+                "/api/commands",
+                ident,
+                Some(json!({"ids":["noel1"],"action":"start","kind":kind})),
+                origin
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+}

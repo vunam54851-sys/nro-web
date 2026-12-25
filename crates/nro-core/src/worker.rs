@@ -74,9 +74,10 @@ fn resolve_skills_for_snapshot(snap: &mut AccountSnapshot) {
 
 fn death_recovery_enabled(snap: &AccountSnapshot, active: AutoKind) -> bool {
     snap.settings.auto_recover_stuck_dead
-        || (active == AutoKind::AutoSanBoss
-            && (snap.settings.auto_san_boss.return_home_on_dead
-                || snap.settings.auto_san_boss.revive_in_place_on_dead))
+        || (active.is_boss_hunt() && {
+            let sb = snap.settings.san_boss_config_for(active);
+            sb.return_home_on_dead || sb.revive_in_place_on_dead
+        })
         || (active == AutoKind::AutoFarmQuai && snap.settings.auto_farm_quai.revive_in_place_on_dead)
 }
 
@@ -121,11 +122,34 @@ const NORMAL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const AUTO_RECOVERY_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const AUTO_RECOVERY_RECONNECT_MAX_RETRIES: u32 = 5;
 
-fn auto_tick_timer() -> tokio::time::Interval {
-    let mut timer = interval(AUTO_TICK_PERIOD);
+fn parse_duration_ms(raw: Option<&str>, default_ms: u64, min_ms: u64, max_ms: u64) -> Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(min_ms, max_ms))
+        .unwrap_or(default_ms);
+    Duration::from_millis(ms)
+}
+
+fn configured_auto_tick_period() -> Duration {
+    let raw = std::env::var("NRO_AUTO_TICK_MS").ok();
+    parse_duration_ms(raw.as_deref(), AUTO_TICK_PERIOD.as_millis() as u64, 5, 200)
+}
+
+fn configured_snapshot_tick_period() -> Duration {
+    let raw = std::env::var("NRO_SNAPSHOT_TICK_MS").ok();
+    parse_duration_ms(raw.as_deref(), 100, 100, 2000)
+}
+
+fn auto_tick_timer_with_period(period: Duration) -> tokio::time::Interval {
+    let mut timer = interval(period);
     // A delayed worker sends one action at most; never replay a backlog of ticks.
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     timer
+}
+
+#[cfg(test)]
+fn auto_tick_timer() -> tokio::time::Interval {
+    auto_tick_timer_with_period(AUTO_TICK_PERIOD)
 }
 
 // Unknown rejections remain terminal. Retry only recognized temporary server
@@ -230,9 +254,29 @@ pub fn spawn_account_worker_with_data_dir(
     config: AccountConfig,
     endpoint: ServerEndpoint,
     initial_settings: ToolSettings,
+    cmd_rx: mpsc::UnboundedReceiver<AccountCommand>,
+    state_tx: watch::Sender<AccountSnapshot>,
+    data_dir: Option<PathBuf>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_account_worker_with_data_dir_and_bus(
+        config,
+        endpoint,
+        initial_settings,
+        cmd_rx,
+        state_tx,
+        data_dir,
+        std::sync::Arc::new(nro_autos::BossSyncBus::new()),
+    )
+}
+
+pub fn spawn_account_worker_with_data_dir_and_bus(
+    config: AccountConfig,
+    endpoint: ServerEndpoint,
+    initial_settings: ToolSettings,
     mut cmd_rx: mpsc::UnboundedReceiver<AccountCommand>,
     state_tx: watch::Sender<AccountSnapshot>,
     data_dir: Option<PathBuf>,
+    boss_sync_bus: std::sync::Arc<nro_autos::BossSyncBus>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let rong_than_store = RongThanStore::new(data_dir);
@@ -279,6 +323,9 @@ pub fn spawn_account_worker_with_data_dir(
                             &mut reconnect_attempts,
                             &rong_than_store,
                         );
+                        if let Some(runner) = auto_runner.as_mut() {
+                            runner.set_boss_sync_bus(boss_sync_bus.clone());
+                        }
                         let _ = state_tx.send(snap.clone());
                     }
                     None => break,
@@ -404,9 +451,9 @@ pub fn spawn_account_worker_with_data_dir(
             // only after the new login has supplied character and map data.
             let _ = state_tx.send(snap.clone());
 
-            let mut tick_timer = interval(Duration::from_millis(100));
+            let mut tick_timer = interval(configured_snapshot_tick_period());
             tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut auto_timer = auto_tick_timer();
+            let mut auto_timer = auto_tick_timer_with_period(configured_auto_tick_period());
             let mut next_auto_telemetry = Instant::now();
             let mut session_alive = true;
             let mut force_death_reconnect = false;
@@ -539,6 +586,9 @@ pub fn spawn_account_worker_with_data_dir(
                                     &mut auto_runner,
                                     &rong_than_store,
                                 );
+                                if let Some(runner) = auto_runner.as_mut() {
+                                    runner.set_boss_sync_bus(boss_sync_bus.clone());
+                                }
                                 let new_timer_cfg = (
                                     snap.settings.auto_disconnect_hours_enabled,
                                     snap.settings.auto_disconnect_minutes,
@@ -613,6 +663,9 @@ pub fn spawn_account_worker_with_data_dir(
                         if session_alive && auto_recovery_tick(Instant::now(), &mut snap, &mut active_auto, &mut auto_runner) {
                             force_death_reconnect = true;
                             session_alive = false;
+                        }
+                        if let Some(runner) = auto_runner.as_mut() {
+                            runner.set_boss_sync_bus(boss_sync_bus.clone());
                         }
                         if session_alive && disconnect_timer_expired(Instant::now(), &mut snap, &mut disconnect_deadline) {
                             disconnect_account_permanently(
@@ -1195,7 +1248,7 @@ fn handle_online_command_with_store(
                         kind.display_name()
                     ),
                 );
-                if kind == AutoKind::AutoSanBoss && snap.skills.is_empty() {
+                if kind.is_boss_hunt() && snap.skills.is_empty() {
                     out.push(build_request_update_skill());
                 }
                 if snap.death_recovery.is_blocking() {
@@ -1731,8 +1784,8 @@ fn handle_server_message(
         -24 => match parse_map_info(msg) {
             Ok(map) => {
                 if snap.map_id != map.map_id
-                    || (*active_auto == AutoKind::AutoSanBoss
-                        && snap.settings.auto_san_boss.fast_hunt_mode)
+                    || (active_auto.is_boss_hunt()
+                        && snap.settings.san_boss_config_for(*active_auto).fast_hunt_mode)
                 {
                     if let Some(runner) = auto_runner.as_mut() {
                         runner.prepare_map_change(&auto_context(snap));
@@ -2431,9 +2484,9 @@ fn death_recovery_tick(
         .action(now, snap.is_dead, session_ready(snap), enabled);
     match action {
         RecoveryAction::Revive => {
-            if *active == AutoKind::AutoSanBoss
-                && snap.settings.auto_san_boss.return_home_on_dead
-                && !snap.settings.auto_san_boss.revive_in_place_on_dead
+            if active.is_boss_hunt()
+                && snap.settings.san_boss_config_for(*active).return_home_on_dead
+                && !snap.settings.san_boss_config_for(*active).revive_in_place_on_dead
             {
                 pause_auto_for_death_recovery(
                     snap,
@@ -2610,16 +2663,19 @@ fn dispatch_san_boss_event(
     auto_runner: &mut Option<AutoRunner>,
     out: &mut Vec<Message>,
 ) {
+    if !active_auto.is_boss_hunt() || !session_ready(snap) || snap.death_recovery.is_blocking() {
+        return;
+    }
+    let sb = snap.settings.san_boss_config_for(*active_auto);
+    let priority_loot = sb.auto_pick
+        && (*active_auto == AutoKind::AutoSanQuaNoel
+            || (*active_auto == AutoKind::AutoSanVanKhi && sb.follow_only_no_attack));
     let always_dispatch = matches!(
         event,
         AutoEvent::CharDamaged { .. } | AutoEvent::ChatMap { .. }
     ) || (matches!(event, AutoEvent::MapItemAdded { .. })
-        && snap.settings.auto_san_boss.pick_while_fighting);
-    if *active_auto != AutoKind::AutoSanBoss
-        || (!always_dispatch && !snap.settings.auto_san_boss.fast_hunt_mode)
-        || !session_ready(snap)
-        || snap.death_recovery.is_blocking()
-    {
+        && (sb.pick_while_fighting || priority_loot));
+    if !always_dispatch && !sb.fast_hunt_mode {
         return;
     }
     if let Some(runner) = auto_runner.as_mut() {

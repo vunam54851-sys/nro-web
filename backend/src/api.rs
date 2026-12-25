@@ -106,7 +106,14 @@ impl World {
             if self.coordinator_reserves(id) {
                 continue;
             }
-            let Some(snapshot) = self.manager.snapshot(id) else {
+            let Some((snapshot_generation, no_restart_record)) =
+                self.manager.with_snapshot(id, |snapshot| {
+                    (
+                        snapshot.auto_restart_generation,
+                        snapshot.auto_restart_record.is_none(),
+                    )
+                })
+            else {
                 // Do not orphan a valid intent if a worker is temporarily absent.
                 if !self
                     .stored
@@ -120,9 +127,7 @@ impl World {
                 continue;
             };
             if let Some(generation) = self.auto_restart_dispatched.get(id) {
-                if snapshot.auto_restart_generation == *generation
-                    && snapshot.auto_restart_record.is_none()
-                {
+                if snapshot_generation == *generation && no_restart_record {
                     finished.push(id.clone());
                 }
             } else {
@@ -143,6 +148,19 @@ pub struct AppState {
     pub vault: Arc<Vault>,
     pub config: WebConfig,
     login_gate: Arc<Semaphore>,
+}
+
+fn parse_env_duration_ms(raw: Option<&str>, default_ms: u64, min_ms: u64, max_ms: u64) -> Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(min_ms, max_ms))
+        .unwrap_or(default_ms);
+    Duration::from_millis(ms)
+}
+
+fn env_duration_ms(name: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> Duration {
+    let raw = std::env::var(name).ok();
+    parse_env_duration_ms(raw.as_deref(), default_ms, min_ms, max_ms)
 }
 
 fn trade_now_ms() -> u64 {
@@ -182,7 +200,12 @@ impl AppState {
         let tick_vault = Arc::downgrade(&vault);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(50));
+                let mut ticker = tokio::time::interval(env_duration_ms(
+                    "NRO_COORDINATOR_TICK_MS",
+                    50,
+                    50,
+                    1000,
+                ));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut trade_retry_at = 0;
                 let mut auto_restart_retry_at = 0;
@@ -861,7 +884,7 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
     let mut fast = ToolSettings::default();
     fast.apply_fast_auto_delays();
     Json(
-        json!({"accounts":world.stored.accounts.accounts.iter().map(account_meta).collect::<Vec<_>>(),"presets":world.stored.presets,"servers":world.stored.accounts.servers,"defaults":ToolSettings::default(),"fast":fast,"supported_autos":["AutoDungNhanh","AutoMuaNhieu","AutoGop","NpcMenuHelper","AutoSanBoss","AutoTrichXuat","AutoFarmQuai","AutoRongThan"]}),
+        json!({"accounts":world.stored.accounts.accounts.iter().map(account_meta).collect::<Vec<_>>(),"presets":world.stored.presets,"servers":world.stored.accounts.servers,"defaults":ToolSettings::default(),"fast":fast,"supported_autos":["AutoDungNhanh","AutoMuaNhieu","AutoGop","NpcMenuHelper","AutoSanBoss","AutoSanQuaNoel","AutoSanVanKhi","AutoTrichXuat","AutoFarmQuai","AutoRongThan"]}),
     )
 }
 #[derive(Deserialize)]
@@ -891,7 +914,8 @@ async fn websocket(
         ))?;
     Ok(upgrade.max_message_size(4096).on_upgrade(move |mut socket| async move {
         let mut selected: Option<String> = None;
-        let mut timer = tokio::time::interval(Duration::from_millis(200));
+        let mut timer =
+            tokio::time::interval(env_duration_ms("NRO_WS_PUSH_MS", 200, 200, 2000));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut previous = String::new();
         loop {
@@ -928,6 +952,95 @@ fn valid_id(value: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
+fn validate_san_boss_config(
+    prefix: &str,
+    sb: &nro_autos::AutoSanBossConfig,
+    disconnect_on_hao_tai: bool,
+) -> Result<()> {
+    if disconnect_on_hao_tai && sb.skip_hao_tai {
+        return Err(bad(
+            "Không thể bật đồng thời Ngắt kết nối khi có Hao Tài và Bỏ qua boss Hao Tài",
+        ));
+    }
+    if !(50..=30_000).contains(&sb.delay_switch_boss_ms) {
+        return Err(bad(&format!("Invalid setting: {prefix}.delay_switch_boss_ms")));
+    }
+    if !(1..=999_999).contains(&sb.boss_damage_timeout_sec) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.boss_damage_timeout_sec"
+        )));
+    }
+    if !(0..=15_000).contains(&sb.boss_teleport_lead_ms) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.boss_teleport_lead_ms"
+        )));
+    }
+    if !(0..=5_000).contains(&sb.attack_after_pk_delay_ms) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.attack_after_pk_delay_ms"
+        )));
+    }
+    if !(500..=30_000).contains(&sb.early_attack_penalty_wait_ms) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.early_attack_penalty_wait_ms"
+        )));
+    }
+    if !(200..=60_000).contains(&sb.home_rescan_delay_ms) {
+        return Err(bad(&format!("Invalid setting: {prefix}.home_rescan_delay_ms")));
+    }
+    if !(5..=95).contains(&sb.eat_pean_percent) {
+        return Err(bad(&format!("Invalid setting: {prefix}.eat_pean_percent")));
+    }
+    if sb.selected_bosses_normal.len() > 256
+        || sb.selected_bosses_normal.iter().any(|s| s.len() > 128)
+    {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.selected_bosses_normal"
+        )));
+    }
+    if sb.selected_bosses_vip.len() > 256 || sb.selected_bosses_vip.iter().any(|s| s.len() > 128) {
+        return Err(bad(&format!("Invalid setting: {prefix}.selected_bosses_vip")));
+    }
+    if sb.selected_skill_ids.len() > 256 || sb.selected_skill_ids.iter().any(|&id| id < 0) {
+        return Err(bad(&format!("Invalid setting: {prefix}.selected_skill_ids")));
+    }
+    if sb.noel_item_ids.len() > 256 || sb.noel_item_ids.iter().any(|&id| id < 0) {
+        return Err(bad(&format!("Invalid setting: {prefix}.noel_item_ids")));
+    }
+    if !(1..=18).contains(&sb.linh_hoi_discard_types_count) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.linh_hoi_discard_types_count"
+        )));
+    }
+    if !(1..=99).contains(&sb.linh_hoi_min_keep_per_item) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.linh_hoi_min_keep_per_item"
+        )));
+    }
+    if !(1..=10_000_000).contains(&sb.linh_hoi_ruby_box_use_qty) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.linh_hoi_ruby_box_use_qty"
+        )));
+    }
+    if !(50..=3_000).contains(&sb.reroll_check_delay_ms) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.reroll_check_delay_ms"
+        )));
+    }
+    if !(1..=100).contains(&sb.max_reroll_attempts) {
+        return Err(bad(&format!(
+            "Invalid setting: {prefix}.max_reroll_attempts"
+        )));
+    }
+    if !(0..=3).contains(&sb.multi_acc_role) {
+        return Err(bad(&format!("Invalid setting: {prefix}.multi_acc_role")));
+    }
+    if !(1..=9).contains(&sb.multi_acc_group) {
+        return Err(bad(&format!("Invalid setting: {prefix}.multi_acc_group")));
+    }
+    Ok(())
+}
+
 fn validate_settings(settings: &ToolSettings) -> Result<()> {
     static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     let schema = SCHEMA.get_or_init(|| {
@@ -978,68 +1091,24 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
             }
         }
     }
-    let sb = &settings.auto_san_boss;
     if !(1..=10_080).contains(&settings.auto_disconnect_minutes) {
         return Err(bad("Invalid setting: auto_disconnect_minutes"));
     }
-    if settings.disconnect_on_hao_tai && sb.skip_hao_tai {
-        return Err(bad(
-            "Không thể bật đồng thời Ngắt kết nối khi có Hao Tài và Bỏ qua boss Hao Tài",
-        ));
-    }
-    if !(50..=30_000).contains(&sb.delay_switch_boss_ms) {
-        return Err(bad("Invalid setting: auto_san_boss.delay_switch_boss_ms"));
-    }
-    if !(1..=999_999).contains(&sb.boss_damage_timeout_sec) {
-        return Err(bad(
-            "Invalid setting: auto_san_boss.boss_damage_timeout_sec",
-        ));
-    }
-    if !(0..=15_000).contains(&sb.boss_teleport_lead_ms) {
-        return Err(bad("Invalid setting: auto_san_boss.boss_teleport_lead_ms"));
-    }
-    if !(0..=5_000).contains(&sb.attack_after_pk_delay_ms) {
-        return Err(bad(
-            "Invalid setting: auto_san_boss.attack_after_pk_delay_ms",
-        ));
-    }
-    if !(500..=30_000).contains(&sb.early_attack_penalty_wait_ms) {
-        return Err(bad(
-            "Invalid setting: auto_san_boss.early_attack_penalty_wait_ms",
-        ));
-    }
-    if !(200..=60_000).contains(&sb.home_rescan_delay_ms) {
-        return Err(bad("Invalid setting: auto_san_boss.home_rescan_delay_ms"));
-    }
-    if !(5..=95).contains(&sb.eat_pean_percent) {
-        return Err(bad("Invalid setting: auto_san_boss.eat_pean_percent"));
-    }
-    if sb.selected_bosses_normal.len() > 256
-        || sb.selected_bosses_normal.iter().any(|s| s.len() > 128)
-    {
-        return Err(bad("Invalid setting: auto_san_boss.selected_bosses_normal"));
-    }
-    if sb.selected_bosses_vip.len() > 256 || sb.selected_bosses_vip.iter().any(|s| s.len() > 128) {
-        return Err(bad("Invalid setting: auto_san_boss.selected_bosses_vip"));
-    }
-    if sb.selected_skill_ids.len() > 256 || sb.selected_skill_ids.iter().any(|&id| id < 0) {
-        return Err(bad("Invalid setting: auto_san_boss.selected_skill_ids"));
-    }
-    if !(1..=18).contains(&sb.linh_hoi_discard_types_count) {
-        return Err(bad(
-            "Invalid setting: auto_san_boss.linh_hoi_discard_types_count",
-        ));
-    }
-    if !(1..=99).contains(&sb.linh_hoi_min_keep_per_item) {
-        return Err(bad(
-            "Invalid setting: auto_san_boss.linh_hoi_min_keep_per_item",
-        ));
-    }
-    if !(1..=10_000_000).contains(&sb.linh_hoi_ruby_box_use_qty) {
-        return Err(bad(
-            "Invalid setting: auto_san_boss.linh_hoi_ruby_box_use_qty",
-        ));
-    }
+    validate_san_boss_config(
+        "auto_san_boss",
+        &settings.auto_san_boss,
+        settings.disconnect_on_hao_tai,
+    )?;
+    validate_san_boss_config(
+        "auto_san_qua_noel",
+        &settings.auto_san_qua_noel,
+        settings.disconnect_on_hao_tai,
+    )?;
+    validate_san_boss_config(
+        "auto_san_van_khi",
+        &settings.auto_san_van_khi,
+        settings.disconnect_on_hao_tai,
+    )?;
     let tx = &settings.auto_trich_xuat;
     if !(1..=86_400).contains(&tx.extract_delay_seconds) {
         return Err(bad(
@@ -1529,6 +1598,8 @@ async fn command(
                     | AutoKind::AutoGop
                     | AutoKind::NpcMenuHelper
                     | AutoKind::AutoSanBoss
+                    | AutoKind::AutoSanQuaNoel
+                    | AutoKind::AutoSanVanKhi
                     | AutoKind::AutoTrichXuat
                     | AutoKind::AutoFarmQuai
                     | AutoKind::AutoRongThan

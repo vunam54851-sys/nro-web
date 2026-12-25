@@ -1,8 +1,8 @@
-import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,bootstrapStepBadge,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
+import {AUTO_NAMES,BOOTSTRAP_POST_AUTOS,DRAGON_VILLAGE_PRESETS,DRAGON_WISH_OPTIONS,ITEM_BOSS_DETECTOR_NORMAL,ITEM_BOSS_DETECTOR_VIP,clone,stateTag,autoLabel,autoTag,nextId,visibleAccounts,totals,cleanSelection,getPath,setPath,parseField,manualAllowed,applyFastDelays,applyUseSpeedLevel,applyFastGopBuy,computeTradeTurns,computeItemTotalPerReceiver,computeMultiTradeTurns,bootstrapStepBadge,isNumericField,canRetryTravel,canCaptureMap,captureDestination,chooseShopItem,isSanBossActive,isSanQuaNoelActive,isSanVanKhiActive,parseNoelItemIds,toggleNoelItemId,bagItemCount,countPhapTacTypes,isAttackSkill,mergeBossRows,toggleBossName,toggleSkillId,selectAllLiveBosses,isTrichXuatActive,isFarmQuaiActive,isRongThanActive,canCaptureLocation,captureTrichXuatLocation,captureFarmQuaiLocation,parseMobTemplateFilter,groupBagConsumables,parseDurationSeconds,formatShortDuration,upsertTrichXuatItem,removeTrichXuatItem,formatCountdownSecs,hoursToMinutes,minutesToHoursText,toggleDisconnectOnHaoTai,filterCounts,hpPercent,statusTone,normalizeSettings,presetSummary} from './model.mjs';
 const $=id=>document.getElementById(id), fmt=value=>Number(value||0).toLocaleString('vi-VN');
 const base=String(window.NRO_CONFIG?.apiBase||'').replace(/\/$/,'');
 const split=Boolean(base && new URL(base).origin!==location.origin);
-const dashboardState=()=>({meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,draftAccountId:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,bootstrap:null,bootstrapDraft:null,bootstrapDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,csrf:'',token:'',logFollow:true,renderKey:null,savePreset:''});
+const dashboardState=()=>({meta:[],accounts:[],presets:{},servers:{},defaults:null,fast:null,detail:null,selected:null,checked:new Set(),filter:'all',search:'',tab:'overview',nav:'dashboard',draft:null,draftAccountId:null,dirty:false,section:'general',trade:null,tradeDraft:null,tradeDirty:false,bootstrap:null,bootstrapDraft:null,bootstrapDirty:false,sanBossTab:'normal',sanBossSearch:'',sanBossManual:'',sanBossLogFollow:true,sanBossDomAcc:null,sanBossDomTab:null,sanBossDomMode:null,sanBossPickerSig:'',sanBossLogSig:'',txLogFollow:true,txDomAcc:null,txLogSig:'',fqLogFollow:true,fqDomAcc:null,fqLogSig:'',fqSkillSig:'',rtLogFollow:true,rtDomAcc:null,rtLogSig:'',rtHistSig:'',rtHeaderSig:'',rtBallsSig:'',rowIdsSig:'',detailStatusSig:'',overviewDomAcc:null,bagSig:'',detailLogSig:'',socket:null,retry:null,retryMs:1000,loggedIn:false,csrf:'',token:'',logFollow:true,renderKey:null,savePreset:''});
 const S={...dashboardState(),token:sessionStorage.getItem('nro_session_token')||'',schema:[]};
 let session=new AbortController(), socketAttempt=0, worldRequest=0;
 const operations=new Set(), notifications=new Map();
@@ -159,9 +159,9 @@ function flushActiveInput(){
   }
 }
 function rerenderCurrentView(){
-  S.renderKey=null;S.sanBossDomAcc=null;S.txDomAcc=null;S.fqDomAcc=null;S.rtDomAcc=null;
+  S.renderKey=null;S.sanBossDomAcc=null;S.sanBossDomMode=null;S.txDomAcc=null;S.fqDomAcc=null;S.rtDomAcc=null;
   if(S.nav==='dashboard')renderDetail(true);
-  if(S.nav==='sanboss')renderSanBoss(true);
+  if(S.nav==='sanboss'||S.nav==='sannoel'||S.nav==='sanvankhi')renderBossHunt(S.nav,true);
   if(S.nav==='trichxuat')renderTrichXuat(true);
   if(S.nav==='farmquai')renderFarmQuai(true);
   if(S.nav==='rongthan')renderRongThan(true);
@@ -172,7 +172,7 @@ function syncDraftFromWorld({clearDirty=true}={}){
   if(clearDirty)S.dirty=false;
   rerenderCurrentView();
 }
-const secondaryViews=['trade','bootstrap','sanboss','trichxuat','farmquai','rongthan'];
+const secondaryViews=['trade','bootstrap','sanboss','sannoel','sanvankhi','trichxuat','farmquai','rongthan'];
 function closeSocket(){
   clearTimeout(S.retry);S.retry=null;
   const socket=S.socket;S.socket=null;
@@ -212,7 +212,7 @@ function acceptWorld(data){
   if(data.bootstrap){S.bootstrap=data.bootstrap;if(!S.bootstrapDraft||(S.bootstrap.running&&!$('dialog').open)||(!S.bootstrapDirty&&!$('dialog').open))S.bootstrapDraft=clone(data.bootstrap.config);}
   if(S.detail)ensureDraft(S.detail);
   if(S.nav==='dashboard'){renderRows();renderMetrics();renderDetail();}
-  if(S.nav==='trade')renderTrade();if(S.nav==='bootstrap')renderBootstrap();if(S.nav==='sanboss')renderSanBoss(false);if(S.nav==='trichxuat')renderTrichXuat(false);if(S.nav==='farmquai')renderFarmQuai(false);if(S.nav==='rongthan')renderRongThan(false);setText($('last-update'),`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`);
+  if(S.nav==='trade')renderTrade();if(S.nav==='bootstrap')renderBootstrap();if(S.nav==='sanboss'||S.nav==='sannoel'||S.nav==='sanvankhi')renderBossHunt(S.nav,false);if(S.nav==='trichxuat')renderTrichXuat(false);if(S.nav==='farmquai')renderFarmQuai(false);if(S.nav==='rongthan')renderRongThan(false);setText($('last-update'),`Cập nhật ${new Date().toLocaleTimeString('vi-VN')}`);
 }
 async function loadWorld(){
   const owner=session,selected=S.selected,request=++worldRequest;
@@ -256,7 +256,7 @@ async function selectAccount(id){
   rerenderCurrentView();
   if(S.socket?.readyState===WebSocket.OPEN)S.socket.send(JSON.stringify({account:id}));
   await loadWorld();
-  if(S.nav==='sanboss')renderSanBoss(true);
+  if(S.nav==='sanboss'||S.nav==='sannoel'||S.nav==='sanvankhi')renderBossHunt(S.nav,true);
   if(S.nav==='trichxuat')renderTrichXuat(true);
   if(S.nav==='farmquai')renderFarmQuai(true);
   if(S.nav==='rongthan')renderRongThan(true);
@@ -690,6 +690,8 @@ const NAV_HEADERS={
   trade:{eyebrow:'TỰ ĐỘNG HÓA · GIAO DỊCH 2 CHIỀU',title:'Auto Giao Dịch',subtitle:'Hỗ trợ 2 chiều: Gom đồ (Nhiều → 1) và Phát đồ (1 → Nhiều) với đa vật phẩm & số lần.'},
   bootstrap:{eyebrow:'TỰ ĐỘNG HÓA · TẠO ACC TREO',title:'Tạo Acc Treo',subtitle:'Ra làng mua Capsule VIP 194, bay qua Acc gửi nhận đồ (1→Nhiều), rồi bay Đảo Kamê đổi hết vé Zeno.'},
   sanboss:{eyebrow:'TỰ ĐỘNG HÓA · SĂN BOSS',title:'Auto Săn Boss',subtitle:'Theo dõi hàng đợi 15s, chọn máy dò Boss 1296/1728 và tự cứu khi chết.'},
+  sannoel:{eyebrow:'TỰ ĐỘNG HÓA · SĂN QUÀ NOEL',title:'Auto Săn Quà Noel',subtitle:'Kế thừa Săn Boss với danh sách boss riêng, ưu tiên nhặt quà ngay đúng khu boss (cộng bù quá dame & lúc phạt 5s).'},
+  sanvankhi:{eyebrow:'TỰ ĐỘNG HÓA · SĂN VẬN KHÍ',title:'Auto Săn Vận Khí',subtitle:'Danh sách boss riêng với tùy chọn "Chỉ tele theo" (bám theo boss không đánh, tự nhặt đồ rơi).'},
   trichxuat:{eyebrow:'TỰ ĐỘNG HÓA · TRÍCH XUẤT',title:'Auto Trích Xuất TT',subtitle:'Quay lại đúng Map · Khu · Tọa độ và tự động dùng item theo bộ đếm giờ.'},
   farmquai:{eyebrow:'TỰ ĐỘNG HÓA · FARM QUÁI',title:'Auto Farm Quái',subtitle:'Xoay vòng đa skill, tự tránh Boss/người chơi và quản lý vật phẩm hỗ trợ.'},
   rongthan:{eyebrow:'TỰ ĐỘNG HÓA · RỒNG THẦN',title:'Auto Gọi Rồng Thần',subtitle:'Tự kiểm tra NR 1s, ngắt kết nối đếm ngược, tự đăng nhập sớm và spam gọi ước Rồng Thần.'},
@@ -701,6 +703,8 @@ function setNav(target){
   $('trade-view').hidden=target!=='trade';
   $('bootstrap-view').hidden=target!=='bootstrap';
   $('sanboss-view').hidden=target!=='sanboss';
+  if($('sannoel-view'))$('sannoel-view').hidden=target!=='sannoel';
+  if($('sanvankhi-view'))$('sanvankhi-view').hidden=target!=='sanvankhi';
   $('trichxuat-view').hidden=target!=='trichxuat';
   $('farmquai-view').hidden=target!=='farmquai';
   $('rongthan-view').hidden=target!=='rongthan';
@@ -712,9 +716,9 @@ function setNav(target){
   if(target==='dashboard'){renderRows();renderMetrics();renderDetail(true);}
   if(target==='trade')renderTrade(true);
   if(target==='bootstrap')renderBootstrap(true);
-  if(target==='sanboss'){
+  if(target==='sanboss'||target==='sannoel'||target==='sanvankhi'){
     if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id),'select');
-    renderSanBoss(true);
+    renderBossHunt(target,true);
   }
   if(target==='trichxuat'){
     if(!S.selected && S.accounts.length)perform(()=>selectAccount(S.accounts[0].id),'select');
@@ -1148,14 +1152,38 @@ function renderBootstrap(force=false){
     E('div',{class:'trade-bottom'},runBox,logBox,statBox)));
 }
 
-function markSanBossDirty(){
+const BOSS_HUNT_MODES={
+  sanboss:{
+    navKey:'sanboss',viewId:'sanboss-view',kind:'AutoSanBoss',cfgKey:'auto_san_boss',p:'sb',
+    title:'Auto Săn Boss',configTitle:'Cấu hình Auto Săn Boss',
+    startLabel:'Chạy Auto Săn Boss',stopLabel:'Dừng Săn Boss',logTitle:'Log Săn Boss',statTitle:'Thống kê Săn Boss',
+    runHint:'Khi bấm Chạy sẽ tự lưu cấu hình nháp đang chỉnh. Chết/kẹt tự cứu và nối lại tiếp tục Săn Boss.',
+    activeFn:isSanBossActive,showPhapTac:true,showNoelFilter:false,showFollowOnly:false,
+  },
+  sannoel:{
+    navKey:'sannoel',viewId:'sannoel-view',kind:'AutoSanQuaNoel',cfgKey:'auto_san_qua_noel',p:'sn',
+    title:'Auto Săn Quà Noel',configTitle:'Cấu hình Auto Săn Quà Noel',
+    startLabel:'Chạy Săn Quà Noel',stopLabel:'Dừng Săn Quà Noel',logTitle:'Log Săn Quà Noel',statTitle:'Thống kê Săn Quà Noel',
+    runHint:'Danh sách boss riêng biệt. Ưu tiên nhặt quà ngay đúng khu boss (cộng bù quá dame & lúc phạt 5s).',
+    activeFn:isSanQuaNoelActive,showPhapTac:false,showNoelFilter:true,showFollowOnly:false,
+  },
+  sanvankhi:{
+    navKey:'sanvankhi',viewId:'sanvankhi-view',kind:'AutoSanVanKhi',cfgKey:'auto_san_van_khi',p:'svk',
+    title:'Auto Săn Vận Khí',configTitle:'Cấu hình Auto Săn Vận Khí',
+    startLabel:'Chạy Săn Vận Khí',stopLabel:'Dừng Săn Vận Khí',logTitle:'Log Săn Vận Khí',statTitle:'Thống kê Săn Vận Khí',
+    runHint:'Danh sách boss riêng biệt. Bật "Chỉ tele theo" để bám theo boss không đánh & tự nhặt đồ rơi.',
+    activeFn:isSanVanKhiActive,showPhapTac:false,showNoelFilter:false,showFollowOnly:true,
+  },
+};
+function markSanBossDirty(prefix='sb'){
   S.dirty=true;
-  const note=$('sb-dirty-note');
+  const note=$(`${prefix}-dirty-note`);
   if(note){note.textContent='Có thay đổi chưa lưu';note.className='dirty-note is-dirty';}
 }
 function sanBossPickerSignature(detail,cfg){
   return [
     detail.account_id,
+    S.sanBossDomMode||'',
     S.sanBossTab,
     S.sanBossSearch,
     (detail.boss_list_normal||[]).map(e=>`${e.name}:${e.info}:${e.info2}`).join(';'),
@@ -1170,8 +1198,8 @@ function sanBossLogSignature(detail){
   const logs=detail.logs||[], last=logs[logs.length-1];
   return `${logs.length}|${last?.time||''}|${last?.message||''}`;
 }
-function updateSanBossTabBadges(cfg){
-  const bN=$('sb-tab-normal'),bV=$('sb-tab-vip'),bS=$('sb-tab-skills');
+function updateSanBossTabBadges(cfg,p='sb'){
+  const bN=$(`${p}-tab-normal`),bV=$(`${p}-tab-vip`),bS=$(`${p}-tab-skills`);
   if(bN)bN.textContent=`Boss thường 1296 (${(cfg.selected_bosses_normal||[]).length})`;
   if(bV)bV.textContent=`Boss VIP 1728 (${(cfg.selected_bosses_vip||[]).length})`;
   if(bS){
@@ -1179,8 +1207,27 @@ function updateSanBossTabBadges(cfg){
     bS.textContent=`Skill đánh Boss (${n?n:'Tự động'})`;
   }
 }
-function renderSanBossPickerRows(detail,cfg){
-  const listEl=$('sb-picker-list');if(!listEl)return;
+function pickNoelBagItemsDialog(detail,cfg,onUpdated){
+  const grouped=groupBagConsumables(detail);
+  const wrap=E('div',{class:'dialog-form'});
+  if(!grouped.length){
+    wrap.append(E('p',{class:'subtle-note'},'Hành trang trống hoặc chưa kết nối Online.'));
+  }else{
+    for(const item of grouped){
+      const selected=(cfg.noel_item_ids||[]).map(Number).includes(item.template_id);
+      const cb=E('input',{type:'checkbox',checked:selected,onChange:e=>{
+        cfg.noel_item_ids=toggleNoelItemId(cfg.noel_item_ids,item.template_id,e.target.checked);
+        cfg.noel_auto_pick_all=cfg.noel_item_ids.length===0;
+        onUpdated();
+      }});
+      wrap.append(E('label',{class:'field checkbox'},cb,E('span',{},`[${item.template_id}] ${item.name} (x${fmt(item.total_quantity)})`)));
+    }
+  }
+  const done=E('button',{class:'primary',type:'button',onClick:()=>finishDialog(true)},'Xong');
+  openDialog('Chọn vật phẩm quà từ hành trang',E('div',{},wrap,E('div',{class:'action-row mt-xs'},done)));
+}
+function renderSanBossPickerRows(detail,cfg,p='sb'){
+  const listEl=$(`${p}-picker-list`);if(!listEl)return;
   const prevScroll=listEl.scrollTop;
   if(S.sanBossTab==='skills'){
     const skills=(detail.skills||[]).filter(isAttackSkill);
@@ -1191,7 +1238,7 @@ function renderSanBossPickerRows(detail,cfg){
       listEl.replaceChildren(...skills.map(sk=>{
         const cb=E('input',{type:'checkbox',checked:chosen.has(sk.template_id),onChange:e=>{
           cfg.selected_skill_ids=toggleSkillId(cfg.selected_skill_ids,sk.template_id,e.target.checked);
-          markSanBossDirty();updateSanBossTabBadges(cfg);
+          markSanBossDirty(p);updateSanBossTabBadges(cfg,p);
           S.sanBossPickerSig=sanBossPickerSignature(detail,cfg);
         }});
         return E('div',{class:'sanboss-picker-row'},
@@ -1203,7 +1250,7 @@ function renderSanBossPickerRows(detail,cfg){
     const live=isVip?(detail.boss_list_vip||[]):(detail.boss_list_normal||[]);
     const selected=isVip?(cfg.selected_bosses_vip||[]):(cfg.selected_bosses_normal||[]);
     const rows=mergeBossRows(live,selected,S.sanBossSearch);
-    const btnAll=$('sb-btn-select-all'),btnClear=$('sb-btn-clear-all');
+    const btnAll=$(`${p}-btn-select-all`),btnClear=$(`${p}-btn-clear-all`);
     if(btnAll)btnAll.disabled=!live.length;
     if(btnClear)btnClear.disabled=!selected.length;
     if(!rows.length){
@@ -1213,8 +1260,8 @@ function renderSanBossPickerRows(detail,cfg){
         const cb=E('input',{type:'checkbox',checked:row.selected,onChange:e=>{
           if(isVip)cfg.selected_bosses_vip=toggleBossName(cfg.selected_bosses_vip,row.name,e.target.checked);
           else cfg.selected_bosses_normal=toggleBossName(cfg.selected_bosses_normal,row.name,e.target.checked);
-          markSanBossDirty();updateSanBossTabBadges(cfg);
-          if($('sb-btn-clear-all'))$('sb-btn-clear-all').disabled=!(isVip?cfg.selected_bosses_vip:cfg.selected_bosses_normal).length;
+          markSanBossDirty(p);updateSanBossTabBadges(cfg,p);
+          if($(`${p}-btn-clear-all`))$(`${p}-btn-clear-all`).disabled=!(isVip?cfg.selected_bosses_vip:cfg.selected_bosses_normal).length;
           S.sanBossPickerSig=sanBossPickerSignature(detail,cfg);
         }});
         const statusEl=row.live
@@ -1227,8 +1274,9 @@ function renderSanBossPickerRows(detail,cfg){
   listEl.scrollTop=prevScroll;
   S.sanBossPickerSig=sanBossPickerSignature(detail,cfg);
 }
-function updateSanBossLiveSections(detail,cfg){
-  const sel=$('sb-account-select');
+function updateSanBossLiveSections(detail,cfg,mode=BOSS_HUNT_MODES.sanboss){
+  const p=mode.p;
+  const sel=$(`${p}-account-select`);
   if(sel){
     for(const opt of sel.options){
       const acc=S.accounts.find(a=>a.id===opt.value);
@@ -1237,55 +1285,66 @@ function updateSanBossLiveSections(detail,cfg){
     if(sel.value!==detail.account_id)sel.value=detail.account_id;
   }
   const row=S.accounts.find(a=>a.id===detail.account_id);
-  const meta=$('sb-live-header');
+  const meta=$(`${p}-live-header`);
   if(meta){
     const mapText=detail.map_name?`${detail.map_name} · Khu ${detail.zone_id}`:'Chưa vào map';
     const restartEl=detail.auto_restart_remaining_secs!=null?E('span',{class:'badge wait'},`Khôi phục sau ${detail.auto_restart_remaining_secs}s (${detail.auto_restart_attempts}/2)`):null;
     const discBadge=detail.auto_disconnect_remaining_secs!=null?E('span',{class:'badge wait'},`Ngắt sau ${formatCountdownSecs(detail.auto_disconnect_remaining_secs)}`):null;
     meta.replaceChildren(row?badge(row):'',E('span',{},`${detail.server} · ${detail.char_name||detail.username}`),E('span',{},mapText),E('span',{class:'hp-text'},`${fmt(detail.hp)} HP · ${fmt(detail.mp)} KI`),restartEl,discBadge);
   }
-  const active=isSanBossActive(detail.auto_status);
+  const active=mode.activeFn(detail.auto_status);
   const online=detail.connection==='Online';
-  const startBtn=$('sb-start-btn'),stopBtn=$('sb-stop-btn');
+  const startBtn=$(`${p}-start-btn`),stopBtn=$(`${p}-stop-btn`);
   if(startBtn&&stopBtn){
     startBtn.hidden=active;stopBtn.hidden=!active;
     startBtn.disabled=!online;
   }
-  for(const [id,needOnline] of [['sb-btn-scan-normal',true],['sb-btn-scan-vip',true],['sb-btn-scan-skills',true]]){
+  for(const [id,needOnline] of [[`${p}-btn-scan-normal`,true],[`${p}-btn-scan-vip`,true],[`${p}-btn-scan-skills`,true]]){
     const btn=$(id);if(btn)btn.disabled=!online&&needOnline;
   }
-  const stats=detail.san_boss_stats||{killed_count:0,ks_count:0,skipped_count:0,active_skip_count:0,active_boss_name:'',damage_elapsed_ms:0,state_label:''};
-  const stEl=$('sb-status-text');
-  if(stEl)stEl.textContent=`TT: ${stats.state_label||autoLabel(detail.auto_status)||'Sẵn sàng'}`;
+  const stats=detail.san_boss_stats||{killed_count:0,ks_count:0,skipped_count:0,active_skip_count:0,active_boss_name:'',damage_elapsed_ms:0,state_label:'',picked_item_count:0,reroll_attempt_count:0,total_reroll_count:0,reported_boss_count:0,last_synced_hint:''};
+  const stEl=$(`${p}-status-text`);
+  if(stEl)stEl.textContent=`TT: ${active?(stats.state_label||autoLabel(detail.auto_status)):(autoLabel(detail.auto_status)||'Sẵn sàng')}`;
   const killedNum=Number(stats.killed_count||0),ksNum=Number(stats.ks_count||0),totalEnc=killedNum+ksNum;
-  const killedEl=$('sb-killed');if(killedEl)killedEl.textContent=`Đã hạ (của mình): ${fmt(killedNum)}${totalEnc>0?` (${Math.round(killedNum*100/totalEnc)}%)`:''}`;
-  const ksEl=$('sb-ks');if(ksEl)ksEl.textContent=fmt(ksNum);
-  const skippedEl=$('sb-skipped');if(skippedEl)skippedEl.textContent=cfg.fight_until_boss_dead?`${fmt(stats.skipped_count)} (tắt bỏ qua)`:`${fmt(stats.skipped_count)} (>${cfg.boss_damage_timeout_sec}s)`;
-  const activeSkipEl=$('sb-active-skip');if(activeSkipEl)activeSkipEl.textContent=fmt(stats.active_skip_count);
-  const targetEl=$('sb-target');if(targetEl)targetEl.textContent=stats.active_boss_name||'Chưa có';
-  const dmgEl=$('sb-damage-time');if(dmgEl)dmgEl.textContent=stats.damage_elapsed_ms>0?(cfg.fight_until_boss_dead?`${(stats.damage_elapsed_ms/1000).toFixed(1)}s (tới chết)`:`${(stats.damage_elapsed_ms/1000).toFixed(1)}s / ${cfg.boss_damage_timeout_sec}s`):'—';
+  const killedEl=$(`${p}-killed`);if(killedEl)killedEl.textContent=`Đã hạ (của mình): ${fmt(killedNum)}${totalEnc>0?` (${Math.round(killedNum*100/totalEnc)}%)`:''}`;
+  const pickedEl=$(`${p}-picked`);if(pickedEl)pickedEl.textContent=fmt(stats.picked_item_count||0);
+  const rerollEl=$(`${p}-reroll`);if(rerollEl)rerollEl.textContent=`${fmt(stats.reroll_attempt_count||0)}/${cfg.max_reroll_attempts??25} (Tổng: ${fmt(stats.total_reroll_count||0)})`;
+  const syncEl=$(`${p}-sync-hint`);
+  if(syncEl){
+    const role=Number(cfg.multi_acc_role||0);
+    if(role===0)syncEl.textContent='Độc lập';
+    else if(role===1)syncEl.textContent=`Báo: ${fmt(stats.reported_boss_count||0)}${stats.last_synced_hint?` · ${stats.last_synced_hint}`:''}`;
+    else syncEl.textContent=stats.last_synced_hint||`Nhóm #${cfg.multi_acc_group??1}`;
+  }
+  const ksEl=$(`${p}-ks`);if(ksEl)ksEl.textContent=fmt(ksNum);
+  const skippedEl=$(`${p}-skipped`);if(skippedEl)skippedEl.textContent=cfg.fight_until_boss_dead?`${fmt(stats.skipped_count)} (đang tắt — đánh tới chết)`:`${fmt(stats.skipped_count)} (>${cfg.boss_damage_timeout_sec}s)`;
+  const activeSkipEl=$(`${p}-active-skip`);if(activeSkipEl)activeSkipEl.textContent=fmt(stats.active_skip_count);
+  const targetEl=$(`${p}-target`);if(targetEl)targetEl.textContent=stats.active_boss_name||'Chưa có';
+  const dmgEl=$(`${p}-damage-time`);if(dmgEl)dmgEl.textContent=(mode.showFollowOnly&&cfg.follow_only_no_attack)?'Chỉ tele theo':(stats.damage_elapsed_ms>0?(cfg.fight_until_boss_dead?`${(stats.damage_elapsed_ms/1000).toFixed(1)}s (tới chết)`:`${(stats.damage_elapsed_ms/1000).toFixed(1)}s / ${cfg.boss_damage_timeout_sec}s`):'—');
   const cntN=bagItemCount(detail,ITEM_BOSS_DETECTOR_NORMAL),cntV=bagItemCount(detail,ITEM_BOSS_DETECTOR_VIP);
-  const detN=$('sb-det-normal'),detV=$('sb-det-vip');
+  const detN=$(`${p}-det-normal`),detV=$(`${p}-det-vip`);
   if(detN)detN.textContent=cntN>0?`Có (${fmt(cntN)})`:'Hết';
   if(detV)detV.textContent=cntV>0?`Có (${fmt(cntV)})`:'Hết';
-  const ptOrbs=$('sb-pt-orbs'),ptProg=$('sb-pt-progress'),ptDone=$('sb-pt-done'),ptState=$('sb-pt-state');
-  const orbsOwned=active?(stats.phap_tac_types_owned??countPhapTacTypes(detail)):countPhapTacTypes(detail);
-  if(ptOrbs)ptOrbs.textContent=`${orbsOwned} / 18 loại`;
-  if(ptProg)ptProg.textContent=stats.phap_tac_progress_pct!=null?`${stats.phap_tac_progress_pct}% / 100%`:'—';
-  if(ptDone)ptDone.textContent=`${fmt(stats.phap_tac_done_count||0)} lần`;
-  if(ptState)ptState.textContent=active?(stats.phap_tac_state_label||'Đang gom'):(cfg.auto_linh_hoi_phap_tac?'Đang bật (chờ chạy)':'Đang tắt');
-  const discEl=$('sb-disc-countdown');
+  if(mode.showPhapTac){
+    const ptOrbs=$(`${p}-pt-orbs`),ptProg=$(`${p}-pt-progress`),ptDone=$(`${p}-pt-done`),ptState=$(`${p}-pt-state`);
+    const orbsOwned=active?(stats.phap_tac_types_owned??countPhapTacTypes(detail)):countPhapTacTypes(detail);
+    if(ptOrbs)ptOrbs.textContent=`${orbsOwned} / 18 loại`;
+    if(ptProg)ptProg.textContent=stats.phap_tac_progress_pct!=null?`${stats.phap_tac_progress_pct}% / 100%`:'—';
+    if(ptDone)ptDone.textContent=`${fmt(stats.phap_tac_done_count||0)} lần`;
+    if(ptState)ptState.textContent=active?(stats.phap_tac_state_label||'Đang gom'):(cfg.auto_linh_hoi_phap_tac?'Đang bật (chờ chạy)':'Đang tắt');
+  }
+  const discEl=$(`${p}-disc-countdown`);
   if(discEl){
     if(!S.draft?.auto_disconnect_hours_enabled)discEl.textContent='Đang tắt';
     else if(detail.auto_disconnect_remaining_secs!=null)discEl.textContent=`Còn ${formatCountdownSecs(detail.auto_disconnect_remaining_secs)}${detail.auto_disconnect_at_label?` (${detail.auto_disconnect_at_label})`:''}`;
     else discEl.textContent='Đang bật · đợi kết nối';
   }
-  const qTitle=$('sb-queue-title');
+  const qTitle=$(`${p}-queue-title`);
   if(qTitle)qTitle.textContent=`Hàng đợi Boss (15s · bay khi ≤${cfg.boss_teleport_lead_ms??1000}ms)`;
   const q=stats.boss_queue||[];
-  const qCount=$('sb-queue-count');
+  const qCount=$(`${p}-queue-count`);
   if(qCount)qCount.textContent=q.length?`${q.length} boss`:'Trống';
-  const qList=$('sb-queue-list');
+  const qList=$(`${p}-queue-list`);
   if(qList){
     qList.replaceChildren(...(q.length
       ?q.map(b=>E('div',{class:'sanboss-queue-item',title:b.info||''},
@@ -1295,53 +1354,59 @@ function updateSanBossLiveSections(detail,cfg){
       :[E('p',{class:'subtle-note m-0'},'Chưa có boss đang chọn nào trong hàng đợi.')]));
   }
 
-  const logScroll=$('sb-log-scroll');
+  const logScroll=$(`${p}-log-scroll`);
   const nextLogSig=sanBossLogSignature(detail);
   if(logScroll && nextLogSig!==S.sanBossLogSig){
     const prevTop=logScroll.scrollTop;
     const logs=detail.logs||[];
     logScroll.replaceChildren(...(logs.length
       ?logs.map(l=>E('div',{class:`log-entry ${l.level}`},E('time',{},l.time),l.message))
-      :[E('p',{class:'subtle-note'},'Log săn boss sẽ xuất hiện tại đây khi kết nối hoặc chạy Auto.')]));
+      :[E('p',{class:'subtle-note'},`Log ${mode.title} sẽ xuất hiện tại đây khi kết nối hoặc chạy Auto.`)]));
     if(S.sanBossLogFollow)logScroll.scrollTop=logScroll.scrollHeight;
     else logScroll.scrollTop=prevTop;
     S.sanBossLogSig=nextLogSig;
   }
   const nextPickerSig=sanBossPickerSignature(detail,cfg);
-  if(nextPickerSig!==S.sanBossPickerSig && !$('sb-picker-list')?.contains(document.activeElement)){
-    updateSanBossTabBadges(cfg);
-    renderSanBossPickerRows(detail,cfg);
+  if(nextPickerSig!==S.sanBossPickerSig && !$(`${p}-picker-list`)?.contains(document.activeElement)){
+    updateSanBossTabBadges(cfg,p);
+    renderSanBossPickerRows(detail,cfg,p);
   }
 }
 function renderSanBoss(force=false){
-  const root=$('sanboss-view');if(!root||root.hidden)return;
+  renderBossHunt('sanboss',force);
+}
+function renderBossHunt(navKey='sanboss',force=false){
+  const mode=BOSS_HUNT_MODES[navKey]||BOSS_HUNT_MODES.sanboss;
+  const p=mode.p;
+  const root=$(mode.viewId);if(!root||root.hidden)return;
   if(!S.accounts.length){
-    S.sanBossDomAcc=null;
-    root.replaceChildren(E('div',{class:'empty-state'},E('div',{class:'empty-symbol'},'⚔'),E('h3',{},'Chưa có tài khoản để Săn Boss'),E('p',{},'Thêm tài khoản game ở tab Tài khoản trước khi cấu hình Auto Săn Boss.'),E('button',{class:'primary',onClick:()=>accountDialog()},'＋ Thêm tài khoản')));
+    S.sanBossDomAcc=null;S.sanBossDomMode=null;
+    root.replaceChildren(E('div',{class:'empty-state'},E('div',{class:'empty-symbol'},'⚔'),E('h3',{},`Chưa có tài khoản để ${mode.title}`),E('p',{},`Thêm tài khoản game ở tab Tài khoản trước khi cấu hình ${mode.title}.`),E('button',{class:'primary',onClick:()=>accountDialog()},'＋ Thêm tài khoản')));
     return;
   }
   const detail=S.detail;
   if(!detail){
-    S.sanBossDomAcc=null;
+    S.sanBossDomAcc=null;S.sanBossDomMode=null;
     const pick=selectOptions(S.accounts.map(a=>[a.id,`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'})`]),S.selected||S.accounts[0].id);
     listen(pick,'change',()=>perform(()=>selectAccount(pick.value),'select'));
     root.replaceChildren(E('div',{class:'sanboss-top'},E('div',{class:'sanboss-account-bar'},E('strong',{},'Chọn tài khoản:'),pick,E('button',{class:'primary',onClick:()=>perform(()=>selectAccount(pick.value),'select')},'Tải dữ liệu acc'))));
     return;
   }
   ensureDraft(detail);
-  const cfg=S.draft.auto_san_boss;
-  if(!force && S.sanBossDomAcc===detail.account_id && S.sanBossDomTab===S.sanBossTab && $('sb-log-scroll')){
-    updateSanBossLiveSections(detail,cfg);
+  const cfg=(S.draft[mode.cfgKey]??={});
+  if(!force && S.sanBossDomMode===mode.navKey && S.sanBossDomAcc===detail.account_id && S.sanBossDomTab===S.sanBossTab && $(`${p}-log-scroll`)){
+    updateSanBossLiveSections(detail,cfg,mode);
     return;
   }
+  S.sanBossDomMode=mode.navKey;
   S.sanBossDomAcc=detail.account_id;
   S.sanBossDomTab=S.sanBossTab;
   S.sanBossLogSig='';
 
-  const accSelect=E('select',{id:'sb-account-select','aria-label':'Chọn tài khoản Săn Boss',onChange:e=>perform(()=>selectAccount(e.target.value),'select')},
+  const accSelect=E('select',{id:`${p}-account-select`,'aria-label':`Chọn tài khoản ${mode.title}`,onChange:e=>perform(()=>selectAccount(e.target.value),'select')},
     ...S.accounts.map(a=>E('option',{value:a.id,selected:a.id===detail.account_id},`${a.id} · ${a.name===a.id?a.username:a.name} (${a.online?'Online':'Offline'} · Hạ: ${fmt(a.san_boss_killed||0)})`)));
   const topBar=E('div',{class:'sanboss-top'},
-    E('div',{class:'sanboss-account-bar'},E('strong',{},'Tài khoản:'),accSelect,E('div',{id:'sb-live-header',class:'sanboss-live-meta'})),
+    E('div',{class:'sanboss-account-bar'},E('strong',{},'Tài khoản:'),accSelect,E('div',{id:`${p}-live-header`,class:'sanboss-live-meta'})),
     E('div',{class:'action-row m-0'},
       E('button',{class:'accent-text',onClick:()=>command('connect',[detail.account_id])},'Kết nối'),
       E('button',{onClick:()=>command('disconnect',[detail.account_id])},'Ngắt'),
@@ -1349,14 +1414,14 @@ function renderSanBoss(force=false){
       E('button',{onClick:()=>command('return_home',[detail.account_id])},'Về nhà')));
 
   const configCol=E('div',{class:'sanboss-col sanboss-config-col'},
-    E('div',{class:'sanboss-col-head'},E('h3',{},'Cấu hình Auto Săn Boss'),E('span',{id:'sb-dirty-note',class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa lưu':'Đã đồng bộ')));
+    E('div',{class:'sanboss-col-head'},E('h3',{},mode.configTitle),E('span',{id:`${p}-dirty-note`,class:`dirty-note ${S.dirty?'is-dirty':'is-synced'}`},S.dirty?'Có thay đổi chưa lưu':'Đã đồng bộ')));
   const sbBool=(key,label)=>{
-    const cb=E('input',{type:'checkbox',checked:Boolean(cfg[key]),onChange:e=>{cfg[key]=e.target.checked;markSanBossDirty();}});
+    const cb=E('input',{type:'checkbox',checked:Boolean(cfg[key]),onChange:e=>{cfg[key]=e.target.checked;markSanBossDirty(p);}});
     return E('label',{class:'field checkbox'},cb,E('span',{},label));
   };
   const sbNum=(key,label,min,max)=>{
     const input=E('input',{type:'number',min,max,step:1,required:true,value:cfg[key],'aria-label':label});
-    const sync=()=>{input.setCustomValidity('');if(!input.checkValidity())return;try{cfg[key]=parseField(input.value,'number');markSanBossDirty();}catch(err){input.setCustomValidity(err.message);}};
+    const sync=()=>{input.setCustomValidity('');if(!input.checkValidity())return;try{cfg[key]=parseField(input.value,'number');markSanBossDirty(p);}catch(err){input.setCustomValidity(err.message);}};
     input.addEventListener('input',sync);input.addEventListener('change',sync);
     return E('label',{class:'field'},E('span',{},label),input);
   };
@@ -1372,19 +1437,39 @@ function renderSanBoss(force=false){
   if(cfg.linh_hoi_discard_types_count===undefined)cfg.linh_hoi_discard_types_count=3;
   if(cfg.linh_hoi_min_keep_per_item===undefined)cfg.linh_hoi_min_keep_per_item=2;
   if(cfg.linh_hoi_ruby_box_use_qty===undefined)cfg.linh_hoi_ruby_box_use_qty=25000;
+  if(cfg.noel_auto_pick_all===undefined)cfg.noel_auto_pick_all=true;
+  if(!Array.isArray(cfg.noel_item_ids))cfg.noel_item_ids=[];
+  if(cfg.follow_only_no_attack===undefined)cfg.follow_only_no_attack=mode.showFollowOnly;
+  if(cfg.detector_reroll===undefined)cfg.detector_reroll=true;
+  if(cfg.reroll_check_delay_ms===undefined)cfg.reroll_check_delay_ms=400;
+  if(cfg.max_reroll_attempts===undefined)cfg.max_reroll_attempts=25;
+  if(cfg.multi_acc_role===undefined)cfg.multi_acc_role=0;
+  if(cfg.multi_acc_group===undefined)cfg.multi_acc_group=1;
+
   const timeoutField=sbNum('boss_damage_timeout_sec','Quá dame (giây)',1,999999);
   const timeoutInput=timeoutField.querySelector('input');
-  timeoutInput.disabled=Boolean(cfg.fight_until_boss_dead);
+  if(timeoutInput)timeoutInput.id=`${p}-damage-timeout`;
   const fightUntilDeadCheck=E('input',{type:'checkbox',checked:Boolean(cfg.fight_until_boss_dead),onChange:e=>{
     cfg.fight_until_boss_dead=e.target.checked;
-    if(e.target.checked && !timeoutInput.checkValidity()){
+    if(timeoutInput && e.target.checked && !timeoutInput.checkValidity()){
       timeoutInput.value=cfg.boss_damage_timeout_sec;
       timeoutInput.setCustomValidity('');
     }
-    timeoutInput.disabled=e.target.checked;
-    markSanBossDirty();
-    updateSanBossLiveSections(detail,cfg);
+    markSanBossDirty(p);
+    updateSanBossLiveSections(detail,cfg,mode);
   }});
+  if(mode.showFollowOnly){
+    const followCheck=E('input',{id:`${p}-follow-only`,type:'checkbox',checked:Boolean(cfg.follow_only_no_attack),onChange:e=>{
+      cfg.follow_only_no_attack=e.target.checked;
+      markSanBossDirty(p);
+      updateSanBossLiveSections(detail,cfg,mode);
+    }});
+    configCol.append(E('div',{class:'sanboss-phaptac-card'},
+      E('div',{class:'sanboss-phaptac-head'},
+        E('h4',{},'Chế độ Vận Khí'),
+        E('label',{class:'field checkbox m-0'},followCheck,E('span',{},'Chỉ tele theo (không gây dame)'))),
+      E('p',{class:'subtle-note m-0'},'Khi bật: bám theo tọa độ boss liên tục, bỏ qua timeout quá dame và tự nhặt đồ rơi (nếu bật Nhặt đồ).')));
+  }
   configCol.append(
     E('div',{class:'sanboss-check-grid'},sbBool('use_detector_normal','Dùng máy dò Boss thường (1296)'),sbBool('use_detector_vip','Dùng máy dò Boss VIP (1728)')),
     E('div',{class:'sanboss-num-grid'},
@@ -1410,6 +1495,40 @@ function renderSanBoss(force=false){
       sbBool('return_home_on_dead','Về nhà khi chết'),
       sbBool('revive_in_place_on_dead','Hồi sinh tại chỗ')));
 
+  if(mode.showNoelFilter){
+    const allCb=E('input',{id:`${p}-noel-all`,type:'checkbox',checked:Boolean(cfg.noel_auto_pick_all),onChange:e=>{
+      cfg.noel_auto_pick_all=e.target.checked;
+      markSanBossDirty(p);
+    }});
+    const idInput=E('input',{id:`${p}-noel-ids`,type:'text',value:(cfg.noel_item_ids||[]).join(', '),placeholder:'Trống = tất cả (vd: 533, 648)','aria-label':'Danh sách ID quà Noel'});
+    const syncNoelIds=()=>{
+      idInput.setCustomValidity('');
+      try{
+        const ids=parseNoelItemIds(idInput.value);
+        cfg.noel_item_ids=ids;
+        cfg.noel_auto_pick_all=ids.length===0;
+        allCb.checked=cfg.noel_auto_pick_all;
+        markSanBossDirty(p);
+      }catch(err){idInput.setCustomValidity(err.message);}
+    };
+    idInput.addEventListener('change',syncNoelIds);
+    const refreshFilterUi=()=>{
+      idInput.value=(cfg.noel_item_ids||[]).join(', ');
+      idInput.setCustomValidity('');
+      allCb.checked=Boolean(cfg.noel_auto_pick_all);
+      markSanBossDirty(p);
+    };
+    configCol.append(E('div',{class:'sanboss-phaptac-card'},
+      E('div',{class:'sanboss-phaptac-head'},
+        E('h4',{},'Lọc quà Noel ưu tiên nhặt'),
+        E('label',{class:'field checkbox m-0'},allCb,E('span',{},'Tự động nhặt TẤT CẢ đồ'))),
+      E('div',{class:'sanboss-picker-bar'},
+        idInput,
+        E('button',{type:'button',onClick:()=>pickNoelBagItemsDialog(detail,cfg,refreshFilterUi)},'Chọn từ hành trang'),
+        E('button',{type:'button',onClick:()=>{cfg.noel_item_ids=[];cfg.noel_auto_pick_all=true;refreshFilterUi();}},'Xóa DS')),
+      E('p',{class:'subtle-note m-0'},'Để trống hoặc bật Tự động = nhặt mọi vật phẩm rơi ngay khi ở đúng khu boss mục tiêu.')));
+  }
+
   const validateSanBossInputs=()=>{
     for(const inp of configCol.querySelectorAll('input'))if(!inp.reportValidity())return false;
     return true;
@@ -1421,136 +1540,175 @@ function renderSanBoss(force=false){
     await api('settings',{method:'PUT',body:{ids,settings:normalizeSettings(S.draft,S.defaults)}});
     await refreshMeta();await loadWorld();
     syncDraftFromWorld({clearDirty:true});
-    toast(`Đã lưu cấu hình Săn Boss cho ${ids.length} tài khoản`);
+    toast(`Đã lưu cấu hình ${mode.title} cho ${ids.length} tài khoản`);
   };
-  const discHoursCheck=E('input',{type:'checkbox',checked:Boolean(S.draft.auto_disconnect_hours_enabled),onChange:e=>{S.draft.auto_disconnect_hours_enabled=e.target.checked;markSanBossDirty();updateSanBossLiveSections(detail,cfg);}});
+  const discHoursCheck=E('input',{type:'checkbox',checked:Boolean(S.draft.auto_disconnect_hours_enabled),onChange:e=>{S.draft.auto_disconnect_hours_enabled=e.target.checked;markSanBossDirty(p);updateSanBossLiveSections(detail,cfg,mode);}});
   const discHoursInput=E('input',{type:'text',class:'sanboss-disc-hours',value:minutesToHoursText(S.draft.auto_disconnect_minutes??300),placeholder:'5','aria-label':'Số giờ online tự ngắt kết nối'});
   const syncSbHours=()=>{
     discHoursInput.setCustomValidity('');
-    try{S.draft.auto_disconnect_minutes=hoursToMinutes(discHoursInput.value);markSanBossDirty();}
+    try{S.draft.auto_disconnect_minutes=hoursToMinutes(discHoursInput.value);markSanBossDirty(p);}
     catch(err){discHoursInput.setCustomValidity(err.message);}
   };
   discHoursInput.addEventListener('input',syncSbHours);discHoursInput.addEventListener('change',syncSbHours);
-  const skipHaoTaiCheck=E('input',{id:'sb-skip-hao-tai',type:'checkbox',disabled:Boolean(S.draft.disconnect_on_hao_tai),checked:!S.draft.disconnect_on_hao_tai&&Boolean(cfg.skip_hao_tai),onChange:e=>{cfg.skip_hao_tai=e.target.checked;markSanBossDirty();}});
+  const skipHaoTaiCheck=E('input',{id:`${p}-skip-hao-tai`,type:'checkbox',disabled:Boolean(S.draft.disconnect_on_hao_tai),checked:!S.draft.disconnect_on_hao_tai&&Boolean(cfg.skip_hao_tai),onChange:e=>{cfg.skip_hao_tai=e.target.checked;markSanBossDirty(p);}});
   const discHaoTaiCheck=E('input',{type:'checkbox',checked:Boolean(S.draft.disconnect_on_hao_tai),onChange:e=>{
     toggleDisconnectOnHaoTai(S.draft,e.target.checked);
     skipHaoTaiCheck.disabled=e.target.checked;
     if(e.target.checked)skipHaoTaiCheck.checked=false;
-    markSanBossDirty();
+    markSanBossDirty(p);
   }});
+  const roleSelect=E('select',{id:`${p}-multi-role`,'aria-label':'Chế độ đa tài khoản',onChange:e=>{
+    cfg.multi_acc_role=Number(e.target.value)||0;
+    markSanBossDirty(p);
+    updateSanBossLiveSections(detail,cfg,mode);
+  }},
+    E('option',{value:'0',selected:Number(cfg.multi_acc_role)===0},'Độc lập'),
+    E('option',{value:'1',selected:Number(cfg.multi_acc_role)===1},'Trinh sát (dò & báo khu)'),
+    E('option',{value:'2',selected:Number(cfg.multi_acc_role)===2},'Săn chính (nhảy khu team)'),
+    E('option',{value:'3',selected:Number(cfg.multi_acc_role)===3},'Đồng đội (nhảy khu team)'));
+  const rerollDelayField=sbNum('reroll_check_delay_ms','Chờ check khu sau tele (ms)',50,3000);
+  const rerollDelayInput=rerollDelayField.querySelector('input');
+  if(rerollDelayInput){rerollDelayInput.id=`${p}-reroll-delay`;rerollDelayInput.step=10;}
+  const maxRerollField=sbNum('max_reroll_attempts','Số lần dò lại tối đa / boss',1,100);
+  const maxRerollInput=maxRerollField.querySelector('input');
+  if(maxRerollInput)maxRerollInput.id=`${p}-max-reroll`;
+  const multiGroupField=sbNum('multi_acc_group','Nhóm đa acc (1–9)',1,9);
+  const multiGroupInput=multiGroupField.querySelector('input');
+  if(multiGroupInput)multiGroupInput.id=`${p}-multi-group`;
+  configCol.append(E('div',{class:'sanboss-phaptac-card'},
+    E('div',{class:'sanboss-phaptac-head'},
+      E('h4',{},'Dò lại khu (Spam máy dò) & Đa tài khoản'),
+      sbBool('detector_reroll','Dò lại khu (spam máy dò liên tục)')),
+    E('div',{class:'sanboss-num-grid'},
+      rerollDelayField,
+      maxRerollField,
+      E('label',{class:'field'},E('span',{},'Chế độ đa tài khoản'),roleSelect),
+      multiGroupField),
+    E('p',{class:'subtle-note m-0'},'Khi tele tới map chưa thấy boss: tự bấm lại máy dò để roll khu ngẫu nhiên (từ 50ms). Chế độ Trinh sát báo tọa độ qua RAM cho Săn chính / Đồng đội cùng nhóm nhảy khu.')));
+
+  if(mode.showPhapTac){
+    configCol.append(
+      E('div',{class:'sanboss-phaptac-card'},
+        E('div',{class:'sanboss-phaptac-head'},
+          E('h4',{},'Auto lĩnh hội Pháp Tắc'),
+          sbBool('auto_linh_hoi_phap_tac','Bật Auto lĩnh hội Pháp Tắc')),
+        E('p',{class:'subtle-note m-0'},'Đủ 18 Thần Châu (1802–1819) → bay Vách núi đen (20) → Vua Vegeta (15) lĩnh hội, xong tự săn boss tiếp.'),
+        E('div',{class:'sanboss-num-grid sanboss-phaptac-grid'},
+          sbNum('linh_hoi_discard_types_count','Số loại vứt khi đầy túi',1,18),
+          sbNum('linh_hoi_min_keep_per_item','Giữ tối thiểu / loại',1,99),
+          sbNum('linh_hoi_ruby_box_use_qty','SL Hộp Hồng Ngọc SSS (1581)',1,10000000))));
+  }
   configCol.append(
-    E('div',{class:'sanboss-phaptac-card'},
-      E('div',{class:'sanboss-phaptac-head'},
-        E('h4',{},'Auto lĩnh hội Pháp Tắc'),
-        sbBool('auto_linh_hoi_phap_tac','Bật Auto lĩnh hội Pháp Tắc')),
-      E('p',{class:'subtle-note m-0'},'Đủ 18 Thần Châu (1802–1819) → bay Vách núi đen (20) → Vua Vegeta (15) lĩnh hội, xong tự săn boss tiếp.'),
-      E('div',{class:'sanboss-num-grid sanboss-phaptac-grid'},
-        sbNum('linh_hoi_discard_types_count','Số loại vứt khi đầy túi',1,18),
-        sbNum('linh_hoi_min_keep_per_item','Giữ tối thiểu / loại',1,99),
-        sbNum('linh_hoi_ruby_box_use_qty','SL Hộp Hồng Ngọc SSS (1581)',1,10000000))),
     E('div',{class:'sanboss-disc-card'},
       E('h4',{},'Tự ngắt kết nối & Boss Hao Tài'),
       E('div',{class:'sanboss-disc-row'},
         E('label',{class:'field checkbox'},discHoursCheck,E('span',{},'Tự ngắt kết nối sau (giờ online)')),
         discHoursInput,
-        E('span',{id:'sb-disc-countdown',class:'subtle-note m-0'},'Đang tắt')),
+        E('span',{id:`${p}-disc-countdown`,class:'subtle-note m-0'},'Đang tắt')),
       E('label',{class:'field checkbox m-0'},discHaoTaiCheck,E('span',{},'Tự ngắt kết nối khi có boss "Hao Tài" xuất hiện')),
       E('label',{class:'field checkbox m-0'},skipHaoTaiCheck,E('span',{},'Bỏ qua boss "Hao Tài" (không bay tới)'))),
     E('div',{class:'action-row mt-xs'},
       E('button',{class:'primary',onClick:()=>perform(()=>applySanBoss([detail.account_id]))},'Lưu acc này'),
       E('button',{disabled:!S.checked.size,onClick:()=>perform(()=>applySanBoss([...S.checked]))},'Áp acc đã tick'),
       E('button',{onClick:()=>perform(async()=>{if(await confirmDialog('Áp dụng toàn bộ?','Thay cấu hình của tất cả tài khoản bằng cấu hình đang xem?','Áp cho tất cả'))await applySanBoss(S.meta.map(a=>a.id));})},'Áp cho TẤT CẢ'),
-      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=normalizeSettings(S.detail.settings,S.defaults);S.draftAccountId=S.detail.account_id;S.dirty=false;renderSanBoss(true);})},'Tải lại')),
+      E('button',{onClick:()=>perform(async()=>{if(S.dirty&&!await confirmDialog('Bỏ bản nháp?','Tải lại cấu hình đang lưu của tài khoản?','Tải lại'))return;S.draft=normalizeSettings(S.detail.settings,S.defaults);S.draftAccountId=S.detail.account_id;S.dirty=false;renderBossHunt(navKey,true);})},'Tải lại')),
     buildPresetBar(validateSanBossInputs));
 
   const pickerCol=E('div',{class:'sanboss-col sanboss-picker-col'});
   const subTabs=E('nav',{class:'tabs'},
-    E('button',{id:'sb-tab-normal',class:S.sanBossTab==='normal'?'active':'',onClick:()=>{S.sanBossTab='normal';renderSanBoss(true);}}),
-    E('button',{id:'sb-tab-vip',class:S.sanBossTab==='vip'?'active':'',onClick:()=>{S.sanBossTab='vip';renderSanBoss(true);}}),
-    E('button',{id:'sb-tab-skills',class:S.sanBossTab==='skills'?'active':'',onClick:()=>{S.sanBossTab='skills';renderSanBoss(true);}}));
+    E('button',{id:`${p}-tab-normal`,class:S.sanBossTab==='normal'?'active':'',onClick:()=>{S.sanBossTab='normal';renderBossHunt(navKey,true);}}),
+    E('button',{id:`${p}-tab-vip`,class:S.sanBossTab==='vip'?'active':'',onClick:()=>{S.sanBossTab='vip';renderBossHunt(navKey,true);}}),
+    E('button',{id:`${p}-tab-skills`,class:S.sanBossTab==='skills'?'active':'',onClick:()=>{S.sanBossTab='skills';renderBossHunt(navKey,true);}}));
   pickerCol.append(subTabs);
 
   if(S.sanBossTab==='skills'){
     pickerCol.append(
       E('div',{class:'sanboss-picker-bar'},
-        E('button',{id:'sb-btn-scan-skills',onClick:()=>perform(async()=>{await send('refresh_skills',[detail.account_id]);toast('Đã gửi yêu cầu tải DS Skill từ server');})},'Tải DS Skill từ Server'),
-        E('button',{onClick:()=>{cfg.selected_skill_ids=[];markSanBossDirty();updateSanBossTabBadges(cfg);renderSanBossPickerRows(detail,cfg);}},'Chế độ Tự động (bỏ chọn hết)')),
+        E('button',{id:`${p}-btn-scan-skills`,onClick:()=>perform(async()=>{await send('refresh_skills',[detail.account_id]);toast('Đã gửi yêu cầu tải DS Skill từ server');})},'Tải DS Skill từ Server'),
+        E('button',{onClick:()=>{cfg.selected_skill_ids=[];markSanBossDirty(p);updateSanBossTabBadges(cfg,p);renderSanBossPickerRows(detail,cfg,p);}},'Chế độ Tự động (bỏ chọn hết)')),
       E('p',{class:'subtle-note m-0'},'Không tích skill nào = tự động dùng skill tấn công tốt nhất hiện có của nhân vật.'));
   }else{
     const isVip=S.sanBossTab==='vip';
-    const searchInput=E('input',{placeholder:'Tìm theo tên boss…',value:S.sanBossSearch,'aria-label':'Lọc tên boss',onInput:e=>{S.sanBossSearch=e.target.value;renderSanBossPickerRows(detail,cfg);}});
+    const searchInput=E('input',{placeholder:'Tìm theo tên boss…',value:S.sanBossSearch,'aria-label':'Lọc tên boss',onInput:e=>{S.sanBossSearch=e.target.value;renderSanBossPickerRows(detail,cfg,p);}});
     const manualInput=E('input',{placeholder:'Nhập tên boss thủ công (vd: Fide Đại Đế)',value:S.sanBossManual,'aria-label':'Thêm tên boss thủ công',onInput:e=>{S.sanBossManual=e.target.value;}});
     const addManual=()=>{
       const name=S.sanBossManual.trim();if(!name)return;
       if(isVip)cfg.selected_bosses_vip=toggleBossName(cfg.selected_bosses_vip,name,true);
       else cfg.selected_bosses_normal=toggleBossName(cfg.selected_bosses_normal,name,true);
       S.sanBossManual='';manualInput.value='';
-      markSanBossDirty();updateSanBossTabBadges(cfg);renderSanBossPickerRows(detail,cfg);
+      markSanBossDirty(p);updateSanBossTabBadges(cfg,p);renderSanBossPickerRows(detail,cfg,p);
     };
     manualInput.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addManual();}});
     pickerCol.append(
       E('div',{class:'sanboss-picker-bar'},
-        E('button',{id:isVip?'sb-btn-scan-vip':'sb-btn-scan-normal',onClick:()=>perform(async()=>{await send('scan_boss_list',[detail.account_id],{vip:isVip});toast(`Đã gửi lệnh quét máy dò ${isVip?'1728 VIP':'1296 Thường'}`);})},isVip?'Tải DS Boss VIP (1728)':'Tải DS Boss (1296)'),
-        E('button',{id:'sb-btn-select-all',onClick:()=>{
+        E('button',{id:isVip?`${p}-btn-scan-vip`:`${p}-btn-scan-normal`,onClick:()=>perform(async()=>{await send('scan_boss_list',[detail.account_id],{vip:isVip});toast(`Đã gửi lệnh quét máy dò ${isVip?'1728 VIP':'1296 Thường'}`);})},isVip?'Tải DS Boss VIP (1728)':'Tải DS Boss (1296)'),
+        E('button',{id:`${p}-btn-select-all`,onClick:()=>{
           const live=isVip?(detail.boss_list_vip||[]):(detail.boss_list_normal||[]);
           if(isVip)cfg.selected_bosses_vip=selectAllLiveBosses(cfg.selected_bosses_vip,live);
           else cfg.selected_bosses_normal=selectAllLiveBosses(cfg.selected_bosses_normal,live);
-          markSanBossDirty();updateSanBossTabBadges(cfg);renderSanBossPickerRows(detail,cfg);
+          markSanBossDirty(p);updateSanBossTabBadges(cfg,p);renderSanBossPickerRows(detail,cfg,p);
         }},'Chọn tất cả'),
-        E('button',{id:'sb-btn-clear-all',onClick:()=>{
+        E('button',{id:`${p}-btn-clear-all`,onClick:()=>{
           if(isVip)cfg.selected_bosses_vip=[];else cfg.selected_bosses_normal=[];
-          markSanBossDirty();updateSanBossTabBadges(cfg);renderSanBossPickerRows(detail,cfg);
+          markSanBossDirty(p);updateSanBossTabBadges(cfg,p);renderSanBossPickerRows(detail,cfg,p);
         }},'Bỏ chọn hết')),
       E('div',{class:'sanboss-picker-bar'},searchInput,manualInput,E('button',{type:'button',onClick:addManual},'+ Thêm')));
   }
-  pickerCol.append(E('div',{id:'sb-picker-list',class:'sanboss-picker-list'}));
+  pickerCol.append(E('div',{id:`${p}-picker-list`,class:'sanboss-picker-list'}));
 
-  const runBox=E('div',{id:'sb-run-box',class:'sanboss-run-box'},
-    E('button',{id:'sb-start-btn',class:'trade-run-btn primary',onClick:()=>perform(async()=>{
+  const runBox=E('div',{id:`${p}-run-box`,class:'sanboss-run-box'},
+    E('button',{id:`${p}-start-btn`,class:'trade-run-btn primary',onClick:()=>perform(async()=>{
       flushActiveInput();
       if(!validateSanBossInputs())return;
       if(S.dirty){
         await api('settings',{method:'PUT',body:{ids:[detail.account_id],settings:normalizeSettings(S.draft,S.defaults)}});
         await refreshMeta();
         S.dirty=false;
-        const note=$('sb-dirty-note');if(note){note.textContent='Đã đồng bộ';note.className='dirty-note is-synced';}
+        const note=$(`${p}-dirty-note`);if(note){note.textContent='Đã đồng bộ';note.className='dirty-note is-synced';}
       }
-      await send('start',[detail.account_id],{kind:'AutoSanBoss'});
-      toast('Đã bắt đầu Auto Săn Boss');
-    })},'Chạy Auto Săn Boss'),
-    E('button',{id:'sb-stop-btn',class:'trade-run-btn danger',hidden:true,onClick:()=>perform(async()=>{
+      await send('start',[detail.account_id],{kind:mode.kind});
+      toast(`Đã bắt đầu ${mode.title}`);
+    })},mode.startLabel),
+    E('button',{id:`${p}-stop-btn`,class:'trade-run-btn danger',hidden:true,onClick:()=>perform(async()=>{
       await send('stop',[detail.account_id]);
-      toast('Đã dừng Auto Săn Boss');
-    })},'Dừng Săn Boss'),
-    E('p',{id:'sb-status-text',class:'subtle-note m-0'}),
-    E('p',{class:'subtle-note m-0'},'Khi bấm Chạy sẽ tự lưu cấu hình nháp đang chỉnh. Chết/kẹt tự cứu và nối lại tiếp tục Săn Boss.'));
+      toast(`Đã dừng ${mode.title}`);
+    })},mode.stopLabel),
+    E('p',{id:`${p}-status-text`,class:'subtle-note m-0'}),
+    E('p',{class:'subtle-note m-0'},mode.runHint));
 
-  const followCheck=E('input',{type:'checkbox',checked:S.sanBossLogFollow,onChange:e=>{S.sanBossLogFollow=e.target.checked;if(e.target.checked&&$('sb-log-scroll'))$('sb-log-scroll').scrollTop=$('sb-log-scroll').scrollHeight;}});
+  const followCheck=E('input',{type:'checkbox',checked:S.sanBossLogFollow,onChange:e=>{S.sanBossLogFollow=e.target.checked;if(e.target.checked&&$(`${p}-log-scroll`))$(`${p}-log-scroll`).scrollTop=$(`${p}-log-scroll`).scrollHeight;}});
   const logCol=E('div',{class:'sanboss-log-col'},
-    E('div',{class:'sanboss-log-head'},E('strong',{},'Log Săn Boss'),E('label',{class:'field checkbox m-0'},followCheck,E('span',{},'Theo dõi mới'))),
-    E('div',{id:'sb-log-scroll',class:'sanboss-log-entries'}));
+    E('div',{class:'sanboss-log-head'},E('strong',{},mode.logTitle),E('label',{class:'field checkbox m-0'},followCheck,E('span',{},'Theo dõi mới'))),
+    E('div',{id:`${p}-log-scroll`,class:'sanboss-log-entries'}));
 
   const statRow=(label,id)=>E('div',{class:'sanboss-stat-row'},E('span',{},label),E('strong',{id},'—'));
-  const statBox=E('div',{id:'sb-stat-box',class:'sanboss-stat-box'},
-    E('h3',{class:'section-heading'},'Thống kê Săn Boss'),
-    E('div',{id:'sb-killed',class:'sanboss-stat-big'},'Đã hạ (của mình): 0'),
-    E('div',{class:'sanboss-stat-rows'},
-      statRow('Bị KS / người khác:','sb-ks'),
-      statRow('Đã bỏ qua:','sb-skipped'),
-      statRow('Đang skip:','sb-active-skip'),
-      statRow('Mục tiêu:','sb-target'),
-      statRow('Thời gian dame:','sb-damage-time'),
-      statRow('Máy dò 1296:','sb-det-normal'),
-      statRow('Máy dò 1728:','sb-det-vip'),
-      statRow('Thần Châu (1802–1819):','sb-pt-orbs'),
-      statRow('Tiến độ Pháp Tắc:','sb-pt-progress'),
-      statRow('Đã lĩnh hội:','sb-pt-done'),
-      statRow('TT Pháp Tắc:','sb-pt-state')),
+  const statRows=[
+    ...(mode.showNoelFilter||mode.showFollowOnly?[statRow('Đã nhặt đồ/quà:',`${p}-picked`)]:[]),
+    statRow('Bị KS / người khác:',`${p}-ks`),
+    statRow('Đã bỏ qua:',`${p}-skipped`),
+    statRow('Đang skip:',`${p}-active-skip`),
+    statRow('Dò lại khu:',`${p}-reroll`),
+    statRow('Đồng bộ team:',`${p}-sync-hint`),
+    statRow('Mục tiêu:',`${p}-target`),
+    statRow('Thời gian dame:',`${p}-damage-time`),
+    statRow('Máy dò 1296:',`${p}-det-normal`),
+    statRow('Máy dò 1728:',`${p}-det-vip`),
+    ...(mode.showPhapTac?[
+      statRow('Thần Châu (1802–1819):',`${p}-pt-orbs`),
+      statRow('Tiến độ Pháp Tắc:',`${p}-pt-progress`),
+      statRow('Đã lĩnh hội:',`${p}-pt-done`),
+      statRow('TT Pháp Tắc:',`${p}-pt-state`),
+    ]:[]),
+  ];
+  const statBox=E('div',{id:`${p}-stat-box`,class:'sanboss-stat-box'},
+    E('h3',{class:'section-heading'},mode.statTitle),
+    E('div',{id:`${p}-killed`,class:'sanboss-stat-big'},'Đã hạ (của mình): 0'),
+    E('div',{class:'sanboss-stat-rows'},...statRows),
     E('button',{onClick:()=>perform(async()=>{await send('reset_san_boss_stats',[detail.account_id]);toast('Đã xóa danh sách skip & reset thống kê');})},'Xóa skip & Reset'));
 
   const queueCard=E('div',{class:'sanboss-queue-card'},
-    E('div',{class:'sanboss-col-head'},E('h3',{id:'sb-queue-title'},`Hàng đợi Boss (15s · bay khi ≤${cfg.boss_teleport_lead_ms??1000}ms)`),E('span',{id:'sb-queue-count',class:'count-chip'},'Trống')),
-    E('div',{id:'sb-queue-list',class:'sanboss-queue-list'}));
+    E('div',{class:'sanboss-col-head'},E('h3',{id:`${p}-queue-title`},`Hàng đợi Boss (15s · bay khi ≤${cfg.boss_teleport_lead_ms??1000}ms)`),E('span',{id:`${p}-queue-count`,class:'count-chip'},'Trống')),
+    E('div',{id:`${p}-queue-list`,class:'sanboss-queue-list'}));
 
   root.replaceChildren(
     topBar,
@@ -1558,9 +1716,9 @@ function renderSanBoss(force=false){
     queueCard,
     E('div',{class:'sanboss-bottom'},runBox,logCol,statBox));
 
-  updateSanBossTabBadges(cfg);
-  renderSanBossPickerRows(detail,cfg);
-  updateSanBossLiveSections(detail,cfg);
+  updateSanBossTabBadges(cfg,p);
+  renderSanBossPickerRows(detail,cfg,p);
+  updateSanBossLiveSections(detail,cfg,mode);
 }
 
 function markTxDirty(){
@@ -2527,7 +2685,7 @@ function renderRongThan(force=false){
 
   updateRtLiveSections(detail,cfg);
 }
-document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>{({presets:presetsDialog,servers:serversDialog,guide:guideDialog,dashboard:()=>setNav('dashboard'),trade:()=>setNav('trade'),bootstrap:()=>setNav('bootstrap'),sanboss:()=>setNav('sanboss'),trichxuat:()=>setNav('trichxuat'),farmquai:()=>setNav('farmquai'),rongthan:()=>setNav('rongthan')})[button.dataset.nav]?.();}));
+document.querySelectorAll('[data-nav]').forEach(button=>button.addEventListener('click',()=>{({presets:presetsDialog,servers:serversDialog,guide:guideDialog,dashboard:()=>setNav('dashboard'),trade:()=>setNav('trade'),bootstrap:()=>setNav('bootstrap'),sanboss:()=>setNav('sanboss'),sannoel:()=>setNav('sannoel'),sanvankhi:()=>setNav('sanvankhi'),trichxuat:()=>setNav('trichxuat'),farmquai:()=>setNav('farmquai'),rongthan:()=>setNav('rongthan')})[button.dataset.nav]?.();}));
 $('theme-toggle')?.addEventListener('click',()=>applyTheme(document.documentElement.dataset.theme==='light'?'dark':'light'));
 $('toggle-password')?.addEventListener('click',()=>{
   const pwd=$('login-password'),btn=$('toggle-password');

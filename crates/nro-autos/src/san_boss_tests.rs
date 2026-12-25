@@ -2495,3 +2495,747 @@ fn pick_while_fighting_instantly_loots_bursts_returns_to_boss_and_ignores_others
         .collect();
     assert_eq!(pre_picks, vec![41]);
 }
+
+#[test]
+fn noel_priority_loot_pauses_attack_compensates_timeout_and_picks_during_early_penalty() {
+    let read_pick = |m: &nro_protocol::Message| -> i16 {
+        assert_eq!(m.cmd, -20);
+        m.reader().read_i16().unwrap()
+    };
+
+    let mut settings = ToolSettings::default();
+    settings.auto_san_qua_noel = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Noel".into()],
+        selected_skill_ids: vec![0],
+        boss_damage_timeout_sec: 5,
+        fight_until_boss_dead: false,
+        auto_pick: true,
+        pick_while_fighting: true,
+        noel_auto_pick_all: true,
+        noel_item_ids: vec![],
+        pause_on_early_attack_penalty: true,
+        early_attack_penalty_wait_ms: 5100,
+        ..Default::default()
+    };
+
+    let mut runner = AutoRunner::new(AutoKind::AutoSanQuaNoel, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+    runner.tick(1000, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Boss Noel")]);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    w.map_id = 41;
+    w.zone_id = 1;
+    w.x = 110;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -991,
+        clan_id: -1,
+        name: "Boss Noel".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // Bắt đầu đánh boss tại t=1100 (damage_started_at = 1100)
+    let first_hit = runner.tick(1100, &w.ctx(), &settings);
+    assert!(first_hit.packets.iter().any(|p| p.cmd == -60));
+
+    // Có quà Noel rơi trong map -> ưu tiên nhặt quà, KHÔNG gửi -60
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 77,
+        template_id: 1999,
+        x: 300,
+        y: 200,
+        player_id: -1,
+    });
+    let loot_out = runner.tick(2000, &w.ctx(), &settings);
+    assert!(loot_out.packets.iter().all(|p| p.cmd != -60));
+    assert_eq!(
+        loot_out
+            .packets
+            .iter()
+            .filter(|p| p.cmd == -20)
+            .map(read_pick)
+            .collect::<Vec<_>>(),
+        vec![77]
+    );
+
+    // Giữ trạng thái nhặt quà thêm 4 giây (t=2000 -> t=6000) để vượt quá timeout 5s nếu không bù giờ
+    let _ = runner.tick(6000, &w.ctx(), &settings);
+    w.item_maps.clear();
+    runner.on_event(
+        6050,
+        &w.ctx(),
+        AutoEvent::ItemRemoved { item_map_id: 77, by_me: true },
+        &settings,
+    );
+    assert_eq!(boss_stats(&runner, 6050, &w).picked_item_count, 1);
+
+    // Sau khi nhặt xong tại t=6100, tổng thời gian đánh thực tế chỉ ~1s nên KHÔNG được skip, phải đánh tiếp!
+    let resume_hit = runner.tick(6100, &w.ctx(), &settings);
+    assert!(resume_hit.packets.iter().any(|p| p.cmd == -60));
+    assert_eq!(boss_stats(&runner, 6100, &w).skipped_count, 0);
+
+    // Nhận thông báo đánh sớm -> vào cửa sổ phạt 5.1s
+    runner.on_event(
+        6200,
+        &w.ctx(),
+        AutoEvent::Info("Đánh boss quá sớm! Ngừng đánh 5 giây rồi đánh lại"),
+        &settings,
+    );
+    // Quà mới xuất hiện trong lúc chờ phạt -> vẫn nhặt quà nhưng KHÔNG đánh boss (-60)
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 78,
+        template_id: 2000,
+        x: 150,
+        y: 200,
+        player_id: -1,
+    });
+    let during_penalty = runner.tick(7000, &w.ctx(), &settings);
+    assert!(during_penalty.packets.iter().all(|p| p.cmd != -60));
+    assert_eq!(
+        during_penalty
+            .packets
+            .iter()
+            .filter(|p| p.cmd == -20)
+            .map(read_pick)
+            .collect::<Vec<_>>(),
+        vec![78]
+    );
+    w.item_maps.clear();
+    runner.on_event(
+        7050,
+        &w.ctx(),
+        AutoEvent::ItemRemoved { item_map_id: 78, by_me: true },
+        &settings,
+    );
+    assert_eq!(boss_stats(&runner, 7050, &w).picked_item_count, 2);
+
+    // Hết thời gian chờ phạt -> đánh lại boss bình thường
+    let after_penalty = runner.tick(11_400, &w.ctx(), &settings);
+    assert!(after_penalty.packets.iter().any(|p| p.cmd == -60));
+    assert_eq!(boss_stats(&runner, 11_400, &w).skipped_count, 0);
+}
+
+#[test]
+fn noel_custom_item_ids_filters_mid_fight_and_post_boss_and_skips_rejected() {
+    let read_pick = |m: &nro_protocol::Message| -> i16 {
+        assert_eq!(m.cmd, -20);
+        m.reader().read_i16().unwrap()
+    };
+
+    let mut settings = ToolSettings::default();
+    settings.auto_san_qua_noel = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Quà".into()],
+        selected_skill_ids: vec![0],
+        auto_pick: true,
+        pick_while_fighting: true,
+        noel_auto_pick_all: false,
+        noel_item_ids: vec![1900, 1901],
+        ..Default::default()
+    };
+
+    let mut runner = AutoRunner::new(AutoKind::AutoSanQuaNoel, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+    runner.tick(1000, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Boss Quà")]);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    w.map_id = 41;
+    w.zone_id = 1;
+    w.x = 110;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -992,
+        clan_id: -1,
+        name: "Boss Quà".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // Item 50 (template 557 không nằm trong filter), item 51 (template 1900 hợp lệ), item 52 (template 1901 hợp lệ)
+    w.item_maps = vec![
+        MapItemEntry {
+            item_map_id: 50,
+            template_id: 557,
+            x: 112,
+            y: 200,
+            player_id: -1,
+        },
+        MapItemEntry {
+            item_map_id: 51,
+            template_id: 1900,
+            x: 118,
+            y: 200,
+            player_id: -1,
+        },
+    ];
+
+    let out1 = runner.tick(1100, &w.ctx(), &settings);
+    assert!(out1.packets.iter().all(|p| p.cmd != -60));
+    assert_eq!(
+        out1.packets
+            .iter()
+            .filter(|p| p.cmd == -20)
+            .map(read_pick)
+            .collect::<Vec<_>>(),
+        vec![51]
+    );
+
+    // Server báo hành trang đầy -> bỏ qua item 51 và quay lại đánh boss thay vì kẹt lặp vô hạn
+    runner.on_event(
+        1200,
+        &w.ctx(),
+        AutoEvent::Info("Hành trang đầy"),
+        &settings,
+    );
+    let out2 = runner.tick(1600, &w.ctx(), &settings);
+    assert!(out2.packets.iter().all(|p| p.cmd != -20));
+    assert!(out2.packets.iter().any(|p| p.cmd == -60));
+
+    // Boss chết -> sang LootItems vẫn tôn trọng filter noel_item_ids (không nhặt template 557, chỉ nhặt 1901)
+    w.map_chars[0].hp = 0;
+    w.map_chars[0].is_dead = true;
+    w.item_maps = vec![
+        MapItemEntry {
+            item_map_id: 50,
+            template_id: 557,
+            x: 112,
+            y: 200,
+            player_id: -1,
+        },
+        MapItemEntry {
+            item_map_id: 52,
+            template_id: 1901,
+            x: 130,
+            y: 200,
+            player_id: -1,
+        },
+    ];
+    let _ = runner.tick(1800, &w.ctx(), &settings);
+    let post_loot = runner.tick(2000, &w.ctx(), &settings);
+    let post_picks: Vec<i16> = post_loot
+        .packets
+        .iter()
+        .filter(|p| p.cmd == -20)
+        .map(read_pick)
+        .collect();
+    assert_eq!(post_picks, vec![52]);
+}
+
+#[test]
+fn van_khi_follow_only_tracks_boss_without_attack_or_timeout_and_loots_mid_follow_and_post_death() {
+    let read_move = |m: &nro_protocol::Message| -> (i16, i16) {
+        assert_eq!(m.cmd, -7);
+        let mut r = m.reader();
+        let _fly = r.read_i8().unwrap();
+        (r.read_i16().unwrap(), r.read_i16().unwrap())
+    };
+    let read_pick = |m: &nro_protocol::Message| -> i16 {
+        assert_eq!(m.cmd, -20);
+        m.reader().read_i16().unwrap()
+    };
+
+    let mut settings = ToolSettings::default();
+    settings.auto_san_van_khi = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Vận Khí Boss".into()],
+        selected_skill_ids: vec![0],
+        boss_damage_timeout_sec: 1,
+        fight_until_boss_dead: false,
+        follow_only_no_attack: true,
+        auto_pick: true,
+        pick_while_fighting: false,
+        ..Default::default()
+    };
+
+    let mut runner = AutoRunner::new(AutoKind::AutoSanVanKhi, &settings).unwrap();
+    let mut w = BossWorld::new();
+    runner.tick(1000, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Vận Khí Boss")]);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    w.map_id = 41;
+    w.zone_id = 1;
+    w.x = 100;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -993,
+        clan_id: -1,
+        name: "Vận Khí Boss".into(),
+        hp: 5_000_000,
+        hp_full: 5_000_000,
+        x: 320,
+        y: 220,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    // Tick đầu: di chuyển tới boss nhưng KHÔNG gửi -60
+    let follow1 = runner.tick(1100, &w.ctx(), &settings);
+    assert!(follow1.packets.iter().all(|p| p.cmd != -60));
+    assert!(follow1.packets.iter().any(|p| p.cmd == -7 && read_move(p) == (320, 220)));
+
+    // Giả lập boss di chuyển xa và qua rất lâu (> boss_damage_timeout_sec = 1s)
+    w.x = 320;
+    w.y = 220;
+    w.map_chars[0].x = 580;
+    w.map_chars[0].y = 240;
+    let follow2 = runner.tick(11_100, &w.ctx(), &settings);
+    assert!(follow2.packets.iter().all(|p| p.cmd != -60));
+    assert!(follow2.packets.iter().any(|p| p.cmd == -7 && read_move(p) == (580, 240)));
+    assert_eq!(boss_stats(&runner, 11_100, &w).skipped_count, 0);
+
+    // Đồ rơi trong lúc chỉ tele theo -> vẫn nhặt ngay (auto_pick = true) mà không đánh boss
+    w.x = 580;
+    w.y = 240;
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 91,
+        template_id: 600,
+        x: 590,
+        y: 240,
+        player_id: -1,
+    });
+    let loot_mid = runner.tick(11_500, &w.ctx(), &settings);
+    assert!(loot_mid.packets.iter().all(|p| p.cmd != -60));
+    assert_eq!(
+        loot_mid
+            .packets
+            .iter()
+            .filter(|p| p.cmd == -20)
+            .map(read_pick)
+            .collect::<Vec<_>>(),
+        vec![91]
+    );
+    w.item_maps.clear();
+    runner.on_event(
+        11_550,
+        &w.ctx(),
+        AutoEvent::ItemRemoved { item_map_id: 91, by_me: true },
+        &settings,
+    );
+    assert_eq!(boss_stats(&runner, 11_550, &w).picked_item_count, 1);
+
+    // Boss chết -> KHÔNG bị coi là KS (skip_loot_due_to_ks = false), vẫn nhặt đồ sau khi boss chết
+    w.map_chars[0].hp = 0;
+    w.map_chars[0].is_dead = true;
+    w.item_maps.push(MapItemEntry {
+        item_map_id: 92,
+        template_id: 601,
+        x: 600,
+        y: 240,
+        player_id: -1,
+    });
+    let _ = runner.tick(12_000, &w.ctx(), &settings);
+    let loot_after = runner.tick(12_200, &w.ctx(), &settings);
+    assert_eq!(
+        loot_after
+            .packets
+            .iter()
+            .filter(|p| p.cmd == -20)
+            .map(read_pick)
+            .collect::<Vec<_>>(),
+        vec![92]
+    );
+    assert_eq!(boss_stats(&runner, 12_200, &w).ks_count, 0);
+}
+
+#[test]
+fn van_khi_with_follow_only_disabled_attacks_boss_normally() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_van_khi = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Vận Khí Chiến".into()],
+        selected_skill_ids: vec![0],
+        follow_only_no_attack: false,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanVanKhi, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+    runner.tick(1000, &w.ctx(), &settings);
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Vận Khí Chiến")]);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    w.map_id = 41;
+    w.zone_id = 1;
+    w.x = 110;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -994,
+        clan_id: -1,
+        name: "Vận Khí Chiến".into(),
+        hp: 1_000_000,
+        hp_full: 1_000_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+
+    let out = runner.tick(1100, &w.ctx(), &settings);
+    assert!(out.packets.iter().any(|p| p.cmd == -60));
+}
+
+#[test]
+fn detector_reroll_retries_same_boss_until_found_and_respects_50ms_min_delay() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Roll".into(), "Boss Khác".into()],
+        selected_skill_ids: vec![0],
+        detector_reroll: true,
+        reroll_check_delay_ms: 50,
+        max_reroll_attempts: 5,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+    w.skills[0].cool_down = 100;
+
+    // Quét lần đầu -> chọn "Boss Roll"
+    let scan1 = runner.tick(1000, &w.ctx(), &settings);
+    assert!(scan1.packets.iter().any(|p| p.cmd == -43));
+    let top = boss_top(
+        "Boss",
+        vec![
+            alive_entry(0, 1, "Boss Roll"),
+            alive_entry(1, 2, "Boss Khác"),
+        ],
+    );
+    let tp1 = runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+    assert_eq!(tp1.packets.len(), 1);
+    assert_eq!(tp1.packets[0].cmd, -96); // send_top
+
+    // Vào map 41 khu 1 nhưng KHÔNG có boss
+    w.map_id = 41;
+    w.zone_id = 1;
+    runner.on_event(1100, &w.ctx(), AutoEvent::Info(""), &settings);
+    let check0 = runner.tick(1100, &w.ctx(), &settings);
+    assert!(check0.packets.is_empty());
+
+    // Chưa đủ 50ms -> chưa dò lại
+    let check_early = runner.tick(1140, &w.ctx(), &settings);
+    assert!(check_early.packets.is_empty());
+
+    // Đủ 50ms -> chuyển về ScanBoss để dò lại khu (1/5)
+    runner.tick(1150, &w.ctx(), &settings);
+    let stats_mid = boss_stats(&runner, 1150, &w);
+    assert_eq!(stats_mid.reroll_attempt_count, 1);
+    assert_eq!(stats_mid.total_reroll_count, 1);
+
+    // Tick tiếp -> mở lại máy dò thường (slot 0)
+    let rescan = runner.tick(1160, &w.ctx(), &settings);
+    assert!(rescan.packets.iter().any(|p| p.cmd == -43));
+
+    // TopList mới vẫn có "Boss Roll" -> giữ nguyên mục tiêu "Boss Roll"
+    let top_reroll = boss_top(
+        "Boss",
+        vec![
+            alive_entry(0, 2, "Boss Khác"),
+            alive_entry(1, 1, "Boss Roll"),
+        ],
+    );
+    let tp2 = runner.on_event(1200, &w.ctx(), AutoEvent::TopList(&top_reroll), &settings);
+    assert_eq!(tp2.packets.len(), 1);
+    assert_eq!(boss_stats(&runner, 1200, &w).active_boss_name, "Boss Roll");
+
+    // Vào khu 7 có đúng "Boss Roll" -> đánh ngay & reset reroll_attempt_count nhưng giữ total_reroll_count
+    w.zone_id = 7;
+    w.x = 110;
+    w.y = 200;
+    w.map_chars.push(MapCharEntry {
+        char_id: -880,
+        clan_id: -1,
+        name: "Boss Roll".into(),
+        hp: 500_000,
+        hp_full: 500_000,
+        x: 110,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    let fight = runner.tick(1250, &w.ctx(), &settings);
+    assert!(fight.packets.iter().any(|p| p.cmd == -60));
+    let stats_done = boss_stats(&runner, 1250, &w);
+    assert_eq!(stats_done.reroll_attempt_count, 0);
+    assert_eq!(stats_done.total_reroll_count, 1);
+}
+
+#[test]
+fn detector_reroll_switches_boss_when_target_vanishes_or_max_attempts_reached() {
+    let mut settings = ToolSettings::default();
+    settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss A".into(), "Boss B".into()],
+        selected_skill_ids: vec![0],
+        detector_reroll: true,
+        reroll_check_delay_ms: 50,
+        max_reroll_attempts: 2,
+        ..Default::default()
+    };
+    let mut runner = AutoRunner::new(AutoKind::AutoSanBoss, &settings).unwrap();
+    let mut w = BossWorld::new();
+
+    // 1. Khi boss đang quét biến mất (die) trong lúc reroll -> tự chuyển sang Boss B
+    runner.tick(1000, &w.ctx(), &settings);
+    let top_ab = boss_top("Boss", vec![alive_entry(0, 1, "Boss A"), alive_entry(1, 2, "Boss B")]);
+    runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top_ab), &settings);
+    w.map_id = 41;
+    w.zone_id = 1;
+    runner.tick(1100, &w.ctx(), &settings); // stamp map_loaded_at = 1100
+    runner.tick(1150, &w.ctx(), &settings); // reroll 1/2 -> ScanBoss
+    runner.tick(1160, &w.ctx(), &settings); // WaitBossList
+    let top_only_b = boss_top("Boss", vec![alive_entry(0, 2, "Boss B")]);
+    runner.on_event(1200, &w.ctx(), AutoEvent::TopList(&top_only_b), &settings);
+    assert_eq!(boss_stats(&runner, 1200, &w).active_boss_name, "Boss B");
+    assert_eq!(boss_stats(&runner, 1200, &w).reroll_attempt_count, 0);
+
+    // 2. Khi vượt max_reroll_attempts = 2 cho Boss B -> skip Boss B và sang DelayNextBoss
+    w.zone_id = 2;
+    runner.tick(1250, &w.ctx(), &settings); // map_loaded_at = 1250
+    runner.tick(1300, &w.ctx(), &settings); // reroll 1/2
+    runner.tick(1310, &w.ctx(), &settings); // ScanBoss -> WaitBossList
+    runner.on_event(1350, &w.ctx(), AutoEvent::TopList(&top_only_b), &settings);
+    w.zone_id = 3;
+    runner.tick(1400, &w.ctx(), &settings); // map_loaded_at = 1400
+    runner.tick(1450, &w.ctx(), &settings); // reroll 2/2
+    runner.tick(1460, &w.ctx(), &settings); // ScanBoss -> WaitBossList
+    runner.on_event(1500, &w.ctx(), AutoEvent::TopList(&top_only_b), &settings);
+    w.zone_id = 4;
+    runner.tick(1550, &w.ctx(), &settings); // map_loaded_at = 1550
+    runner.tick(1600, &w.ctx(), &settings); // hết lượt dò lại -> DelayNextBoss + skip
+    let stats = boss_stats(&runner, 1600, &w);
+    assert_eq!(stats.active_skip_count, 1);
+    assert_eq!(stats.reroll_attempt_count, 0);
+    assert_eq!(stats.total_reroll_count, 3);
+}
+
+#[test]
+fn multi_acc_scout_publishes_zone_and_main_jumps_with_cooldown_fallback_to_reroll() {
+    let bus = std::sync::Arc::new(crate::BossSyncBus::new());
+    let mut scout_settings = ToolSettings::default();
+    scout_settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Team".into()],
+        selected_skill_ids: vec![0],
+        detector_reroll: true,
+        reroll_check_delay_ms: 50,
+        max_reroll_attempts: 5,
+        multi_acc_role: 1, // Trinh sát
+        multi_acc_group: 3,
+        ..Default::default()
+    };
+    let mut main_settings = ToolSettings::default();
+    main_settings.auto_san_boss = AutoSanBossConfig {
+        use_detector_normal: true,
+        selected_bosses_normal: vec!["Boss Team".into()],
+        selected_skill_ids: vec![0],
+        detector_reroll: true,
+        reroll_check_delay_ms: 50,
+        max_reroll_attempts: 5,
+        multi_acc_role: 2, // Săn chính
+        multi_acc_group: 3,
+        ..Default::default()
+    };
+
+    let mut scout = AutoRunner::new(AutoKind::AutoSanBoss, &scout_settings).unwrap();
+    scout.set_boss_sync_bus(bus.clone());
+    let mut main = AutoRunner::new(AutoKind::AutoSanBoss, &main_settings).unwrap();
+    main.set_boss_sync_bus(bus.clone());
+
+    let top = boss_top("Boss", vec![alive_entry(0, 1, "Boss Team")]);
+
+    // Trinh sát tìm thấy Boss Team tại Map 41 Khu 7 -> báo lên bus, KHÔNG đánh, quay về ScanBoss
+    let mut ws = BossWorld::new();
+    scout.tick(1000, &ws.ctx(), &scout_settings);
+    scout.on_event(1050, &ws.ctx(), AutoEvent::TopList(&top), &scout_settings);
+    ws.map_id = 41;
+    ws.zone_id = 7;
+    ws.map_chars.push(MapCharEntry {
+        char_id: -771,
+        clan_id: -1,
+        name: "Boss Team".into(),
+        hp: 900_000,
+        hp_full: 900_000,
+        x: 150,
+        y: 200,
+        type_pk: 5,
+        is_dead: false,
+        is_invisible: false,
+    });
+    let scout_out = scout.tick(1100, &ws.ctx(), &scout_settings);
+    assert!(scout_out.packets.iter().all(|p| p.cmd != -60));
+    assert_eq!(boss_stats(&scout, 1100, &ws).reported_boss_count, 1);
+
+    // Săn chính vào Map 41 Khu 2 (không thấy boss) -> poll bus -> gửi cmd 21 nhảy sang Khu 7
+    let mut wm = BossWorld::new();
+    main.tick(1150, &wm.ctx(), &main_settings);
+    main.on_event(1200, &wm.ctx(), AutoEvent::TopList(&top), &main_settings);
+    wm.map_id = 41;
+    wm.zone_id = 2;
+    let jump_out = main.tick(1250, &wm.ctx(), &main_settings);
+    let z_pkt = jump_out
+        .packets
+        .iter()
+        .find(|p| p.cmd == 21)
+        .expect("main must request zone change to scouted zone 7");
+    assert_eq!(z_pkt.reader().read_i8().unwrap(), 7);
+
+    // Server từ chối đổi khu ("Vui lòng đợi 8 giây") -> parse cooldown & fallback sang reroll máy dò
+    assert_eq!(
+        crate::BossSyncBus::parse_zone_cooldown_ms("Vui lòng đợi 8 giây", 10_200),
+        8_150
+    );
+    main.on_event(
+        1300,
+        &wm.ctx(),
+        AutoEvent::Info("Vui lòng đợi 8 giây"),
+        &main_settings,
+    );
+    let reroll_out = main.tick(1320, &wm.ctx(), &main_settings);
+    assert!(reroll_out.packets.iter().any(|p| p.cmd == -43));
+    assert_eq!(boss_stats(&main, 1320, &wm).reroll_attempt_count, 1);
+}
+
+#[test]
+fn strict_target_boss_matching_ignores_other_boss_and_rerolls_across_all_modes() {
+    for kind in [
+        AutoKind::AutoSanBoss,
+        AutoKind::AutoSanQuaNoel,
+        AutoKind::AutoSanVanKhi,
+    ] {
+        let mut settings = ToolSettings::default();
+        let cfg = AutoSanBossConfig {
+            use_detector_normal: true,
+            selected_bosses_normal: vec!["Fide".into()],
+            selected_skill_ids: vec![0],
+            detector_reroll: true,
+            reroll_check_delay_ms: 50,
+            max_reroll_attempts: 5,
+            auto_pick: true,
+            pick_while_fighting: true,
+            follow_only_no_attack: kind == AutoKind::AutoSanVanKhi,
+            ..Default::default()
+        };
+        match kind {
+            AutoKind::AutoSanBoss => settings.auto_san_boss = cfg,
+            AutoKind::AutoSanQuaNoel => settings.auto_san_qua_noel = cfg,
+            AutoKind::AutoSanVanKhi => settings.auto_san_van_khi = cfg,
+            _ => unreachable!(),
+        }
+
+        let mut runner = AutoRunner::new(kind, &settings).unwrap();
+        let mut w = BossWorld::new();
+        w.skills[0].cool_down = 100;
+        runner.tick(1000, &w.ctx(), &settings);
+        let top = boss_top("Boss", vec![alive_entry(0, 1, "Fide")]);
+        runner.on_event(1050, &w.ctx(), AutoEvent::TopList(&top), &settings);
+
+        // Vào map 41 khu 1 nhưng CHỈ có boss khác ("Boss Lạ") + 1 món đồ trên đất
+        w.map_id = 41;
+        w.zone_id = 1;
+        w.x = 100;
+        w.y = 200;
+        w.map_chars.push(MapCharEntry {
+            char_id: -600,
+            clan_id: -1,
+            name: "Boss Lạ".into(),
+            hp: 1_000_000,
+            hp_full: 1_000_000,
+            x: 110,
+            y: 200,
+            type_pk: 5,
+            is_dead: false,
+            is_invisible: false,
+        });
+        w.item_maps.push(MapItemEntry {
+            item_map_id: 88,
+            template_id: 1999,
+            x: 112,
+            y: 200,
+            player_id: -1,
+        });
+
+        // Không được đánh (-60), không được bám theo (-7), không được nhặt đồ (-20) như thể đã thấy boss mục tiêu
+        let arrive = runner.tick(1100, &w.ctx(), &settings);
+        assert!(
+            arrive.packets.iter().all(|p| p.cmd != -60 && p.cmd != -7 && p.cmd != -20),
+            "{kind:?} must ignore wrong boss 'Boss Lạ'"
+        );
+
+        // Sau 50ms -> phải tự dò lại máy dò (-43) để tìm đúng "Fide"
+        runner.tick(1150, &w.ctx(), &settings);
+        let rescan = runner.tick(1160, &w.ctx(), &settings);
+        assert!(
+            rescan.packets.iter().any(|p| p.cmd == -43),
+            "{kind:?} must reroll detector when only wrong boss is present"
+        );
+        assert_eq!(boss_stats(&runner, 1160, &w).reroll_attempt_count, 1);
+
+        // Khi vào khu có cả "Fide Đại Đế" (gần hơn) lẫn "Fide" (khớp chính xác) -> phải ưu tiên đúng "Fide" (-602)!
+        runner.on_event(1200, &w.ctx(), AutoEvent::TopList(&top), &settings);
+        w.zone_id = 5;
+        w.map_chars = vec![
+            MapCharEntry {
+                char_id: -601,
+                clan_id: -1,
+                name: "Fide Đại Đế".into(),
+                hp: 1_000_000,
+                hp_full: 1_000_000,
+                x: 105,
+                y: 200,
+                type_pk: 5,
+                is_dead: false,
+                is_invisible: false,
+            },
+            MapCharEntry {
+                char_id: -602,
+                clan_id: -1,
+                name: "Fide".into(),
+                hp: 1_000_000,
+                hp_full: 1_000_000,
+                x: 350,
+                y: 200,
+                type_pk: 5,
+                is_dead: false,
+                is_invisible: false,
+            },
+        ];
+        w.item_maps.clear();
+        let exact_out = runner.tick(1250, &w.ctx(), &settings);
+        if kind == AutoKind::AutoSanVanKhi {
+            // Vận khí chỉ tele theo -> phải bay tới x=350 (chỗ "Fide"), KHÔNG phải x=105 ("Fide Đại Đế")
+            let mv = exact_out
+                .packets
+                .iter()
+                .find(|p| p.cmd == -7)
+                .expect("van khi must move toward exact boss Fide");
+            let mut r = mv.reader();
+            let _fly = r.read_i8().unwrap();
+            assert_eq!(r.read_i16().unwrap(), 350);
+        } else {
+            // Săn Boss & Săn Quà Noel -> phải đánh đúng char_id -602 ("Fide"), KHÔNG đánh -601 ("Fide Đại Đế")
+            let atk = exact_out
+                .packets
+                .iter()
+                .find(|p| p.cmd == -60)
+                .expect("must attack exact boss Fide");
+            assert_eq!(atk.reader().read_i32().unwrap(), -602);
+        }
+        assert_eq!(boss_stats(&runner, 1250, &w).reroll_attempt_count, 0);
+    }
+}

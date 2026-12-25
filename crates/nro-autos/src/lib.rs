@@ -1,6 +1,7 @@
 //! Cấu hình tập trung (`ToolSettings`) và máy trạng thái của từng module Auto.
 
 pub mod automation;
+pub mod boss_sync;
 pub mod buy_many;
 pub mod config;
 pub mod dung_nhanh;
@@ -23,6 +24,7 @@ mod trich_xuat_tests;
 mod rong_than_tests;
 
 pub use automation::{AutoContext, AutoEvent, AutoRunner};
+pub use boss_sync::{BossSyncBus, BossSyncEntry};
 pub use config::*;
 pub use dung_nhanh::{AutoDungNhanhRunner, AutoTickOutput};
 
@@ -50,6 +52,8 @@ pub enum AutoKind {
     AutoPhanRa,
     AutoDoKiep,
     AutoSanBoss,
+    AutoSanQuaNoel,
+    AutoSanVanKhi,
     AutoTrichXuat,
     AutoFarmQuai,
     AutoRongThan,
@@ -70,12 +74,21 @@ impl AutoKind {
             AutoKind::AutoPhanRa => "Auto Phân Rã",
             AutoKind::AutoDoKiep => "Auto Độ Kiếp",
             AutoKind::AutoSanBoss => "Auto Săn Boss",
+            AutoKind::AutoSanQuaNoel => "Auto Săn Quà Noel",
+            AutoKind::AutoSanVanKhi => "Auto Săn Vận Khí",
             AutoKind::AutoTrichXuat => "Auto Trích Xuất TT",
             AutoKind::AutoFarmQuai => "Auto Farm Quái",
             AutoKind::AutoRongThan => "Auto Gọi Rồng Thần",
             AutoKind::AutoDoanhTrai => "Auto Doanh Trại",
             AutoKind::NpcMenuHelper => "NPC Menu Helper (2 Tab)",
         }
+    }
+
+    pub fn is_boss_hunt(self) -> bool {
+        matches!(
+            self,
+            AutoKind::AutoSanBoss | AutoKind::AutoSanQuaNoel | AutoKind::AutoSanVanKhi
+        )
     }
 
     pub const ALL: &'static [AutoKind] = &[
@@ -88,6 +101,8 @@ impl AutoKind {
         AutoKind::AutoPhanRa,
         AutoKind::AutoDoKiep,
         AutoKind::AutoSanBoss,
+        AutoKind::AutoSanQuaNoel,
+        AutoKind::AutoSanVanKhi,
         AutoKind::AutoTrichXuat,
         AutoKind::AutoFarmQuai,
         AutoKind::AutoRongThan,

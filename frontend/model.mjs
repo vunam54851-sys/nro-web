@@ -1,4 +1,4 @@
-export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss', AutoTrichXuat: 'Trích Xuất TT', AutoFarmQuai: 'Farm Quái', AutoRongThan: 'Gọi Rồng Thần' };
+export const AUTO_NAMES = { AutoDungNhanh: 'Dùng Nhanh', AutoMuaNhieu: 'Mua Nhiều', AutoGop: 'Gộp', NpcMenuHelper: 'NPC Menu', AutoSanBoss: 'Săn Boss', AutoSanQuaNoel: 'Săn Quà Noel', AutoSanVanKhi: 'Săn Vận Khí', AutoTrichXuat: 'Trích Xuất TT', AutoFarmQuai: 'Farm Quái', AutoRongThan: 'Gọi Rồng Thần' };
 export const DRAGON_VILLAGE_PRESETS = [
   { map_id: 7, map_name: 'Làng Mori' },
   { map_id: 0, map_name: 'Làng Aru' },
@@ -103,9 +103,33 @@ export function computeTradeTurns(bagQty, keepQty, qtyPerTrade) {
   const excess = Number(bagQty || 0) - Math.max(0, Number(keepQty || 0));
   return excess <= 0 ? 0 : Math.floor(excess / q);
 }
-export function isSanBossActive(autoStatus) {
+export function isAutoKindActive(autoStatus, kind) {
   const tag = autoTag(autoStatus);
-  return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoSanBoss';
+  return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === kind;
+}
+export function isSanBossActive(autoStatus) {
+  return isAutoKindActive(autoStatus, 'AutoSanBoss');
+}
+export function isSanQuaNoelActive(autoStatus) {
+  return isAutoKindActive(autoStatus, 'AutoSanQuaNoel');
+}
+export function isSanVanKhiActive(autoStatus) {
+  return isAutoKindActive(autoStatus, 'AutoSanVanKhi');
+}
+export function parseNoelItemIds(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const list = text.split(/[,\s;|]+/).filter(Boolean).map(Number);
+  if (list.some(v => !Number.isInteger(v) || v < 0 || v > 32767)) {
+    throw new Error('ID quà cần là các số nguyên từ 0 đến 32767');
+  }
+  return [...new Set(list)].sort((a, b) => a - b);
+}
+export function toggleNoelItemId(list = [], itemId, checked) {
+  const id = Number(itemId);
+  if (!Number.isInteger(id) || id < 0 || id > 32767) return [...(list || [])];
+  const rest = (list || []).map(Number).filter(v => v !== id);
+  return (checked ? [...rest, id] : rest).sort((a, b) => a - b);
 }
 export function bagItemCount(detail, templateId) {
   let total = 0;
@@ -328,8 +352,12 @@ export function toggleDisconnectOnHaoTai(settings, enabled) {
   if (!settings || typeof settings !== 'object') return settings;
   const flag = Boolean(enabled);
   settings.disconnect_on_hao_tai = flag;
-  if (flag && settings.auto_san_boss && typeof settings.auto_san_boss === 'object') {
-    settings.auto_san_boss.skip_hao_tai = false;
+  if (flag) {
+    for (const key of ['auto_san_boss', 'auto_san_qua_noel', 'auto_san_van_khi']) {
+      if (settings[key] && typeof settings[key] === 'object') {
+        settings[key].skip_hao_tai = false;
+      }
+    }
   }
   return settings;
 }
@@ -371,6 +399,8 @@ export const BOOTSTRAP_POST_AUTOS = [
   ['AutoFarmQuai', 'Auto Farm Quái'],
   ['AutoTrichXuat', 'Auto Trích Xuất TT'],
   ['AutoSanBoss', 'Auto Săn Boss'],
+  ['AutoSanQuaNoel', 'Auto Săn Quà Noel'],
+  ['AutoSanVanKhi', 'Auto Săn Vận Khí'],
   ['AutoDungNhanh', 'Auto Dùng Nhanh'],
   ['AutoMuaNhieu', 'Auto Mua Nhiều'],
   ['AutoRongThan', 'Auto Gọi Rồng Thần'],

@@ -210,8 +210,11 @@ impl AutoRunner {
                 settings.auto_gop.clone(),
                 settings.auto_dung_nhanh.follow_banh,
             )),
-            AutoKind::AutoSanBoss => {
-                AutoEngine::SanBoss(SanBossRunner::new(settings.auto_san_boss.clone()))
+            AutoKind::AutoSanBoss | AutoKind::AutoSanQuaNoel | AutoKind::AutoSanVanKhi => {
+                AutoEngine::SanBoss(SanBossRunner::new_with_kind(
+                    kind,
+                    settings.san_boss_config_for(kind).clone(),
+                ))
             }
             AutoKind::AutoTrichXuat => {
                 AutoEngine::TrichXuat(TrichXuatRunner::new(settings.auto_trich_xuat.clone()))
@@ -248,7 +251,9 @@ impl AutoRunner {
         // so an edit cannot redirect an already pending purchase/input.
         match &mut self.engine {
             AutoEngine::DungNhanh(runner) => runner.sync_config(&settings.auto_dung_nhanh),
-            AutoEngine::SanBoss(runner) => runner.sync_config(&settings.auto_san_boss),
+            AutoEngine::SanBoss(runner) => {
+                runner.sync_config(settings.san_boss_config_for(runner.kind()))
+            }
             AutoEngine::TrichXuat(runner) => {
                 runner.sync_config(&settings.auto_trich_xuat);
                 if !self.travel.as_ref().is_some_and(|t| t.active()) {
@@ -306,6 +311,12 @@ impl AutoRunner {
     pub fn seed_rong_than_count(&mut self, count: u64) {
         if let AutoEngine::RongThan(runner) = &mut self.engine {
             runner.seed_success_count(count);
+        }
+    }
+
+    pub fn set_boss_sync_bus(&mut self, bus: std::sync::Arc<crate::BossSyncBus>) {
+        if let AutoEngine::SanBoss(runner) = &mut self.engine {
+            runner.set_sync_bus(bus);
         }
     }
 
@@ -644,7 +655,7 @@ impl AutoRunner {
             AutoEngine::MuaNhieu(_) => AutoKind::AutoMuaNhieu,
             AutoEngine::Npc(_) => AutoKind::NpcMenuHelper,
             AutoEngine::Gop(_) => AutoKind::AutoGop,
-            AutoEngine::SanBoss(_) => AutoKind::AutoSanBoss,
+            AutoEngine::SanBoss(r) => r.kind(),
             AutoEngine::TrichXuat(_) => AutoKind::AutoTrichXuat,
             AutoEngine::FarmQuai(_) => AutoKind::AutoFarmQuai,
             AutoEngine::RongThan(_) => AutoKind::AutoRongThan,
