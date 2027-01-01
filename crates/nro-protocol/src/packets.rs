@@ -415,7 +415,6 @@ pub fn parse_key_packet(msg: &Message) -> Result<KeyExchange, ProtocolError> {
 fn read_item_slot_array(
     r: &mut crate::MsgReader<'_>,
     count: usize,
-    unsigned_opt_count: bool,
 ) -> Result<Vec<Option<BagItem>>, ProtocolError> {
     let mut items = Vec::with_capacity(count);
     for slot in 0..count {
@@ -427,16 +426,7 @@ fn read_item_slot_array(
         let quantity = r.read_i32()?;
         let info = r.read_utf()?;
         let content = r.read_utf()?;
-        let opt_count = if unsigned_opt_count {
-            r.read_u8()? as usize
-        } else {
-            let v = r.read_i8()?;
-            if v > 0 {
-                v as usize
-            } else {
-                0
-            }
-        };
+        let opt_count = r.read_u8()? as usize;
         let mut options = Vec::with_capacity(opt_count);
         for _ in 0..opt_count {
             let opt_id = r.read_i16()?;
@@ -488,14 +478,14 @@ pub fn parse_sub_command_char_info(msg: &Message) -> Result<Option<CharLoginInfo
     let luong = r.read_i32()?;
 
     let body_len = r.read_u8()? as usize;
-    let _body = read_item_slot_array(&mut r, body_len, true)?;
+    let _body = read_item_slot_array(&mut r, body_len)?;
 
     let bag_len = r.read_u8()? as usize;
-    let bag = read_item_slot_array(&mut r, bag_len, false)?;
+    let bag = read_item_slot_array(&mut r, bag_len)?;
 
     let box_items = if r.remaining() > 0 {
         let box_len = r.read_u8()? as usize;
-        read_item_slot_array(&mut r, box_len, false).unwrap_or_default()
+        read_item_slot_array(&mut r, box_len).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -560,7 +550,7 @@ pub fn parse_bag_update(msg: &Message) -> Result<BagUpdate, ProtocolError> {
     match action {
         0 => {
             let count = r.read_u8()? as usize;
-            let items = read_item_slot_array(&mut r, count, true)?;
+            let items = read_item_slot_array(&mut r, count)?;
             Ok(BagUpdate::Full(items))
         }
         2 => {
@@ -1246,5 +1236,111 @@ mod tests {
                 param: 7_000_000_000
             }]
         );
+    }
+
+    #[test]
+    fn parse_char_info_succeeds_with_invalid_utf8_in_bag_item_info() {
+        let mut raw_info = Vec::new();
+        raw_info.extend_from_slice(b"Vat pham ");
+        raw_info.push(0xE1); // invalid single byte sequence
+
+        let mut w = MsgWriter::new();
+        w.write_i8(0)
+            .write_i32(777)
+            .write_i8(1)
+            .write_i8(0)
+            .write_i16(64)
+            .write_utf("tester")
+            .write_i8(0)
+            .write_i8(0)
+            .write_i64(1_000)
+            .write_i16(0)
+            .write_i16(0)
+            .write_i8(0)
+            .write_u8(0) // skills
+            .write_i64(500)
+            .write_i32(10)
+            .write_i32(20)
+            .write_u8(0) // body
+            .write_u8(1) // bag len = 1
+            .write_i16(1581)
+            .write_i32(5)
+            .write_i16(raw_info.len() as i16)
+            .write_bytes(&raw_info)
+            .write_utf("mo ta")
+            .write_i8(0)
+            .write_u8(0); // box len = 0
+
+        let info = parse_sub_command_char_info(&Message::from_writer(-30, w))
+            .unwrap()
+            .expect("sub=0 returns CharLoginInfo");
+        assert_eq!(info.char_id, 777);
+        assert_eq!(info.name, "tester");
+        assert_eq!(info.bag.len(), 1);
+        let bag_item = info.bag[0].as_ref().unwrap();
+        assert_eq!(bag_item.template_id, 1581);
+        assert_eq!(bag_item.quantity, 5);
+        assert_eq!(bag_item.info, "Vat pham \u{FFFD}");
+    }
+
+    #[test]
+    fn parse_char_info_handles_255_item_options_in_bag_and_box() {
+        let mut w = MsgWriter::new();
+        w.write_i8(0)
+            .write_i32(1597)
+            .write_i8(1)
+            .write_i8(1)
+            .write_i16(64)
+            .write_utf("fluz")
+            .write_i8(0)
+            .write_i8(0)
+            .write_i64(1_000_000)
+            .write_i16(0)
+            .write_i16(0)
+            .write_i8(0)
+            .write_u8(0) // skills
+            .write_i64(500)
+            .write_i32(10)
+            .write_i32(20)
+            .write_u8(0) // body
+            .write_u8(2) // bag len = 2
+            .write_i16(2070)
+            .write_i32(1)
+            .write_utf("")
+            .write_utf("")
+            .write_u8(255);
+        for _ in 0..255 {
+            w.write_i16(339).write_i64(40);
+        }
+        w.write_i16(1581)
+            .write_i32(77)
+            .write_utf("Rương HN")
+            .write_utf("")
+            .write_u8(0)
+            .write_u8(1) // box len = 1
+            .write_i16(457)
+            .write_i32(9)
+            .write_utf("Thỏi vàng")
+            .write_utf("")
+            .write_u8(255);
+        for _ in 0..255 {
+            w.write_i16(339).write_i64(40);
+        }
+
+        let info = parse_sub_command_char_info(&Message::from_writer(-30, w))
+            .unwrap()
+            .expect("sub=0 returns CharLoginInfo");
+        assert_eq!(info.char_id, 1597);
+        assert_eq!(info.bag.len(), 2);
+        assert_eq!(info.bag[0].as_ref().unwrap().template_id, 2070);
+        assert_eq!(info.bag[0].as_ref().unwrap().options.len(), 255);
+        let next_bag = info.bag[1].as_ref().unwrap();
+        assert_eq!(next_bag.template_id, 1581);
+        assert_eq!(next_bag.quantity, 77);
+        assert_eq!(info.box_items.len(), 1);
+        let box_item = info.box_items[0].as_ref().unwrap();
+        assert_eq!(box_item.template_id, 457);
+        assert_eq!(box_item.quantity, 9);
+        assert_eq!(box_item.options.len(), 255);
     }
 }

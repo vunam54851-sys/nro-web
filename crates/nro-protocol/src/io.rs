@@ -88,8 +88,10 @@ impl<'a> MsgReader<'a> {
                 "độ dài chuỗi UTF âm: {len}"
             )));
         }
-        let bytes = self.take(len as usize)?.to_vec();
-        Ok(String::from_utf8(bytes)?)
+        let bytes = self.take(len as usize)?;
+        // Khớp `myReader.cs:readStringUTF()` (`new UTF8Encoding().GetString(array)`):
+        // thay thế byte UTF-8 lỗi bằng U+FFFD thay vì hủy toàn bộ gói tin.
+        Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -186,6 +188,28 @@ mod tests {
         assert_eq!(r.read_i32().unwrap(), 459_000);
         assert_eq!(r.read_i64().unwrap(), 9_876_543_210);
         assert_eq!(r.read_utf().unwrap(), "Rương Hồng Ngọc & Phiếu Giảm Giá");
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn read_utf_decodes_invalid_utf8_lossily_like_csharp_client() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"OK ");
+        raw.push(0xE1); // truncated UTF-8 byte
+        raw.extend_from_slice(b" ");
+        raw.push(0xFF); // invalid UTF-8 byte
+        raw.extend_from_slice(b" end");
+
+        let mut w = MsgWriter::new();
+        w.write_i16(raw.len() as i16)
+            .write_bytes(&raw)
+            .write_i32(42);
+
+        let bytes = w.into_bytes();
+        let mut r = MsgReader::new(&bytes);
+        let decoded = r.read_utf().unwrap();
+        assert_eq!(decoded, "OK \u{FFFD} \u{FFFD} end");
+        assert_eq!(r.read_i32().unwrap(), 42);
         assert_eq!(r.remaining(), 0);
     }
 }
