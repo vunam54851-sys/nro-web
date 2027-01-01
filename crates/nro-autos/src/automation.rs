@@ -14,6 +14,7 @@ pub struct AutoContext<'a> {
     pub x: i16,
     pub y: i16,
     pub map_id: u8,
+    pub map_name: &'a str,
     pub is_dead: bool,
     pub bulk_buy_enabled: bool,
     pub focused_npc: Option<i16>,
@@ -356,11 +357,15 @@ impl AutoRunner {
     }
 
     pub fn notify_farm_map_changed(&mut self, new_map_id: u8) {
+        self.notify_farm_map_changed_named(new_map_id, "");
+    }
+
+    pub fn notify_farm_map_changed_named(&mut self, new_map_id: u8, new_map_name: &str) {
         if let AutoEngine::SanBoss(r) = &mut self.engine {
             r.on_map_id_changed(new_map_id);
         }
         if let AutoEngine::FarmQuai(r) = &mut self.engine {
-            r.on_map_changed(new_map_id);
+            r.on_map_changed_named(new_map_id, new_map_name);
         }
         if let AutoEngine::RongThan(r) = &mut self.engine {
             r.on_map_changed(new_map_id);

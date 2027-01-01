@@ -37,6 +37,7 @@ async fn trich_xuat_bootstrap_settings_location_and_validation() {
         item_id: 2001,
         item_name: "Đan Dược".into(),
         delay_seconds: 1800,
+        delay_ms: None,
         enabled: true,
     }];
 
@@ -100,6 +101,7 @@ async fn trich_xuat_bootstrap_settings_location_and_validation() {
         item_id: -1,
         item_name: "Sai".into(),
         delay_seconds: 60,
+        delay_ms: None,
         enabled: true,
     });
     assert!(validate_settings(&bad_item_id).is_err());
@@ -109,6 +111,7 @@ async fn trich_xuat_bootstrap_settings_location_and_validation() {
         item_id: 1581,
         item_name: "Quá nhanh".into(),
         delay_seconds: 1,
+        delay_ms: None,
         enabled: true,
     });
     assert!(validate_settings(&bad_item_delay).is_err());
@@ -134,4 +137,65 @@ async fn trich_xuat_commands_are_accepted() {
             StatusCode::OK
         );
     }
+}
+
+#[test]
+fn farm_quai_item_delay_allows_one_to_four_seconds_and_rejects_zero() {
+    for valid_delay in [1, 4] {
+        let mut settings = ToolSettings::default();
+        settings.auto_farm_quai.items.push(TrichXuatItemEntry {
+            item_id: 2075,
+            item_name: "ID 2075".into(),
+            delay_seconds: valid_delay,
+            delay_ms: None,
+            enabled: true,
+        });
+        assert!(validate_settings(&settings).is_ok());
+    }
+
+    for invalid_delay in [0, 86_401] {
+        let mut settings = ToolSettings::default();
+        settings.auto_farm_quai.items.push(TrichXuatItemEntry {
+            item_id: 2075,
+            item_name: "ID 2075".into(),
+            delay_seconds: invalid_delay,
+            delay_ms: None,
+            enabled: true,
+        });
+        assert!(validate_settings(&settings).is_err());
+    }
+
+    for (valid_ms, fallback_sec) in [(5, 1), (500, 0), (1_500, 2), (86_400_000, 86_400)] {
+        let mut settings = ToolSettings::default();
+        settings.auto_farm_quai.items.push(TrichXuatItemEntry {
+            item_id: 2075,
+            item_name: "ID 2075".into(),
+            delay_seconds: fallback_sec,
+            delay_ms: Some(valid_ms),
+            enabled: true,
+        });
+        assert!(validate_settings(&settings).is_ok());
+    }
+
+    for invalid_ms in [4, 0, -1, 86_400_001] {
+        let mut settings = ToolSettings::default();
+        settings.auto_farm_quai.items.push(TrichXuatItemEntry {
+            item_id: 2075,
+            item_name: "ID 2075".into(),
+            delay_seconds: 1,
+            delay_ms: Some(invalid_ms),
+            enabled: true,
+        });
+        assert!(validate_settings(&settings).is_err());
+    }
+
+    let mut tx_ms_too_fast = ToolSettings::default();
+    tx_ms_too_fast.auto_trich_xuat.items.push(TrichXuatItemEntry {
+        item_id: 1581,
+        item_name: "Quá nhanh".into(),
+        delay_seconds: 1,
+        delay_ms: Some(500),
+        enabled: true,
+    });
+    assert!(validate_settings(&tx_ms_too_fast).is_err());
 }

@@ -222,6 +222,35 @@ export function isRongThanActive(autoStatus) {
   const tag = autoTag(autoStatus);
   return ['Running', 'Paused'].includes(tag) && autoStatus?.[tag]?.kind === 'AutoRongThan';
 }
+export const FARM_QUAI_MAP_PRESETS = [
+  { key: 'co_mo_1', label: 'Cổ Mộ 1', hint: 'Làng Aru* → Atula → Cổ Mộ 1', map_id: 255, map_name: 'Cổ Mộ 1' },
+  { key: 'tay_thanh_dia', label: 'Tây thánh địa', hint: 'Đảo Kamê* → Quy Lão (3) → LĐBH → NPC 47 (0)', map_id: 156, map_name: 'Tây thánh địa' },
+];
+export function captureFarmQuaiMapOnly(draft, detail) {
+  if (!canCaptureMap(detail)) throw new Error('Cần acc Online với dữ liệu Map hợp lệ');
+  Object.assign(draft.auto_farm_quai, {
+    return_to_saved_map: true,
+    saved_map_id: detail.map_id,
+    saved_map_name: detail.map_name,
+    saved_zone_id: -1,
+    saved_x: -1,
+    saved_y: -1,
+  });
+  return draft;
+}
+export function selectFarmQuaiPresetMap(draft, key) {
+  const preset = FARM_QUAI_MAP_PRESETS.find(p => p.key === key);
+  if (!preset) throw new Error('Không tìm thấy map mẫu');
+  Object.assign(draft.auto_farm_quai, {
+    return_to_saved_map: true,
+    saved_map_id: preset.map_id,
+    saved_map_name: preset.map_name,
+    saved_zone_id: -1,
+    saved_x: -1,
+    saved_y: -1,
+  });
+  return preset;
+}
 export function captureFarmQuaiLocation(draft, detail) {
   if (!canCaptureLocation(detail)) throw new Error('Cần acc Online với dữ liệu Map, Khu và tọa độ (X, Y) hợp lệ');
   Object.assign(draft.auto_farm_quai, {
@@ -279,7 +308,7 @@ export function groupBagConsumables(detail) {
   }
   return [...map.values()];
 }
-export function parseDurationSeconds(raw, defaultMinutes = false) {
+export function parseDurationSeconds(raw, defaultMinutes = false, minSeconds = 5) {
   const text = String(raw || '').trim().toLocaleLowerCase('vi');
   if (!text) throw new Error('Hãy nhập thời gian delay');
   let multiplier = defaultMinutes ? 60 : 1;
@@ -290,7 +319,7 @@ export function parseDurationSeconds(raw, defaultMinutes = false) {
   const num = Number(numPart.replace(',', '.'));
   if (!numPart || !Number.isFinite(num) || num <= 0) throw new Error('Thời gian không hợp lệ (vd: 60, 2p, 1h)');
   const sec = Math.round(num * multiplier);
-  if (sec < 5 || sec > 86400) throw new Error('Delay item phải từ 5 giây đến 86.400 giây (24h)');
+  if (sec < minSeconds || sec > 86400) throw new Error(`Delay item phải từ ${minSeconds} giây đến 86.400 giây (24h)`);
   return sec;
 }
 export function formatShortDuration(totalSeconds) {
@@ -301,15 +330,70 @@ export function formatShortDuration(totalSeconds) {
   if (s >= 60) return `${Math.floor(s / 60)}p${s % 60}s`;
   return `${s}s`;
 }
-export function upsertTrichXuatItem(list = [], entry) {
+export function upsertTrichXuatItem(list = [], entry, minSeconds = 5) {
   const id = Number(entry?.item_id);
   if (!Number.isInteger(id) || id < 0 || id > 32767) throw new Error('ID item không hợp lệ (0..32767)');
-  const delay = Math.max(5, Math.min(86400, Math.trunc(Number(entry?.delay_seconds || 3600))));
+  const delay = Math.max(minSeconds, Math.min(86400, Math.trunc(Number(entry?.delay_seconds || 3600))));
   const name = String(entry?.item_name || '').trim() || `ID ${id}`;
   const enabled = entry?.enabled ?? true;
   const idx = (list || []).findIndex(it => Number(it.item_id) === id);
   const next = [...(list || [])];
   const item = { item_id: id, item_name: name, delay_seconds: delay, enabled };
+  if (idx >= 0) next[idx] = item;
+  else next.push(item);
+  return next;
+}
+export function parseDurationMs(raw, defaultMinutes = false, minMs = 5) {
+  const text = String(raw || '').trim().toLocaleLowerCase('vi');
+  if (!text) throw new Error('Hãy nhập thời gian delay');
+  let multiplier = defaultMinutes ? 60000 : 1000;
+  let numPart = text;
+  if (text.endsWith('ms')) { multiplier = 1; numPart = text.slice(0, -2).trim(); }
+  else if (text.endsWith('h') || text.endsWith('g')) { multiplier = 3600000; numPart = text.slice(0, -1).trim(); }
+  else if (text.endsWith('p') || text.endsWith('m')) { multiplier = 60000; numPart = text.slice(0, -1).trim(); }
+  else if (text.endsWith('s')) { multiplier = 1000; numPart = text.slice(0, -1).trim(); }
+  const num = Number(numPart.replace(',', '.'));
+  if (!numPart || !Number.isFinite(num) || num <= 0) throw new Error('Thời gian không hợp lệ (vd: 500ms, 2s, 30p, 1h)');
+  const ms = Math.round(num * multiplier);
+  if (ms < minMs || ms > 86400000) throw new Error(`Delay item phải từ ${minMs}ms đến 24h`);
+  return ms;
+}
+export function formatShortDurationMs(totalMs) {
+  const ms = Math.max(0, Math.trunc(Number(totalMs || 0)));
+  if (ms < 1000) return `${ms}ms`;
+  if (ms % 1000 === 0) return formatShortDuration(ms / 1000);
+  if (ms < 60000) return `${ms}ms`;
+  return formatShortDuration(Math.floor(ms / 1000));
+}
+export function itemDelayMs(item) {
+  const ms = Number(item?.delay_ms);
+  if (Number.isFinite(ms) && ms > 0) return Math.trunc(ms);
+  const sec = Number(item?.delay_seconds);
+  if (Number.isFinite(sec) && sec > 0) return Math.trunc(sec) * 1000;
+  return 3600000;
+}
+export function applyFarmQuaiItemDelay(item, ms) {
+  const clamped = Math.max(5, Math.min(86400000, Math.trunc(Number(ms))));
+  item.delay_seconds = Math.max(1, Math.ceil(clamped / 1000));
+  if (clamped < 1000 || clamped % 1000 !== 0) {
+    item.delay_ms = clamped;
+  } else {
+    delete item.delay_ms;
+  }
+  return clamped;
+}
+export function upsertFarmQuaiItem(list = [], entry) {
+  const id = Number(entry?.item_id);
+  if (!Number.isInteger(id) || id < 0 || id > 32767) throw new Error('ID item không hợp lệ (0..32767)');
+  const name = String(entry?.item_name || '').trim() || `ID ${id}`;
+  const enabled = entry?.enabled ?? true;
+  const item = { item_id: id, item_name: name, delay_seconds: 3600, enabled };
+  const rawMs = entry?.delay_ms !== undefined && entry?.delay_ms !== null
+    ? Number(entry.delay_ms)
+    : Number(entry?.delay_seconds || 3600) * 1000;
+  applyFarmQuaiItemDelay(item, rawMs);
+  const idx = (list || []).findIndex(it => Number(it.item_id) === id);
+  const next = [...(list || [])];
   if (idx >= 0) next[idx] = item;
   else next.push(item);
   return next;

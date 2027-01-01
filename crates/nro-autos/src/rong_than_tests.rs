@@ -38,6 +38,7 @@ fn ctx<'a>(bag: &'a [Option<BagItem>], map_id: u8, map_chars: &'a [MapCharEntry]
         x: 200,
         y: 336,
         map_id,
+        map_name: "",
         is_dead: false,
         bulk_buy_enabled: false,
         focused_npc: None,

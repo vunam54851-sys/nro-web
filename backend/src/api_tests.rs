@@ -702,6 +702,7 @@ async fn preset_save_with_bind_ids_clears_overrides_and_persists_full_settings_a
         item_id: 1800,
         item_name: "Bình Ngưng Khí".into(),
         delay_seconds: 1200,
+        delay_ms: None,
         enabled: true,
     }];
 
@@ -716,6 +717,7 @@ async fn preset_save_with_bind_ids_clears_overrides_and_persists_full_settings_a
         item_id: 381,
         item_name: "Cuồng nộ".into(),
         delay_seconds: 600,
+        delay_ms: None,
         enabled: true,
     }];
 

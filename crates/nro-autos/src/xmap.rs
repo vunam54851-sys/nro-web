@@ -250,6 +250,8 @@ const NPC_WARPS: &[(u8, u8, i16, &[i8])] = &[
     (126, 19, 53, &[0]),
     (0, 122, 49, &[0]),
     (80, 160, 60, &[0]),
+    (5, 153, 13, &[3]),
+    (153, 156, 47, &[0]),
 ];
 
 pub fn map_name_by_id(map_id: u8) -> &'static str {
@@ -420,15 +422,125 @@ pub fn find_waypoint_for_map<'a>(
     if target_name.is_empty() {
         return None;
     }
-    waypoints
-        .iter()
-        .find(|w| map_key(&w.name) == target_name)
-        .or_else(|| {
-            waypoints.iter().find(|w| {
-                let wn = map_key(&w.name);
-                !wn.is_empty() && (wn.contains(&target_name) || target_name.contains(&wn))
-            })
-        })
+    find_waypoint_by_names(waypoints, &[target_name.as_str()])
+}
+
+/// Tìm waypoint theo danh sách tên chuẩn hóa (ưu tiên khớp chính xác, sau đó khớp chứa).
+pub fn find_waypoint_by_names<'a>(
+    waypoints: &'a [MapWaypointEntry],
+    needles: &[&str],
+) -> Option<&'a MapWaypointEntry> {
+    for &needle in needles {
+        let needle_key = map_key(needle);
+        if needle_key.is_empty() {
+            continue;
+        }
+        if let Some(wp) = waypoints.iter().find(|w| map_key(&w.name) == needle_key) {
+            return Some(wp);
+        }
+    }
+    for &needle in needles {
+        let needle_key = map_key(needle);
+        if needle_key.is_empty() {
+            continue;
+        }
+        if let Some(wp) = waypoints.iter().find(|w| {
+            let wn = map_key(&w.name);
+            !wn.is_empty() && (wn.contains(&needle_key) || needle_key.contains(&wn))
+        }) {
+            return Some(wp);
+        }
+    }
+    None
+}
+
+/// Tuyến farm đặc biệt theo tên map (không phụ thuộc cứng vào ID map custom của server).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomFarmRoute {
+    /// Làng Aru* (0) -> waypoint Atula -> waypoint Cổ Mộ 1
+    CoMo1,
+    /// Đảo Kamê* (5) -> NPC Quy Lão (13, idx 3) -> Lãnh địa bang hội -> NPC 47 (idx 0) -> Tây thánh địa
+    TayThanhDia,
+}
+
+pub fn detect_custom_route(target_map_id: u8, target_map_name: &str) -> Option<CustomFarmRoute> {
+    let key = map_key(target_map_name);
+    if !key.is_empty() {
+        if key == "co mo 1" || key.contains("co mo 1") {
+            return Some(CustomFarmRoute::CoMo1);
+        }
+        if key == "tay thanh dia" || key.contains("tay thanh dia") {
+            return Some(CustomFarmRoute::TayThanhDia);
+        }
+        return None;
+    }
+    if target_map_id == 156 {
+        return Some(CustomFarmRoute::TayThanhDia);
+    }
+    None
+}
+
+pub fn is_at_target_map(
+    target_map_id: u8,
+    target_map_name: &str,
+    current_map_id: u8,
+    current_map_name: &str,
+) -> bool {
+    match detect_custom_route(target_map_id, target_map_name) {
+        Some(CustomFarmRoute::CoMo1) => {
+            let cur = map_key(current_map_name);
+            if !cur.is_empty() {
+                cur == "co mo 1" || cur.contains("co mo 1")
+            } else {
+                target_map_id != 0 && target_map_id != 255 && current_map_id == target_map_id
+            }
+        }
+        Some(CustomFarmRoute::TayThanhDia) => {
+            let cur = map_key(current_map_name);
+            if !cur.is_empty() {
+                cur == "tay thanh dia" || cur.contains("tay thanh dia")
+            } else {
+                current_map_id == target_map_id
+            }
+        }
+        None => current_map_id == target_map_id,
+    }
+}
+
+fn find_capsule_index_by_names(entries: &[CapsuleDestination], needles: &[&str]) -> Option<u8> {
+    for &needle in needles {
+        let needle_key = map_key(needle);
+        if needle_key.is_empty() {
+            continue;
+        }
+        if let Some((idx, _)) = entries.iter().enumerate().find(|(_, dest)| {
+            let raw = map_key(&dest.map_name);
+            let clean = raw
+                .strip_prefix("ve cho cu:")
+                .map(|s| strip_zone_tag(s.trim()))
+                .unwrap_or(&raw);
+            clean == needle_key
+        }) {
+            return u8::try_from(idx).ok();
+        }
+    }
+    for &needle in needles {
+        let needle_key = map_key(needle);
+        if needle_key.is_empty() {
+            continue;
+        }
+        if let Some((idx, _)) = entries.iter().enumerate().find(|(_, dest)| {
+            let raw = map_key(&dest.map_name);
+            let clean = raw
+                .strip_prefix("ve cho cu:")
+                .map(|s| strip_zone_tag(s.trim()))
+                .unwrap_or(&raw);
+            !clean.is_empty() && clean.contains(&needle_key)
+        }) {
+            return u8::try_from(idx).ok();
+        }
+    }
+    None
 }
 
 // =========================================================================
@@ -443,13 +555,18 @@ const MAX_STUCK_RETRIES: u8 = 4;
 enum NavPhase {
     Idle,
     WaitCapsuleList { since: u64 },
-    WaitMapChange { expected_map: u8, since: u64 },
+    WaitMapChange {
+        expected_map: Option<u8>,
+        from_map: u8,
+        since: u64,
+    },
     Blocked(String),
 }
 
 #[derive(Debug, Clone)]
 pub struct XmapNavigator {
     pub target_map_id: u8,
+    pub target_map_name: String,
     phase: NavPhase,
     path: Vec<MapEdge>,
     used_capsule_probe: bool,
@@ -467,8 +584,13 @@ pub struct XmapStep {
 
 impl XmapNavigator {
     pub fn new(target_map_id: u8) -> Self {
+        Self::new_with_name(target_map_id, "")
+    }
+
+    pub fn new_with_name(target_map_id: u8, target_map_name: impl Into<String>) -> Self {
         Self {
             target_map_id,
+            target_map_name: target_map_name.into(),
             phase: NavPhase::Idle,
             path: Vec::new(),
             used_capsule_probe: false,
@@ -477,22 +599,61 @@ impl XmapNavigator {
     }
 
     pub fn reset(&mut self, target_map_id: u8) {
+        self.reset_with_name(target_map_id, "");
+    }
+
+    pub fn reset_with_name(&mut self, target_map_id: u8, target_map_name: impl Into<String>) {
         self.target_map_id = target_map_id;
+        self.target_map_name = target_map_name.into();
         self.phase = NavPhase::Idle;
         self.path.clear();
         self.used_capsule_probe = false;
         self.hop_retries = 0;
     }
 
+    pub fn is_arrived(&self, current_map_id: u8, current_map_name: &str) -> bool {
+        is_at_target_map(
+            self.target_map_id,
+            &self.target_map_name,
+            current_map_id,
+            current_map_name,
+        )
+    }
+
+    fn target_label(&self) -> String {
+        if !self.target_map_name.trim().is_empty() {
+            if self.target_map_id == 255 {
+                self.target_map_name.trim().to_string()
+            } else {
+                format!("{} (ID {})", self.target_map_name.trim(), self.target_map_id)
+            }
+        } else {
+            let known = map_name_by_id(self.target_map_id);
+            if !known.is_empty() {
+                format!("{known} (ID {})", self.target_map_id)
+            } else {
+                format!("map {}", self.target_map_id)
+            }
+        }
+    }
+
     pub fn on_map_changed(&mut self, new_map_id: u8) {
-        if new_map_id == self.target_map_id {
+        self.on_map_changed_named(new_map_id, "");
+    }
+
+    pub fn on_map_changed_named(&mut self, new_map_id: u8, new_map_name: &str) {
+        if self.is_arrived(new_map_id, new_map_name) {
             self.phase = NavPhase::Idle;
             self.path.clear();
+            self.used_capsule_probe = false;
             self.hop_retries = 0;
             return;
         }
-        if let NavPhase::WaitMapChange { expected_map, .. } = self.phase {
-            if new_map_id == expected_map {
+        match self.phase {
+            NavPhase::WaitMapChange {
+                expected_map: Some(expected),
+                ..
+            } if new_map_id == expected => {
                 if !self.path.is_empty() && self.path[0].to == new_map_id {
                     self.path.remove(0);
                 }
@@ -500,10 +661,23 @@ impl XmapNavigator {
                 self.hop_retries = 0;
                 return;
             }
+            NavPhase::WaitMapChange {
+                expected_map: None,
+                from_map,
+                ..
+            } if new_map_id != from_map => {
+                self.phase = NavPhase::Idle;
+                self.path.clear();
+                self.hop_retries = 0;
+                return;
+            }
+            _ => {}
         }
-        // Chuyển sang map ngoài dự kiến -> tính lại đường từ map mới
+        // Chuyển sang map ngoài dự kiến (vd: chết về nhà) -> tính lại & mở lại Capsule từ đầu
         self.phase = NavPhase::Idle;
         self.path.clear();
+        self.used_capsule_probe = false;
+        self.hop_retries = 0;
     }
 
     pub fn on_capsule_list(
@@ -512,15 +686,96 @@ impl XmapNavigator {
         current_map_id: u8,
         entries: &[CapsuleDestination],
     ) -> XmapStep {
+        self.on_capsule_list_named(now, current_map_id, "", entries)
+    }
+
+    pub fn on_capsule_list_named(
+        &mut self,
+        now: u64,
+        current_map_id: u8,
+        current_map_name: &str,
+        entries: &[CapsuleDestination],
+    ) -> XmapStep {
         if !matches!(self.phase, NavPhase::WaitCapsuleList { .. }) {
             return XmapStep::default();
         }
         self.used_capsule_probe = true;
-        let Some(mut path) = find_shortest_path(current_map_id, self.target_map_id, Some(entries))
+
+        let target_label = self.target_label();
+        let anchor_map_id = match detect_custom_route(self.target_map_id, &self.target_map_name) {
+            Some(CustomFarmRoute::CoMo1) => {
+                if let Some(index) = find_capsule_index_by_names(entries, &["co mo 1"])
+                    .or_else(|| find_capsule_index_by_names(entries, &["atula"]))
+                {
+                    let dest_name = entries
+                        .get(index as usize)
+                        .map(|d| d.map_name.as_str())
+                        .unwrap_or("Cổ Mộ 1");
+                    self.path.clear();
+                    self.phase = NavPhase::WaitMapChange {
+                        expected_map: None,
+                        from_map: current_map_id,
+                        since: now,
+                    };
+                    return XmapStep {
+                        packets: vec![build_capsule_select(index)],
+                        log: Some(format!(
+                            "Xmap: bay Capsule tới '{dest_name}' -> đích {target_label}"
+                        )),
+                        status_label: format!("Bay Capsule -> {dest_name}"),
+                        ..Default::default()
+                    };
+                }
+                if current_map_id == 0 || map_key(current_map_name) == "lang aru" {
+                    self.path.clear();
+                    self.phase = NavPhase::Idle;
+                    return XmapStep {
+                        status_label: "Đã ở Làng Aru, đi qua cổng Atula...".into(),
+                        ..Default::default()
+                    };
+                }
+                0
+            }
+            Some(CustomFarmRoute::TayThanhDia) => {
+                if let Some(index) = find_capsule_index_by_names(entries, &["tay thanh dia"])
+                    .or_else(|| find_capsule_index_by_names(entries, &["lanh dia bang hoi"]))
+                {
+                    let dest_name = entries
+                        .get(index as usize)
+                        .map(|d| d.map_name.as_str())
+                        .unwrap_or("Tây thánh địa");
+                    self.path.clear();
+                    self.phase = NavPhase::WaitMapChange {
+                        expected_map: None,
+                        from_map: current_map_id,
+                        since: now,
+                    };
+                    return XmapStep {
+                        packets: vec![build_capsule_select(index)],
+                        log: Some(format!(
+                            "Xmap: bay Capsule tới '{dest_name}' -> đích {target_label}"
+                        )),
+                        status_label: format!("Bay Capsule -> {dest_name}"),
+                        ..Default::default()
+                    };
+                }
+                if current_map_id == 5 || map_key(current_map_name) == "dao kame" {
+                    self.path.clear();
+                    self.phase = NavPhase::Idle;
+                    return XmapStep {
+                        status_label: "Đã ở Đảo Kamê, mở Quy Lão (13)...".into(),
+                        ..Default::default()
+                    };
+                }
+                5
+            }
+            None => self.target_map_id,
+        };
+
+        let Some(mut path) = find_shortest_path(current_map_id, anchor_map_id, Some(entries))
         else {
             let reason = format!(
-                "Xmap: không tìm thấy đường từ map {current_map_id} tới map {}",
-                self.target_map_id
+                "Xmap: không tìm thấy đường từ map {current_map_id} tới {target_label}"
             );
             self.phase = NavPhase::Blocked(reason.clone());
             return XmapStep {
@@ -537,14 +792,15 @@ impl XmapNavigator {
                 let total_hops = path.len();
                 self.path = path;
                 self.phase = NavPhase::WaitMapChange {
-                    expected_map: first.to,
+                    expected_map: Some(first.to),
+                    from_map: current_map_id,
                     since: now,
                 };
                 return XmapStep {
                     packets: vec![build_capsule_select(index)],
                     log: Some(format!(
-                        "Xmap: bay Capsule tới {} (ID {}) [1/{total_hops}] -> đích {}",
-                        target_name, first.to, self.target_map_id
+                        "Xmap: bay Capsule tới {} (ID {}) [1/{total_hops}] -> đích {target_label}",
+                        target_name, first.to
                     )),
                     status_label: format!("Bay Capsule -> {} ({})", target_name, first.to),
                     ..Default::default()
@@ -561,6 +817,87 @@ impl XmapNavigator {
         }
     }
 
+    fn step_waypoint_by_names(
+        &mut self,
+        now: u64,
+        current_map_id: u8,
+        waypoints: &[MapWaypointEntry],
+        needles: &[&str],
+        label: &str,
+    ) -> XmapStep {
+        if let Some(wp) = find_waypoint_by_names(waypoints, needles) {
+            let (wx, wy) = wp.target_xy();
+            let change_pkt = if wp.is_offline {
+                build_get_map_offline()
+            } else {
+                build_request_change_map()
+            };
+            self.phase = NavPhase::WaitMapChange {
+                expected_map: None,
+                from_map: current_map_id,
+                since: now,
+            };
+            XmapStep {
+                packets: vec![build_char_move(wx, wy, false), change_pkt],
+                log: Some(format!(
+                    "Xmap: qua cổng '{}' tới {label}",
+                    wp.name
+                )),
+                status_label: format!("Xmap -> {label}"),
+                ..Default::default()
+            }
+        } else {
+            self.hop_retries += 1;
+            if self.hop_retries >= MAX_STUCK_RETRIES {
+                let avail: Vec<&str> = waypoints.iter().map(|w| w.name.as_str()).collect();
+                let reason = format!(
+                    "Xmap: không tìm thấy cổng '{label}' trên map {current_map_id} (có: {avail:?})"
+                );
+                self.phase = NavPhase::Blocked(reason.clone());
+                return XmapStep {
+                    log: Some(reason.clone()),
+                    status_label: reason,
+                    blocked: true,
+                    ..Default::default()
+                };
+            }
+            XmapStep {
+                status_label: format!("Xmap: chờ tải cổng tới {label}..."),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn step_npc_hop(
+        &mut self,
+        now: u64,
+        current_map_id: u8,
+        npcs: &[NpcEntry],
+        npc_id: i16,
+        selects: &[i8],
+        label: &str,
+    ) -> XmapStep {
+        let mut pkts = Vec::with_capacity(2 + selects.len());
+        if let Some(npc) = npcs.iter().find(|n| i16::from(n.template_id) == npc_id) {
+            pkts.push(build_char_move(npc.x, npc.y, false));
+        }
+        pkts.push(build_open_menu(npc_id));
+        for &sel in selects {
+            pkts.push(build_confirm_menu(npc_id, sel));
+        }
+        self.phase = NavPhase::WaitMapChange {
+            expected_map: None,
+            from_map: current_map_id,
+            since: now,
+        };
+        XmapStep {
+            packets: pkts,
+            log: Some(format!("Xmap: qua NPC {npc_id} -> {label}")),
+            status_label: format!("Xmap NPC {npc_id} -> {label}"),
+            ..Default::default()
+        }
+    }
+
     pub fn tick(
         &mut self,
         now: u64,
@@ -569,12 +906,27 @@ impl XmapNavigator {
         npcs: &[NpcEntry],
         capsule_packet: Option<Message>,
     ) -> XmapStep {
-        if current_map_id == self.target_map_id {
+        self.tick_named(now, current_map_id, "", waypoints, npcs, capsule_packet)
+    }
+
+    pub fn tick_named(
+        &mut self,
+        now: u64,
+        current_map_id: u8,
+        current_map_name: &str,
+        waypoints: &[MapWaypointEntry],
+        npcs: &[NpcEntry],
+        capsule_packet: Option<Message>,
+    ) -> XmapStep {
+        let target_label = self.target_label();
+        if self.is_arrived(current_map_id, current_map_name) {
             self.phase = NavPhase::Idle;
             self.path.clear();
+            self.used_capsule_probe = false;
+            self.hop_retries = 0;
             return XmapStep {
                 arrived: true,
-                status_label: format!("Đã ở map đích {}", self.target_map_id),
+                status_label: format!("Đã ở map đích {target_label}"),
                 ..Default::default()
             };
         }
@@ -589,17 +941,21 @@ impl XmapNavigator {
             }
             NavPhase::WaitCapsuleList { since } if now.saturating_sub(*since) < CAPSULE_WAIT_MS => {
                 return XmapStep {
-                    status_label: format!("Đang mở Capsule về map {}...", self.target_map_id),
+                    status_label: format!("Đang mở Capsule về {target_label}..."),
                     ..Default::default()
                 };
             }
-            NavPhase::WaitMapChange { expected_map, since }
-                if now.saturating_sub(*since) < HOP_WAIT_MS =>
-            {
+            NavPhase::WaitMapChange {
+                expected_map,
+                since,
+                ..
+            } if now.saturating_sub(*since) < HOP_WAIT_MS => {
+                let next_label = expected_map
+                    .map(|id| format!("map {id}"))
+                    .unwrap_or_else(|| target_label.clone());
                 return XmapStep {
                     status_label: format!(
-                        "Xmap: đang chuyển sang map {} (đích {})...",
-                        expected_map, self.target_map_id
+                        "Xmap: đang chuyển sang {next_label} (đích {target_label})..."
                     ),
                     ..Default::default()
                 };
@@ -621,6 +977,60 @@ impl XmapNavigator {
             NavPhase::Idle => {}
         }
 
+        // Xử lý trực tiếp các tuyến đặc biệt (Cổ Mộ 1, Tây thánh địa) theo tên map / NPC cố định
+        let anchor_map_id = match detect_custom_route(self.target_map_id, &self.target_map_name) {
+            Some(CustomFarmRoute::CoMo1) => {
+                let cur_key = map_key(current_map_name);
+                if cur_key.contains("atula") {
+                    return self.step_waypoint_by_names(
+                        now,
+                        current_map_id,
+                        waypoints,
+                        &["co mo 1", "co mo"],
+                        "Cổ Mộ 1",
+                    );
+                }
+                if current_map_id == 0 || cur_key == "lang aru" {
+                    return self.step_waypoint_by_names(
+                        now,
+                        current_map_id,
+                        waypoints,
+                        &["atula"],
+                        "Atula",
+                    );
+                }
+                0
+            }
+            Some(CustomFarmRoute::TayThanhDia) => {
+                let cur_key = map_key(current_map_name);
+                if current_map_id == 153
+                    || cur_key.contains("lanh dia bang hoi")
+                    || (cur_key.contains("lanh dia") && npcs.iter().any(|n| n.template_id == 47))
+                {
+                    return self.step_npc_hop(
+                        now,
+                        current_map_id,
+                        npcs,
+                        47,
+                        &[0],
+                        "Tây thánh địa",
+                    );
+                }
+                if current_map_id == 5 || cur_key == "dao kame" {
+                    return self.step_npc_hop(
+                        now,
+                        current_map_id,
+                        npcs,
+                        13,
+                        &[3],
+                        "Lãnh địa bang hội",
+                    );
+                }
+                5
+            }
+            None => self.target_map_id,
+        };
+
         // Bước 1: Nếu chưa mở Capsule và đang có Capsule trong hành trang -> mở để tìm điểm neo ngắn nhất
         if !self.used_capsule_probe && self.path.is_empty() {
             if let Some(pkt) = capsule_packet {
@@ -628,11 +1038,9 @@ impl XmapNavigator {
                 return XmapStep {
                     packets: vec![pkt],
                     log: Some(format!(
-                        "Xmap: mở Capsule tìm đường ngắn nhất tới map {} ({})",
-                        self.target_map_id,
-                        map_name_by_id(self.target_map_id)
+                        "Xmap: mở Capsule tìm đường ngắn nhất tới {target_label}"
                     )),
-                    status_label: format!("Mở Capsule -> map {}", self.target_map_id),
+                    status_label: format!("Mở Capsule -> {target_label}"),
                     ..Default::default()
                 };
             }
@@ -641,10 +1049,9 @@ impl XmapNavigator {
 
         // Bước 2: Nếu chưa có đường đi -> BFS thuần trên đồ thị Waypoint/NPC
         if self.path.is_empty() {
-            let Some(path) = find_shortest_path(current_map_id, self.target_map_id, None) else {
+            let Some(path) = find_shortest_path(current_map_id, anchor_map_id, None) else {
                 let reason = format!(
-                    "Xmap: không tìm thấy đường từ map {current_map_id} tới map {}",
-                    self.target_map_id
+                    "Xmap: không tìm thấy đường từ map {current_map_id} tới {target_label}"
                 );
                 self.phase = NavPhase::Blocked(reason.clone());
                 return XmapStep {
@@ -670,7 +1077,8 @@ impl XmapNavigator {
                         build_request_change_map()
                     };
                     self.phase = NavPhase::WaitMapChange {
-                        expected_map: next.to,
+                        expected_map: Some(next.to),
+                        from_map: current_map_id,
                         since: now,
                     };
                     XmapStep {
@@ -719,7 +1127,8 @@ impl XmapNavigator {
                     pkts.push(build_confirm_menu(npc_id, sel));
                 }
                 self.phase = NavPhase::WaitMapChange {
-                    expected_map: next.to,
+                    expected_map: Some(next.to),
+                    from_map: current_map_id,
                     since: now,
                 };
                 XmapStep {
@@ -739,7 +1148,8 @@ impl XmapNavigator {
             }
             MapEdgeKind::Capsule { index } => {
                 self.phase = NavPhase::WaitMapChange {
-                    expected_map: next.to,
+                    expected_map: Some(next.to),
+                    from_map: current_map_id,
                     since: now,
                 };
                 XmapStep {
@@ -835,5 +1245,142 @@ mod tests {
         nav.on_map_changed(69);
         let step4 = nav.tick(800, 69, &[], &[], None);
         assert!(step4.arrived);
+    }
+
+    #[test]
+    fn co_mo_1_route_flies_capsule_to_lang_aru_then_walks_atula_to_co_mo_1_without_known_ids() {
+        let mut nav = XmapNavigator::new_with_name(255, "Cổ Mộ 1");
+
+        // Trip 1: start at Home (22 Nhà Moori), open Capsule -> select Làng Aru (index 1)
+        let s1 = nav.tick_named(100, 22, "Nhà Moori", &[], &[], Some(build_open_menu(0)));
+        assert_eq!(s1.packets.len(), 1);
+        let caps = vec![cap("Đảo Kamê", "Trái Đất"), cap("Làng Aru", "Trái Đất")];
+        let s2 = nav.on_capsule_list_named(200, 22, "Nhà Moori", &caps);
+        assert_eq!(s2.packets.len(), 1);
+        assert_eq!(s2.packets[0].cmd, -91);
+        assert_eq!(s2.packets[0].reader().read_u8().unwrap(), 1);
+
+        // Arrived at Làng Aru (0) -> move + enter waypoint Atula
+        nav.on_map_changed_named(0, "Làng Aru");
+        let wps_aru = vec![MapWaypointEntry {
+            min_x: 100,
+            min_y: 200,
+            max_x: 140,
+            max_y: 336,
+            is_enter: true,
+            is_offline: false,
+            name: "Atula".into(),
+        }];
+        let s3 = nav.tick_named(400, 0, "Làng Aru", &wps_aru, &[], None);
+        assert_eq!(s3.packets.len(), 2);
+        assert_eq!(s3.packets[0].cmd, -7);
+        assert_eq!(s3.packets[1].cmd, -23);
+
+        // Arrived at arbitrary server ID 184 ("Atula") -> move + enter waypoint Cổ Mộ 1
+        nav.on_map_changed_named(184, "Atula");
+        let wps_atula = vec![MapWaypointEntry {
+            min_x: 500,
+            min_y: 200,
+            max_x: 560,
+            max_y: 336,
+            is_enter: true,
+            is_offline: false,
+            name: "Cổ Mộ 1".into(),
+        }];
+        let s4 = nav.tick_named(700, 184, "Atula", &wps_atula, &[], None);
+        assert_eq!(s4.packets.len(), 2);
+        assert_eq!(s4.packets[0].cmd, -7);
+        assert_eq!(s4.packets[1].cmd, -23);
+
+        // Arrived at arbitrary server ID 185 ("Cổ Mộ 1")
+        nav.on_map_changed_named(185, "Cổ Mộ 1");
+        assert!(nav.is_arrived(185, "Cổ Mộ 1"));
+        assert!(nav.tick_named(900, 185, "Cổ Mộ 1", &[], &[], None).arrived);
+
+        // Die and return Home (22) -> Capsule must be probed AGAIN on trip 2
+        nav.on_map_changed_named(22, "Nhà Moori");
+        let s5 = nav.tick_named(1_200, 22, "Nhà Moori", &[], &[], Some(build_open_menu(0)));
+        assert_eq!(s5.packets.len(), 1);
+    }
+
+    #[test]
+    fn tay_thanh_dia_route_flies_capsule_to_dao_kame_then_npc_13_index_3_then_npc_47_index_0() {
+        let mut nav = XmapNavigator::new_with_name(156, "Tây thánh địa");
+
+        // Start at Home (21 Nhà Gôhan) -> Capsule to Đảo Kamê (index 0)
+        let s1 = nav.tick_named(100, 21, "Nhà Gôhan", &[], &[], Some(build_open_menu(0)));
+        assert_eq!(s1.packets.len(), 1);
+        let caps = vec![cap("Đảo Kamê", "Trái Đất")];
+        let s2 = nav.on_capsule_list_named(200, 21, "Nhà Gôhan", &caps);
+        assert_eq!(s2.packets.len(), 1);
+        assert_eq!(s2.packets[0].cmd, -91);
+        assert_eq!(s2.packets[0].reader().read_u8().unwrap(), 0);
+
+        // At Đảo Kamê (5) -> move to NPC 13, openMenu(13), confirmMenu(13, 3)
+        nav.on_map_changed_named(5, "Đảo Kamê");
+        let npcs_kame = vec![NpcEntry {
+            index: 0,
+            status: 1,
+            x: 300,
+            y: 336,
+            template_id: 13,
+            avatar: 0,
+        }];
+        let s3 = nav.tick_named(400, 5, "Đảo Kamê", &[], &npcs_kame, None);
+        assert_eq!(s3.packets.len(), 3);
+        assert_eq!(s3.packets[0].cmd, -7);
+        assert_eq!(s3.packets[1].cmd, 33);
+        assert_eq!(s3.packets[1].reader().read_i16().unwrap(), 13);
+        assert_eq!(s3.packets[2].cmd, 32);
+        let mut r3 = s3.packets[2].reader();
+        assert_eq!(r3.read_i16().unwrap(), 13);
+        assert_eq!(r3.read_i8().unwrap(), 3);
+
+        // At Lãnh địa bang hội (even with custom server ID 200) -> NPC 47, confirmMenu(47, 0)
+        nav.on_map_changed_named(200, "Lãnh địa bang hội");
+        let npcs_ldbh = vec![NpcEntry {
+            index: 0,
+            status: 1,
+            x: 240,
+            y: 336,
+            template_id: 47,
+            avatar: 0,
+        }];
+        let s4 = nav.tick_named(700, 200, "Lãnh địa bang hội", &[], &npcs_ldbh, None);
+        assert_eq!(s4.packets.len(), 3);
+        assert_eq!(s4.packets[0].cmd, -7);
+        assert_eq!(s4.packets[1].cmd, 33);
+        assert_eq!(s4.packets[1].reader().read_i16().unwrap(), 47);
+        assert_eq!(s4.packets[2].cmd, 32);
+        let mut r4 = s4.packets[2].reader();
+        assert_eq!(r4.read_i16().unwrap(), 47);
+        assert_eq!(r4.read_i8().unwrap(), 0);
+
+        // Arrived at Tây thánh địa
+        nav.on_map_changed_named(201, "Tây thánh địa");
+        assert!(nav.is_arrived(201, "Tây thánh địa"));
+        assert!(nav.tick_named(900, 201, "Tây thánh địa", &[], &[], None).arrived);
+    }
+
+    #[test]
+    fn bfs_finds_tay_thanh_dia_via_npc_13_and_npc_47_by_standard_ids() {
+        let path = find_shortest_path(5, 156, None).unwrap();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].to, 153);
+        assert_eq!(
+            path[0].kind,
+            MapEdgeKind::NpcMenu {
+                npc_id: 13,
+                selects: vec![3],
+            }
+        );
+        assert_eq!(path[1].to, 156);
+        assert_eq!(
+            path[1].kind,
+            MapEdgeKind::NpcMenu {
+                npc_id: 47,
+                selects: vec![0],
+            }
+        );
     }
 }

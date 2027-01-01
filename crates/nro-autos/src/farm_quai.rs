@@ -90,9 +90,10 @@ pub struct FarmQuaiRunner {
 impl FarmQuaiRunner {
     pub fn new(cfg: AutoFarmQuaiConfig) -> Self {
         let target_map = cfg.saved_map_id;
+        let xmap = XmapNavigator::new_with_name(target_map, &cfg.saved_map_name);
         Self {
             cfg,
-            xmap: XmapNavigator::new(target_map),
+            xmap,
             started_at_ms: None,
             killed_count: 0,
             items_picked: 0,
@@ -126,7 +127,8 @@ impl FarmQuaiRunner {
     }
 
     pub fn sync_config(&mut self, cfg: &AutoFarmQuaiConfig) {
-        let map_changed = self.cfg.saved_map_id != cfg.saved_map_id;
+        let map_changed = self.cfg.saved_map_id != cfg.saved_map_id
+            || self.cfg.saved_map_name != cfg.saved_map_name;
         let zone_changed = self.cfg.saved_zone_id != cfg.saved_zone_id;
         let prefer_changed = self.cfg.prefer_empty_zone != cfg.prefer_empty_zone;
         if self.cfg.selected_skill_ids != cfg.selected_skill_ids {
@@ -134,7 +136,7 @@ impl FarmQuaiRunner {
         }
         self.cfg = cfg.clone();
         if map_changed {
-            self.xmap.reset(cfg.saved_map_id);
+            self.xmap.reset_with_name(cfg.saved_map_id, &cfg.saved_map_name);
             self.dodged_boss_in_map = false;
             self.settled_zone_in_map = false;
             self.pending_zone_scan = None;
@@ -161,7 +163,8 @@ impl FarmQuaiRunner {
         self.target_mob_id = None;
         self.current_skill = None;
         self.pick_attempts.clear();
-        self.xmap.reset(self.cfg.saved_map_id);
+        self.xmap
+            .reset_with_name(self.cfg.saved_map_id, &self.cfg.saved_map_name);
         self.pending_zone_scan = None;
         self.settled_zone_in_map = false;
         self.recent_boss_zones.clear();
@@ -173,11 +176,16 @@ impl FarmQuaiRunner {
     }
 
     pub fn on_map_changed(&mut self, new_map_id: u8) {
+        self.on_map_changed_named(new_map_id, "");
+    }
+
+    pub fn on_map_changed_named(&mut self, new_map_id: u8, new_map_name: &str) {
         self.target_mob_id = None;
         self.pick_attempts.clear();
         self.pending_zone_scan = None;
-        self.xmap.on_map_changed(new_map_id);
-        if new_map_id != self.cfg.saved_map_id {
+        let arrived = self.xmap.is_arrived(new_map_id, new_map_name);
+        self.xmap.on_map_changed_named(new_map_id, new_map_name);
+        if !arrived {
             self.dodged_boss_in_map = false;
             self.settled_zone_in_map = false;
             self.recent_boss_zones.clear();
@@ -442,7 +450,15 @@ impl FarmQuaiRunner {
             }
         }
 
-        if now.saturating_sub(self.last_item_use_ms) < ITEM_USE_PACING_MS {
+        let effective_pacing_ms = self
+            .cfg
+            .items
+            .iter()
+            .filter(|e| e.enabled && e.item_id > 0)
+            .map(crate::TrichXuatItemEntry::effective_delay_ms)
+            .min()
+            .map_or(ITEM_USE_PACING_MS, |min_d| min_d.min(ITEM_USE_PACING_MS));
+        if now.saturating_sub(self.last_item_use_ms) < effective_pacing_ms {
             return;
         }
         for entry in &self.cfg.items {
@@ -455,7 +471,7 @@ impl FarmQuaiRunner {
             if !is_reconnect_due && !is_timer_due {
                 continue;
             }
-            let delay_ms = (entry.delay_seconds.max(1) as u64) * 1_000;
+            let delay_ms = entry.effective_delay_ms();
             if let Some(pkt) = ctx.use_item(i32::from(entry.item_id)) {
                 packets.push(pkt);
                 self.item_next_use.insert(entry.item_id, now + delay_ms);
@@ -471,17 +487,21 @@ impl FarmQuaiRunner {
                     logs.push(format!(
                         "Auto Dùng Item: dùng lại {label} sau reconnect (hết hiệu lực)"
                     ));
-                } else {
+                } else if delay_ms >= 5_000 {
+                    let dur_text = if delay_ms % 1_000 == 0 {
+                        format!("{}s", delay_ms / 1_000)
+                    } else {
+                        format!("{delay_ms}ms")
+                    };
                     logs.push(format!(
-                        "Auto Dùng Item: đã dùng {label} (lặp lại sau {}s)",
-                        entry.delay_seconds.max(1)
+                        "Auto Dùng Item: đã dùng {label} (lặp lại sau {dur_text})"
                     ));
                 }
                 break; // 1 item mỗi nhịp pacing
             } else {
                 self.reconnect_due_items.retain(|&id| id != entry.item_id);
                 self.item_next_use
-                    .insert(entry.item_id, now + ITEM_MISSING_RECHECK_MS);
+                    .insert(entry.item_id, now + delay_ms.min(ITEM_MISSING_RECHECK_MS));
             }
         }
     }
@@ -535,19 +555,22 @@ impl FarmQuaiRunner {
             .items
             .iter()
             .map(|entry| {
-                let remaining_secs = if entry.enabled {
+                let remaining_ms = if entry.enabled {
                     self.item_next_use
                         .get(&entry.item_id)
-                        .map(|&due| (due.saturating_sub(now) / 1_000) as u32)
+                        .map(|&due| due.saturating_sub(now))
                         .unwrap_or(0)
                 } else {
                     0
                 };
+                let remaining_secs = (remaining_ms / 1_000) as u32;
                 FarmItemCountdown {
                     item_id: entry.item_id,
                     item_name: entry.item_name.clone(),
                     delay_seconds: entry.delay_seconds,
+                    delay_ms: entry.delay_ms,
                     remaining_secs,
+                    remaining_ms,
                     enabled: entry.enabled,
                     in_bag: ctx.count(i32::from(entry.item_id)),
                 }
@@ -608,12 +631,17 @@ impl FarmQuaiRunner {
         // 2. Auto Dùng Nhiều Item chạy nền song song
         self.tick_auto_items(now, ctx, &mut packets, &mut logs);
 
-        // 3. Tự quay lại map đã lưu (Capsule + Xmap theo Map ID)
-        if self.cfg.return_to_saved_map && ctx.map_id != self.cfg.saved_map_id {
+        // 3. Tự quay lại map đã lưu (Capsule + Xmap theo Map ID / tên map)
+        if self.cfg.return_to_saved_map && !self.xmap.is_arrived(ctx.map_id, ctx.map_name) {
             let cap_pkt = pick_capsule_packet(|id| ctx.use_item(i32::from(id)));
-            let step = self
-                .xmap
-                .tick(now, ctx.map_id, ctx.waypoints, ctx.npcs, cap_pkt);
+            let step = self.xmap.tick_named(
+                now,
+                ctx.map_id,
+                ctx.map_name,
+                ctx.waypoints,
+                ctx.npcs,
+                cap_pkt,
+            );
             if !step.status_label.is_empty() {
                 self.state_label = step.status_label;
             }
@@ -837,7 +865,9 @@ impl FarmQuaiRunner {
         let mut logs = Vec::new();
         match event {
             AutoEvent::CapsuleMaps(maps) if self.cfg.return_to_saved_map => {
-                let step = self.xmap.on_capsule_list(now, ctx.map_id, maps);
+                let step = self
+                    .xmap
+                    .on_capsule_list_named(now, ctx.map_id, ctx.map_name, maps);
                 if !step.status_label.is_empty() {
                     self.state_label = step.status_label;
                 }
@@ -976,6 +1006,7 @@ mod tests {
             x: 324,
             y: 336,
             map_id: 81,
+            map_name: "",
             is_dead: false,
             bulk_buy_enabled: false,
             focused_npc: None,
@@ -1341,6 +1372,7 @@ mod tests {
             item_id: 1581,
             item_name: "Rương HN".into(),
             delay_seconds: 60,
+            delay_ms: None,
             enabled: true,
         }];
         let mut runner = FarmQuaiRunner::new(cfg);
@@ -1391,12 +1423,14 @@ mod tests {
                 item_id: 381,
                 item_name: "Cuồng nộ".into(),
                 delay_seconds: 600,
+                delay_ms: None,
                 enabled: true,
             },
             TrichXuatItemEntry {
                 item_id: 382,
                 item_name: "Bổ huyết".into(),
                 delay_seconds: 600,
+                delay_ms: None,
                 enabled: true,
             },
         ];
@@ -1496,5 +1530,135 @@ mod tests {
         // Phải đánh quái bình thường (54), KHÔNG gửi đổi khu (21)
         assert!(out.packets.iter().any(|p| p.cmd == 54));
         assert!(!out.packets.iter().any(|p| p.cmd == 21));
+    }
+
+    #[test]
+    fn sub_five_second_item_delay_runs_and_rechecks_without_five_second_throttle() {
+        let bag_with_item = vec![Some(BagItem {
+            index_ui: 0,
+            template_id: 2075,
+            quantity: 5,
+            info: String::new(),
+            content: String::new(),
+            options: Vec::new(),
+        })];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.item_auto_enabled = true;
+        cfg.item_use_by_timer = true;
+        cfg.items = vec![TrichXuatItemEntry {
+            item_id: 2075,
+            item_name: "ID 2075".into(),
+            delay_seconds: 1,
+            delay_ms: None,
+            enabled: true,
+        }];
+        let mut runner = FarmQuaiRunner::new(cfg.clone());
+        let ctx = base_ctx(&bag_with_item, &[], &[], &[], &[]);
+
+        // Uses at t=10_000, waits at t=10_900, uses again at t=11_000
+        let out1 = runner.tick(10_000, &ctx);
+        assert!(out1.packets.iter().any(|p| p.cmd == -43));
+        let out_wait = runner.tick(10_900, &ctx);
+        assert!(!out_wait.packets.iter().any(|p| p.cmd == -43));
+        let out2 = runner.tick(11_000, &ctx);
+        assert!(out2.packets.iter().any(|p| p.cmd == -43));
+
+        // When missing from bag at t=10_000, rechecks in 1s (not 5s)
+        let mut runner_missing = FarmQuaiRunner::new(cfg);
+        let empty_ctx = base_ctx(&[], &[], &[], &[], &[]);
+        let out_miss = runner_missing.tick(10_000, &empty_ctx);
+        assert!(!out_miss.packets.iter().any(|p| p.cmd == -43));
+        let tel = runner_missing.telemetry(10_000, &empty_ctx);
+        assert!(tel.item_timers[0].remaining_secs <= 1);
+        let out_found = runner_missing.tick(11_000, &ctx);
+        assert!(out_found.packets.iter().any(|p| p.cmd == -43));
+    }
+
+    #[test]
+    fn millisecond_item_delay_runs_at_sub_250ms_and_reports_remaining_ms() {
+        let bag_with_item = vec![Some(BagItem {
+            index_ui: 0,
+            template_id: 2075,
+            quantity: 5,
+            info: String::new(),
+            content: String::new(),
+            options: Vec::new(),
+        })];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.item_auto_enabled = true;
+        cfg.item_use_by_timer = true;
+        cfg.items = vec![TrichXuatItemEntry {
+            item_id: 2075,
+            item_name: "ID 2075".into(),
+            delay_seconds: 1,
+            delay_ms: Some(100),
+            enabled: true,
+        }];
+        let mut runner = FarmQuaiRunner::new(cfg.clone());
+        let ctx = base_ctx(&bag_with_item, &[], &[], &[], &[]);
+
+        // Fires at t=10_000 without spamming logs
+        let out1 = runner.tick(10_000, &ctx);
+        assert!(out1.packets.iter().any(|p| p.cmd == -43));
+        assert!(out1.log.is_none());
+
+        // Waits at t=10_050 and reports remaining_ms == 50
+        let out_wait = runner.tick(10_050, &ctx);
+        assert!(!out_wait.packets.iter().any(|p| p.cmd == -43));
+        assert_eq!(runner.telemetry(10_050, &ctx).item_timers[0].remaining_ms, 50);
+
+        // Fires again at t=10_100 (not throttled to ITEM_USE_PACING_MS = 250ms)
+        let out2 = runner.tick(10_100, &ctx);
+        assert!(out2.packets.iter().any(|p| p.cmd == -43));
+
+        // When missing from bag at t=10_000, rechecks in 100ms
+        let mut runner_missing = FarmQuaiRunner::new(cfg);
+        let empty_ctx = base_ctx(&[], &[], &[], &[], &[]);
+        let out_miss = runner_missing.tick(10_000, &empty_ctx);
+        assert!(!out_miss.packets.iter().any(|p| p.cmd == -43));
+        assert_eq!(
+            runner_missing.telemetry(10_000, &empty_ctx).item_timers[0].remaining_ms,
+            100
+        );
+        let out_found = runner_missing.tick(10_100, &ctx);
+        assert!(out_found.packets.iter().any(|p| p.cmd == -43));
+    }
+
+    #[test]
+    fn return_to_saved_map_without_zone_navigates_to_co_mo_1_and_farms() {
+        let bag = vec![Some(BagItem {
+            index_ui: 0,
+            template_id: 194, // Capsule VIP
+            quantity: 1,
+            info: String::new(),
+            content: String::new(),
+            options: Vec::new(),
+        })];
+        let skills = vec![skill(17, "Liên hoàn", 330, 60)];
+        let mobs = vec![mob(0, 50, 324, 336, 180_000, false)];
+        let mut cfg = AutoFarmQuaiConfig::default();
+        cfg.return_to_saved_map = true;
+        cfg.saved_map_id = 255;
+        cfg.saved_map_name = "Cổ Mộ 1".into();
+        cfg.saved_zone_id = -1; // không lưu khu
+        cfg.prefer_empty_zone = false;
+        let mut runner = FarmQuaiRunner::new(cfg);
+
+        // At Home (21) -> opens Capsule
+        let mut home_ctx = base_ctx(&bag, &[], &[], &[], &skills);
+        home_ctx.map_id = 21;
+        home_ctx.map_name = "Nhà Gôhan";
+        let out_cap = runner.tick(1_000, &home_ctx);
+        assert!(out_cap.packets.iter().any(|p| p.cmd == -43));
+
+        // Arrived at Cổ Mộ 1 (custom server ID 190) with no saved zone -> farms immediately without switching zone
+        runner.on_map_changed_named(190, "Cổ Mộ 1");
+        let mut farm_ctx = base_ctx(&bag, &mobs, &[], &[], &skills);
+        farm_ctx.map_id = 190;
+        farm_ctx.map_name = "Cổ Mộ 1";
+        farm_ctx.zone_id = 4;
+        let out_farm = runner.tick(2_000, &farm_ctx);
+        assert!(out_farm.packets.iter().any(|p| p.cmd == 54));
+        assert!(!out_farm.packets.iter().any(|p| matches!(p.cmd, 21 | 29)));
     }
 }

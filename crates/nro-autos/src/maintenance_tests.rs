@@ -201,6 +201,7 @@ impl World {
             x: 100,
             y: 200,
             map_id: 5,
+            map_name: "",
             is_dead: false,
             bulk_buy_enabled: true,
             focused_npc: Some(39),

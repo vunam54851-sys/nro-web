@@ -115,6 +115,7 @@ impl BossWorld {
             x: self.x,
             y: self.y,
             map_id: self.map_id,
+            map_name: "",
             is_dead: self.hp <= 0,
             bulk_buy_enabled: false,
             focused_npc: None,

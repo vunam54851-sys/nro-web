@@ -1132,9 +1132,13 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     }
     if tx.items.len() > 128
         || tx.items.iter().any(|item| {
-            item.item_id < 0
-                || item.item_name.len() > 128
-                || !(5..=86_400).contains(&item.delay_seconds)
+            let delay_ok = match item.delay_ms {
+                Some(ms) => {
+                    (5_000..=86_400_000).contains(&ms) && (0..=86_400).contains(&item.delay_seconds)
+                }
+                None => (5..=86_400).contains(&item.delay_seconds),
+            };
+            item.item_id < 0 || item.item_name.len() > 128 || !delay_ok
         })
     {
         return Err(bad("Invalid setting: auto_trich_xuat.items"));
@@ -1166,9 +1170,13 @@ fn validate_settings(settings: &ToolSettings) -> Result<()> {
     }
     if fq.items.len() > 128
         || fq.items.iter().any(|item| {
-            item.item_id < 0
-                || item.item_name.len() > 128
-                || !(5..=86_400).contains(&item.delay_seconds)
+            let delay_ok = match item.delay_ms {
+                Some(ms) => {
+                    (5..=86_400_000).contains(&ms) && (0..=86_400).contains(&item.delay_seconds)
+                }
+                None => (1..=86_400).contains(&item.delay_seconds),
+            };
+            item.item_id < 0 || item.item_name.len() > 128 || !delay_ok
         })
     {
         return Err(bad("Invalid setting: auto_farm_quai.items"));

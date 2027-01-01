@@ -1810,7 +1810,7 @@ fn handle_server_message(
                 }
                 snap.npcs = map.npcs;
                 if let Some(runner) = auto_runner.as_mut() {
-                    runner.notify_farm_map_changed(map.map_id);
+                    runner.notify_farm_map_changed_named(map.map_id, &snap.map_name);
                 }
                 snap.death_recovery.note_map(map.map_id);
                 snap.connection = if snap.char_id == 0 {
@@ -2305,6 +2305,7 @@ fn auto_context(snap: &AccountSnapshot) -> AutoContext<'_> {
         x: snap.x,
         y: snap.y,
         map_id: snap.map_id,
+        map_name: &snap.map_name,
         is_dead: snap.is_dead,
         bulk_buy_enabled: snap.bulk_buy_enabled,
         focused_npc: snap.focused_npc,

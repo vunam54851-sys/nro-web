@@ -657,6 +657,8 @@ pub struct TrichXuatItemEntry {
     pub item_id: i16,
     pub item_name: String,
     pub delay_seconds: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
     pub enabled: bool,
 }
 
@@ -666,8 +668,22 @@ impl Default for TrichXuatItemEntry {
             item_id: 0,
             item_name: String::new(),
             delay_seconds: 3600,
+            delay_ms: None,
             enabled: true,
         }
+    }
+}
+
+impl TrichXuatItemEntry {
+    /// Effective delay in milliseconds. Prefers explicit `delay_ms` when set (> 0),
+    /// otherwise falls back to `delay_seconds * 1000`.
+    pub fn effective_delay_ms(&self) -> u64 {
+        if let Some(ms) = self.delay_ms {
+            if ms > 0 {
+                return ms as u64;
+            }
+        }
+        (self.delay_seconds.max(1) as u64) * 1_000
     }
 }
 
@@ -785,7 +801,11 @@ pub struct FarmItemCountdown {
     pub item_id: i16,
     pub item_name: String,
     pub delay_seconds: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
     pub remaining_secs: u32,
+    #[serde(default)]
+    pub remaining_ms: u64,
     pub enabled: bool,
     pub in_bag: i64,
 }
